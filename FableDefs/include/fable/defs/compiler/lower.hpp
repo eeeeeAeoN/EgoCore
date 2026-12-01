@@ -1633,6 +1633,11 @@ inline void apply_texture_morphs(::fable::defs::CTextureMorphs &field,
         field.Morphs.emplace_back(entry.MorphType, entry);
         ++context.stats.applied;
     }
+    std::stable_sort(field.Morphs.begin(), field.Morphs.end(),
+                     [](const auto &a, const auto &b) {
+                         return static_cast<std::int32_t>(a.first) <
+                                static_cast<std::int32_t>(b.first);
+                     });
 }
 
 inline void apply_replaceable_meshes(::fable::defs::NGraphicAppearance::CReplaceableMeshes &field,
@@ -1962,6 +1967,10 @@ inline void apply_skeletal_morphs(::fable::defs::CSkeletalMorphs &field,
         field.Morphs.emplace_back(key, entry);
         ++context.stats.applied;
     }
+    std::stable_sort(field.Morphs.begin(), field.Morphs.end(),
+                     [](const auto &a, const auto &b) {
+                         return a.first < b.first;
+                     });
 }
 
 inline void apply_particle_morphs(::fable::defs::CParticleMorphs &field,

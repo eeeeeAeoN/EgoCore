@@ -333,6 +333,36 @@ void test_reference_fields() {
     CHECK(people.FemaleBarman == *index.index_of("GROUP_X"));
 }
 
+void test_hero_morph_sorting() {
+    CHeroMorphDef hero{};
+    LowerStats stats;
+    NamesBuilder names;
+    lower_definition(
+        parse_def(
+            "TextureMorphs.Add(2, 8, 100, 200, 1);\n"
+            "TextureMorphs.Add(4, 7, 101, 201, 1);\n"
+            "TextureMorphs.Add(5, 4, 102, 202, 1);\n"
+            "TextureMorphs.Add(4, 7, 103, 203, 1);\n"
+            "SkeletalMorphs.Add(13, \"hero_weak.bncfg\", 0, FALSE);\n"
+            "SkeletalMorphs.Add(8, \"hero_tall.bncfg\", 0, FALSE);\n"
+            "SkeletalMorphs.Add(17, \"hero_berserk.bncfg\", 1, TRUE);\n"
+            "SkeletalMorphs.Add(14, \"hero_fat.bncfg\", 2, FALSE);\n"),
+        hero, SymbolTable{}, stats, nullptr, nullptr, &names);
+    CHECK(stats.errors.empty());
+    CHECK(hero.TextureMorphs.Morphs.size() == 4);
+    CHECK(static_cast<std::int32_t>(hero.TextureMorphs.Morphs[0].first) == 4);
+    CHECK(static_cast<std::int32_t>(hero.TextureMorphs.Morphs[1].first) == 7);
+    CHECK(hero.TextureMorphs.Morphs[1].second.ReplacingTextureIndex == 101);
+    CHECK(static_cast<std::int32_t>(hero.TextureMorphs.Morphs[2].first) == 7);
+    CHECK(hero.TextureMorphs.Morphs[2].second.ReplacingTextureIndex == 103);
+    CHECK(static_cast<std::int32_t>(hero.TextureMorphs.Morphs[3].first) == 8);
+    CHECK(hero.SkeletalMorphs.Morphs.size() == 4);
+    CHECK(hero.SkeletalMorphs.Morphs[0].first == 8);
+    CHECK(hero.SkeletalMorphs.Morphs[1].first == 13);
+    CHECK(hero.SkeletalMorphs.Morphs[2].first == 14);
+    CHECK(hero.SkeletalMorphs.Morphs[3].first == 17);
+}
+
 void test_unsupported_and_unknown() {
     CCreatureDef value{};
     LowerStats stats;
@@ -360,6 +390,7 @@ int main() {
     test_names_interning();
     test_random_appearance_morph();
     test_reference_fields();
+    test_hero_morph_sorting();
     test_unsupported_and_unknown();
     if (failures) {
         std::cerr << failures << " test(s) failed\n";
