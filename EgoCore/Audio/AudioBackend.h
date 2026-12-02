@@ -291,7 +291,7 @@ public:
     }
 
     bool SaveBank(const std::string& path) {
-        std::string target = (path == FileName) ? path + ".tmp" : path;
+        std::string target = (path == FileName) ? path + ".ecsave" : path;
         std::ofstream out(target, std::ios::binary);
         if (!out.is_open()) return false;
 
@@ -372,7 +372,6 @@ public:
         return {};
     }
 
-private:
     std::vector<uint8_t> GetRawBlob(int index) {
         if (index < 0 || index >= (int)Entries.size()) return {};
         uint32_t id = Entries[index].SoundID;
@@ -385,6 +384,8 @@ private:
         Stream.read((char*)buf.data(), e.Length);
         return buf;
     }
+
+private:
 
     std::vector<uint8_t> CreateAudioBlob(uint32_t id, const std::string& wavPath) {
         std::ifstream f(wavPath, std::ios::binary);

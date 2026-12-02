@@ -1114,6 +1114,14 @@ public:
 
         for (auto& bank : g_OpenBanks) {
             if (bank.Stream && bank.Stream->is_open()) bank.Stream->close();
+            if (bank.AudioParser && bank.AudioParser->Stream.is_open()) bank.AudioParser->Stream.close();
+            if (bank.LugParserPtr && bank.LugParserPtr->Stream.is_open()) bank.LugParserPtr->Stream.close();
+        }
+        for (auto& [key, parser] : g_BackgroundAudioBanks) {
+            if (parser) {
+                parser->Player.Reset();
+                if (parser->Stream.is_open()) parser->Stream.close();
+            }
         }
 
         bool hasActiveAssetMods = false;
@@ -1201,7 +1209,10 @@ public:
             // next mod is applied, so cross-bank dependencies (.texmap graphics->textures, IDs) resolve
             // against the real state left by the previous mod.
             g_LiveBankIDs.clear();
+            g_ResolvedSoundIDs.clear();
+            g_ResolvedSoundIDsByOrigID.clear();
             bool anyBankPatched = false;
+            bool anyAudioBankPatched = false;
             bool firstPass = true;
 
             for (int mi = (int)g_LoadedMods.size() - 1; mi >= 0; --mi) {
@@ -1218,19 +1229,24 @@ public:
                 if (modBanks.count("xboxgraphics.big")) modBanks.insert("textures.big");
 
                 SetLaunchStatus("Patching banks for " + curMod.Name + "...");
+                g_ResolvedSoundIDsByOrigID.clear();
                 ModBankPatcher::BuildMasterModIndex(std::vector<ModEntry>{ curMod });
 
                 EnsureNeededBanksAreLoaded(modBanks);
                 LoadHeadersFromDir(g_AppConfig.GameRootPath);
 
-                // Force Textures -> Graphics -> Effects
+                // Patching hierarchy:
+                // 0: Textures -> 1: Graphics -> 2: Effects -> 3: Text -> 4: Audio (.lut/.lug + *snds.h) -> 5: Dialogue (dialogue.big) -> 6: Other
                 std::sort(g_OpenBanks.begin(), g_OpenBanks.end(), [](const LoadedBank& a, const LoadedBank& b) {
                     auto getOrder = [](const std::string& name) {
                         std::string n = name; std::transform(n.begin(), n.end(), n.begin(), ::tolower);
                         if (n.find("textures") != std::string::npos) return 0;
                         if (n.find("graphics") != std::string::npos) return 1;
                         if (n.find("effects") != std::string::npos) return 2;
-                        return 3;
+                        if (n == "text.big") return 3;
+                        if (n.size() > 4 && (n.substr(n.size() - 4) == ".lut" || n.substr(n.size() - 4) == ".lug")) return 4;
+                        if (n == "dialogue.big") return 5;
+                        return 6;
                         };
                     int orderA = getOrder(a.FileName);
                     int orderB = getOrder(b.FileName);
@@ -1244,12 +1260,14 @@ public:
 
                     if (modBanks.find(bankFileName) != modBanks.end()) {
                         if (bank.Type == EBankType::Audio) {
+                            if (firstPass) ReloadBankInPlace(&bank);
                             bank.ModifiedEntryData.clear();
                             ImplantAudioMods(&bank);
                             if (bank.IsDirty) {
                                 SaveAudioBank(&bank);
                                 bank.IsDirty = false;
                                 anyBankPatched = true;
+                                anyAudioBankPatched = true;
                             }
                             SyncBankEnums(&bank);
                         }
@@ -1279,6 +1297,9 @@ public:
             }
             // Restore the full merged index (used by loose asset deployment).
             ModBankPatcher::BuildMasterModIndex(g_LoadedMods);
+            if (anyAudioBankPatched) {
+                CompileAudioBinFiles();
+            }
             if (anyBankPatched) {
                 g_AppConfig.DefSystemDirty = true;
             }
@@ -1726,14 +1747,20 @@ public:
             std::string origExt = fs::path(originalPath).extension().string();
             std::transform(origExt.begin(), origExt.end(), origExt.begin(), ::tolower);
 
-            bool isBank = (origExt == ".big" || origExt == ".lut" || origExt == ".lug");
+            bool isBank = (origExt == ".big" || origExt == ".lut" || origExt == ".lug" || origExt == ".met");
             bool isBankHeader = (origExt == ".h" && IsBankHeader(fs::path(originalPath).filename().string()));
-            bool isDef = (origExt == ".def" || origExt == ".tpl" || origExt == ".txt" || (origExt == ".h" && !isBankHeader) || origExt == ".bin");
+            bool isAudioBin = (origExt == ".bin" && (
+                fs::path(originalPath).filename().string() == "gamesnds.bin" ||
+                fs::path(originalPath).filename().string() == "dialoguesnds.bin" ||
+                fs::path(originalPath).filename().string() == "dialoguesnds2.bin" ||
+                fs::path(originalPath).filename().string() == "scriptdialoguesnds.bin" ||
+                fs::path(originalPath).filename().string() == "scriptdialoguesnds2.bin"));
+            bool isDef = (origExt == ".def" || origExt == ".tpl" || origExt == ".txt" || (origExt == ".h" && !isBankHeader) || (origExt == ".bin" && !isAudioBin));
             bool isLevelFile = (origExt == ".tng" || origExt == ".wld" || origExt == ".gtg" || origExt == ".lev" || origExt == ".stb" || origExt == ".ism");
-            bool isLooseAsset = (!isBank && !isBankHeader && !isDef && !isLevelFile && origExt != ".qst" && origExt != ".lua" && origExt != ".ini");
+            bool isLooseAsset = (!isBank && !isBankHeader && !isAudioBin && !isDef && !isLevelFile && origExt != ".qst" && origExt != ".lua" && origExt != ".ini");
 
-            // Group Loose Assets and Bank Headers with Bank restoration (Asset Mods)
-            if ((restoreBanks && (isBank || isBankHeader || isLooseAsset)) || (restoreDefs && isDef) || (restoreTngs && isLevelFile)) {
+            // Group Loose Assets, Bank Headers, and Audio Bins with Bank restoration (Asset Mods)
+            if ((restoreBanks && (isBank || isBankHeader || isAudioBin || isLooseAsset)) || (restoreDefs && isDef) || (restoreTngs && isLevelFile)) {
                 try {
                     if (fs::exists(originalPath)) fs::remove(originalPath);
                     fs::rename(tmpPath, originalPath);
@@ -1752,13 +1779,49 @@ public:
         std::string dataPath = g_AppConfig.GameRootPath + "\\Data";
         if (!fs::exists(dataPath)) return;
 
+        std::set<std::string> expandedNeeds = neededBankFileNames;
+        for (const auto& name : neededBankFileNames) {
+            if (name.size() > 4 && name.substr(name.size() - 4) == ".lug") {
+                expandedNeeds.insert(name.substr(0, name.size() - 4) + ".met");
+            }
+            if (name == "ingame.lug") {
+                expandedNeeds.insert("gamesnds.h");
+                expandedNeeds.insert("gamesnds.bin");
+            }
+            else if (name == "dialogue.lut") {
+                expandedNeeds.insert("dialoguesnds.h");
+                expandedNeeds.insert("dialoguesnds.bin");
+            }
+            else if (name == "dialogue2.lut") {
+                expandedNeeds.insert("dialoguesnds2.h");
+                expandedNeeds.insert("dialoguesnds2.bin");
+            }
+            else if (name == "scriptdialogue.lut") {
+                expandedNeeds.insert("scriptdialoguesnds.h");
+                expandedNeeds.insert("scriptdialoguesnds.bin");
+            }
+            else if (name == "scriptdialogue2.lut") {
+                expandedNeeds.insert("scriptdialoguesnds2.h");
+                expandedNeeds.insert("scriptdialoguesnds2.bin");
+            }
+            else if (name == "text.big") {
+                expandedNeeds.insert("text.h");
+            }
+            else if (name == "dialogue.big") {
+                expandedNeeds.insert("dialogue_lipsync.h");
+                expandedNeeds.insert("dialogue_lipsync2.h");
+                expandedNeeds.insert("script_lipsync.h");
+                expandedNeeds.insert("script_lipsync2.h");
+            }
+        }
+
         for (const auto& entry : fs::recursive_directory_iterator(dataPath)) {
             if (!entry.is_regular_file()) continue;
 
             std::string fName = entry.path().filename().string();
             std::transform(fName.begin(), fName.end(), fName.begin(), ::tolower);
 
-            if (neededBankFileNames.count(fName)) {
+            if (expandedNeeds.count(fName)) {
                 std::string tmpPath = entry.path().string() + ".tmp";
                 if (!fs::exists(tmpPath)) {
                     try { fs::copy_file(entry.path(), tmpPath); }
@@ -2121,36 +2184,231 @@ private:
     }
 
     static void ImplantAudioMods(LoadedBank* bank) {
+        if (!bank) return;
         std::string lowerBankName = bank->FileName;
         std::transform(lowerBankName.begin(), lowerBankName.end(), lowerBankName.begin(), ::tolower);
         bool audioInjected = false;
 
-        for (int i = 0; i < (int)bank->Entries.size(); i++) {
-            std::string entryNameLower = bank->Entries[i].Name;
-            std::transform(entryNameLower.begin(), entryNameLower.end(), entryNameLower.begin(), ::tolower);
-            std::string key = lowerBankName + "/N/A/" + entryNameLower;
+        auto readFileBytes = [](const std::string& path, std::vector<uint8_t>& outBuf) -> bool {
+            std::ifstream resFile(path, std::ios::binary | std::ios::ate);
+            if (!resFile.is_open()) return false;
+            std::streamsize size = resFile.tellg();
+            if (size <= 0) return false;
+            resFile.seekg(0, std::ios::beg);
+            outBuf.resize((size_t)size);
+            return (bool)resFile.read((char*)outBuf.data(), size);
+        };
 
-            if (ModBankPatcher::g_ActiveModAssets.count(key)) {
-                auto& asset = ModBankPatcher::g_ActiveModAssets[key];
-                std::ifstream resFile(asset.ResourcePath, std::ios::binary | std::ios::ate);
-
-                if (resFile.is_open()) {
-                    std::streamsize size = resFile.tellg();
-                    resFile.seekg(0, std::ios::beg);
-                    std::vector<uint8_t> buffer(size);
-                    if (resFile.read((char*)buffer.data(), size)) {
-                        bank->ModifiedEntryData[i] = buffer;
-                        bank->Entries[i].Size = (uint32_t)size;
-                        audioInjected = true;
-                    }
-                }
-                asset.IsHandled = true;
+        // --- CASE 1: .LUG Scripted Audio Bank (e.g. ingame.lug) ---
+        if (bank->LugParserPtr) {
+            auto& lug = bank->LugParserPtr;
+            std::map<std::string, int> existingByName;
+            uint32_t maxID = 0;
+            for (int i = 0; i < (int)lug->Entries.size(); ++i) {
+                std::string nLower = lug->Entries[i].Name;
+                std::transform(nLower.begin(), nLower.end(), nLower.begin(), ::tolower);
+                existingByName[nLower] = i;
+                if (lug->Entries[i].SoundID > maxID) maxID = lug->Entries[i].SoundID;
             }
+
+            for (auto& [key, asset] : ModBankPatcher::g_ActiveModAssets) {
+                if (asset.IsHandled) continue;
+                size_t firstSlash = key.find('/');
+                if (firstSlash == std::string::npos) continue;
+                if (key.substr(0, firstSlash) != lowerBankName) continue;
+
+                std::vector<uint8_t> buffer;
+                if (!readFileBytes(asset.ResourcePath, buffer)) continue;
+
+                size_t lastSlash = key.find_last_of('/');
+                std::string keyEntryLower = (lastSlash != std::string::npos) ? key.substr(lastSlash + 1) : key;
+                std::string devLower = asset.DevName;
+                std::transform(devLower.begin(), devLower.end(), devLower.begin(), ::tolower);
+
+                int matchIdx = -1;
+                if (!devLower.empty() && existingByName.count(devLower)) matchIdx = existingByName[devLower];
+                else if (existingByName.count(keyEntryLower)) matchIdx = existingByName[keyEntryLower];
+
+                if (matchIdx != -1) {
+                    auto& le = lug->Entries[matchIdx];
+                    le.CachedData = buffer;
+                    le.Length = (uint32_t)buffer.size();
+                    le.LoopEnd = le.Length;
+                }
+                else {
+                    maxID = (maxID > 0) ? (maxID + 1) : 20000;
+                    LugParser::ParsedLugEntry le;
+                    le.OriginalIndex = -1;
+                    le.SoundID = maxID;
+                    le.Name = !asset.DevName.empty() ? asset.DevName : fs::path(asset.ResourcePath).stem().string();
+                    le.FullPath = !asset.LugFullPath.empty() ? asset.LugFullPath : le.Name;
+                    le.GroupName = !asset.LugGroup.empty() ? asset.LugGroup : "Default";
+                    le.FormatTag = asset.LugFormat;
+                    le.Channels = asset.LugChannels;
+                    le.SampleRate = asset.LugSampleRate;
+                    le.Priority = asset.LugPriority;
+                    le.Volume = asset.LugVolume;
+                    le.Pitch = asset.LugPitch;
+                    le.LoopCount = asset.LugLoopCount;
+                    le.Probability = 100.0f;
+                    le.Flag_Check2 = true;
+                    le.RawMeta.Driver.FlagCheck2 = 1;
+
+                    // Parse RIFF fmt chunk from buffer if present to ensure format fields are exact
+                    if (buffer.size() >= 36 && memcmp(buffer.data(), "RIFF", 4) == 0) {
+                        size_t c = 12;
+                        while (c + 8 <= buffer.size()) {
+                            uint32_t cid = *(uint32_t*)&buffer[c];
+                            uint32_t csz = *(uint32_t*)&buffer[c + 4];
+                            if (memcmp(&cid, "fmt ", 4) == 0 && c + 8 + 16 <= buffer.size()) {
+                                le.FormatTag = *(uint16_t*)&buffer[c + 8];
+                                le.Channels = *(uint16_t*)&buffer[c + 10];
+                                le.SampleRate = *(uint32_t*)&buffer[c + 12];
+                                break;
+                            }
+                            c += 8 + csz;
+                        }
+                    }
+
+                    le.CachedData = buffer;
+                    le.Length = (uint32_t)buffer.size();
+                    le.LoopStart = 0;
+                    le.LoopEnd = le.Length;
+
+                    std::string addedLower = le.Name;
+                    std::transform(addedLower.begin(), addedLower.end(), addedLower.begin(), ::tolower);
+                    existingByName[addedLower] = (int)lug->Entries.size();
+                    lug->Entries.push_back(le);
+                }
+
+                asset.IsHandled = true;
+                audioInjected = true;
+            }
+
+            if (audioInjected) {
+                lug->IsDirty = true;
+                bank->IsDirty = true;
+            }
+            return;
         }
 
-        if (audioInjected) {
-            if (bank->LugParserPtr) bank->LugParserPtr->IsDirty = true;
-            bank->IsDirty = true;
+        // --- CASE 2: .LUT Dialogue Audio Bank (dialogue.lut, dialogue2.lut, scriptdialogue.lut, scriptdialogue2.lut) ---
+        if (bank->AudioParser) {
+            auto& ap = bank->AudioParser;
+            std::string headerName = GetHeaderName(bank->FileName);
+            std::string headerLower = headerName;
+            std::transform(headerLower.begin(), headerLower.end(), headerLower.begin(), ::tolower);
+
+            int hIdx = FindHeaderIndex(headerName);
+            std::map<std::string, uint32_t> headerSymbols;
+            uint32_t maxID = 0;
+
+            if (hIdx != -1) {
+                std::regex entryRegex(R"(([A-Za-z0-9_]+)\s*=\s*(\d+))");
+                const std::string& content = g_DefWorkspace.AllEnums[hIdx].FullContent;
+                for (auto it = std::sregex_iterator(content.begin(), content.end(), entryRegex); it != std::sregex_iterator(); ++it) {
+                    std::string sym = (*it)[1].str();
+                    std::string symUpper = sym;
+                    std::transform(symUpper.begin(), symUpper.end(), symUpper.begin(), ::toupper);
+                    uint32_t id = 0;
+                    try { id = (uint32_t)std::stoul((*it)[2].str()); } catch (...) { continue; }
+                    headerSymbols[symUpper] = id;
+                    if (id > maxID) maxID = id;
+                }
+            }
+
+            std::map<uint32_t, int> existingLutIdxByID;
+            for (int i = 0; i < (int)ap->Entries.size(); ++i) {
+                uint32_t sid = ap->Entries[i].SoundID;
+                existingLutIdxByID[sid] = i;
+                if (sid > maxID) maxID = sid;
+            }
+
+            bool headerModified = false;
+
+            for (auto& [key, asset] : ModBankPatcher::g_ActiveModAssets) {
+                if (asset.IsHandled) continue;
+                size_t firstSlash = key.find('/');
+                if (firstSlash == std::string::npos) continue;
+                if (key.substr(0, firstSlash) != lowerBankName) continue;
+
+                std::vector<uint8_t> buffer;
+                if (!readFileBytes(asset.ResourcePath, buffer)) continue;
+
+                // Determine the SND_ symbol name for this .lut entry
+                std::string symUpper = asset.SoundSymbol;
+                if (symUpper.empty() && !asset.DevName.empty() && asset.DevName.rfind("Sound ID ", 0) != 0) {
+                    symUpper = asset.DevName;
+                }
+                std::transform(symUpper.begin(), symUpper.end(), symUpper.begin(), ::toupper);
+
+                uint32_t targetID = 0;
+                bool isNewSymbol = false;
+
+                if (!symUpper.empty() && headerSymbols.count(symUpper)) {
+                    // Existing symbol (vanilla override or earlier mod) -> reuse exact ID
+                    targetID = headerSymbols[symUpper];
+                }
+                else if (symUpper.empty() && asset.EntryID > 0 && existingLutIdxByID.count(asset.EntryID)) {
+                    // Legacy override matched by original SoundID
+                    targetID = asset.EntryID;
+                }
+                else {
+                    // Brand-new dialogue audio entry -> allocate next free ID
+                    maxID++;
+                    targetID = maxID;
+                    if (!symUpper.empty()) isNewSymbol = true;
+                }
+
+                // Stamp resolved SoundID into the first 4 bytes of the .lut blob header
+                if (buffer.size() >= 4) {
+                    memcpy(buffer.data(), &targetID, 4);
+                }
+
+                if (existingLutIdxByID.count(targetID)) {
+                    int idx = existingLutIdxByID[targetID];
+                    ap->Entries[idx].Length = (uint32_t)buffer.size();
+                }
+                else {
+                    LookupEntry newEntry;
+                    newEntry.SoundID = targetID;
+                    newEntry.Length = (uint32_t)buffer.size();
+                    newEntry.Offset = 0;
+                    existingLutIdxByID[targetID] = (int)ap->Entries.size();
+                    ap->Entries.push_back(newEntry);
+                }
+
+                ap->ModifiedCache[targetID] = buffer;
+
+                if (isNewSymbol && hIdx != -1) {
+                    InjectHeaderDefinition(hIdx, symUpper, targetID);
+                    headerSymbols[symUpper] = targetID;
+                    headerModified = true;
+                }
+
+                if (!symUpper.empty()) {
+                    g_ResolvedSoundIDs[headerLower][symUpper] = targetID;
+                }
+                if (asset.EntryID > 0) {
+                    g_ResolvedSoundIDsByOrigID[headerLower][asset.EntryID] = targetID;
+                }
+
+                asset.IsHandled = true;
+                audioInjected = true;
+            }
+
+            if (headerModified && hIdx != -1) {
+                std::ofstream outHdr(g_DefWorkspace.AllEnums[hIdx].FilePath, std::ios::binary | std::ios::trunc);
+                if (outHdr.is_open()) {
+                    outHdr << g_DefWorkspace.AllEnums[hIdx].FullContent;
+                    outHdr.close();
+                }
+            }
+
+            if (audioInjected) {
+                ap->IsDirty = true;
+                bank->IsDirty = true;
+            }
         }
     }
 

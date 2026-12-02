@@ -1297,8 +1297,12 @@ inline void DrawModPackageWindow() {
                             }
                         };
 
-                        // Add the primary dragged entry
-                        addEntryToPackage(entry.ID, entry.Name, entry.Type, bank.Type, bank.FileName, currentSubBank, bank.FullPath);
+                        // Add the primary dragged entry (for .lut audio entries, prefer the SND_ FriendlyName over "Sound ID N")
+                        std::string primaryEntryName = entry.Name;
+                        if (bank.Type == EBankType::Audio && !entry.FriendlyName.empty() && entry.FriendlyName.rfind("Sound ID ", 0) != 0) {
+                            primaryEntryName = entry.FriendlyName;
+                        }
+                        addEntryToPackage(entry.ID, primaryEntryName, entry.Type, bank.Type, bank.FileName, currentSubBank, bank.FullPath);
 
                         // 2. THE AUDIO CASCADE: Auto-Pull Linked Audio using Text Entry's SpeechBank
                         if (bank.Type == EBankType::Text && entry.Type == 0) {
@@ -1376,7 +1380,11 @@ inline void DrawModPackageWindow() {
                                                 if (lowerB == targetLutName) {
                                                     for (auto& depEntry : openBank.Entries) {
                                                         if (depEntry.ID == targetAudioID) {
-                                                            addEntryToPackage(depEntry.ID, depEntry.Name, depEntry.Type, openBank.Type, openBank.FileName, "N/A", openBank.FullPath);
+                                                            std::string lutStageName = expectedSND;
+                                                            if (!depEntry.FriendlyName.empty() && depEntry.FriendlyName.rfind("Sound ID ", 0) != 0) {
+                                                                lutStageName = depEntry.FriendlyName;
+                                                            }
+                                                            addEntryToPackage(depEntry.ID, lutStageName, depEntry.Type, openBank.Type, openBank.FileName, "N/A", openBank.FullPath);
                                                         }
                                                     }
                                                 }

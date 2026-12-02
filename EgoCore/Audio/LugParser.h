@@ -385,7 +385,7 @@ public:
             }
         }
 
-        std::string tmp = path + ".tmp";
+        std::string tmp = path + ".ecsave";
         std::ofstream out(tmp, std::ios::binary);
         if (!out.is_open()) return false;
 

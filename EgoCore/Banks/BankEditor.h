@@ -1464,8 +1464,8 @@ inline void SaveBigBank(LoadedBank* bank) {
                             g_LipSyncState.Stream->close();
 
                             if (dialogueTab) {
-                                SyncBankEnums(dialogueTab);
                                 ReloadBankInPlace(dialogueTab);
+                                SyncBankEnums(dialogueTab);
                             }
                             g_BankStatus = "Dialogue Bank Compiled Successfully (Cascade)!";
                         }

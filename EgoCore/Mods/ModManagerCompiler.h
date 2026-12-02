@@ -53,12 +53,28 @@ struct ModAssetOverride {
     std::string TexMapPath;
     std::string ParticleMapPath;
     std::string DevName;
+    std::string SoundSymbol;
     int32_t EntryType = -1;
     uint32_t EntryID = 0;
+    // Optional .lug audio metadata for newly added sound entries
+    std::string LugGroup;
+    std::string LugFullPath;
+    uint16_t LugFormat = 0x0069;
+    uint16_t LugChannels = 1;
+    uint32_t LugSampleRate = 22050;
+    uint32_t LugPriority = 1;
+    float LugVolume = 1.0f;
+    float LugPitch = 1.0f;
+    uint32_t LugLoopCount = 0;
     bool IsHandled = false;
 };
 
 inline std::map<std::string, uint32_t> g_LiveBankIDs;
+// Shared Sound ID resolution maps populated when .lut banks are patched and consumed by dialogue.big:
+// headerLower (e.g. "dialoguesnds.h") -> UPPER_SOUND_SYMBOL -> resolved SoundID
+inline std::map<std::string, std::map<std::string, uint32_t>> g_ResolvedSoundIDs;
+// Fallback for legacy packages without SoundSymbol: headerLower -> original packaged EntryID -> resolved SoundID
+inline std::map<std::string, std::map<uint32_t, uint32_t>> g_ResolvedSoundIDsByOrigID;
 
 class ModBankPatcher {
 public:
@@ -114,6 +130,36 @@ public:
                                     }
                                     else if (line.rfind("DevName=", 0) == 0) {
                                         asset.DevName = line.substr(8);
+                                    }
+                                    else if (line.rfind("SoundSymbol=", 0) == 0) {
+                                        asset.SoundSymbol = line.substr(12);
+                                    }
+                                    else if (line.rfind("LugGroup=", 0) == 0) {
+                                        asset.LugGroup = line.substr(9);
+                                    }
+                                    else if (line.rfind("LugFullPath=", 0) == 0) {
+                                        asset.LugFullPath = line.substr(12);
+                                    }
+                                    else if (line.rfind("LugFormat=", 0) == 0) {
+                                        try { asset.LugFormat = (uint16_t)std::stoul(line.substr(10)); } catch (...) {}
+                                    }
+                                    else if (line.rfind("LugChannels=", 0) == 0) {
+                                        try { asset.LugChannels = (uint16_t)std::stoul(line.substr(12)); } catch (...) {}
+                                    }
+                                    else if (line.rfind("LugSampleRate=", 0) == 0) {
+                                        try { asset.LugSampleRate = (uint32_t)std::stoul(line.substr(14)); } catch (...) {}
+                                    }
+                                    else if (line.rfind("LugPriority=", 0) == 0) {
+                                        try { asset.LugPriority = (uint32_t)std::stoul(line.substr(12)); } catch (...) {}
+                                    }
+                                    else if (line.rfind("LugVolume=", 0) == 0) {
+                                        try { asset.LugVolume = std::stof(line.substr(10)); } catch (...) {}
+                                    }
+                                    else if (line.rfind("LugPitch=", 0) == 0) {
+                                        try { asset.LugPitch = std::stof(line.substr(9)); } catch (...) {}
+                                    }
+                                    else if (line.rfind("LugLoopCount=", 0) == 0) {
+                                        try { asset.LugLoopCount = (uint32_t)std::stoul(line.substr(13)); } catch (...) {}
                                     }
                                 }
                                 metaIn.close();
@@ -284,30 +330,124 @@ public:
         for (auto& [sbName, pendingList] : pendingPerSubbank) {
             PatchSubBank* targetPSB = nullptr;
             for (auto& psb : subBanks) { if (psb.Info.Name == sbName) { targetPSB = &psb; break; } }
-            if (!targetPSB) continue;
 
-            std::set<uint32_t> usedIDs;
-            for (auto& psbU : subBanks) for (auto& eU : psbU.Entries) usedIDs.insert(eU.ID);
-            for (auto& item : pendingList) {
-                if (item.ResolvedID != 0 && usedIDs.count(item.ResolvedID)) item.ResolvedID = 0; // ID taken by an earlier mod/vanilla
-                if (item.ResolvedID == 0) {
-                    highestID++;
-                    item.ResolvedID = highestID;
-                    usedIDs.insert(highestID);
-                } else if (item.ResolvedID > highestID) {
-                    highestID = item.ResolvedID;
+            // Cross-language fallback for dialogue.big (e.g. LIPSYNC_ENGLISH_MAIN -> LIPSYNC_GERMAN_MAIN)
+            if (!targetPSB && lowerBankName == "dialogue.big") {
+                std::string sbUpper = sbName;
+                std::transform(sbUpper.begin(), sbUpper.end(), sbUpper.begin(), ::toupper);
+                std::string wantSuffix;
+                if (sbUpper.find("_MAIN_2") != std::string::npos) wantSuffix = "_MAIN_2";
+                else if (sbUpper.find("_MAIN") != std::string::npos) wantSuffix = "_MAIN";
+                else if (sbUpper.find("_SCRIPT_2") != std::string::npos) wantSuffix = "_SCRIPT_2";
+                else if (sbUpper.find("_SCRIPT") != std::string::npos) wantSuffix = "_SCRIPT";
+
+                if (!wantSuffix.empty()) {
+                    for (auto& psb : subBanks) {
+                        std::string psbUpper = psb.Info.Name;
+                        std::transform(psbUpper.begin(), psbUpper.end(), psbUpper.begin(), ::toupper);
+                        if (wantSuffix == "_MAIN" && psbUpper.find("_MAIN_2") != std::string::npos) continue;
+                        if (wantSuffix == "_SCRIPT" && psbUpper.find("_SCRIPT_2") != std::string::npos) continue;
+                        if (psbUpper.find(wantSuffix) != std::string::npos) { targetPSB = &psb; break; }
+                    }
                 }
             }
+            if (!targetPSB) continue;
 
-            std::sort(pendingList.begin(), pendingList.end(), [](const PendingNewEntry& a, const PendingNewEntry& b) {
+            // For dialogue.big, IDs are scoped per sub-bank and must match the resolved .lut / *snds.h SoundID
+            bool isDialogueBank = (lowerBankName == "dialogue.big");
+            std::string dialogueHeaderLower;
+            if (isDialogueBank) {
+                dialogueHeaderLower = GetHeaderForSubBank(targetPSB->Info.Name);
+                std::transform(dialogueHeaderLower.begin(), dialogueHeaderLower.end(), dialogueHeaderLower.begin(), ::tolower);
+            }
+
+            std::set<uint32_t> usedIDs;
+            uint32_t localHighestID = highestID;
+            if (isDialogueBank) {
+                localHighestID = 0;
+                for (auto& eU : targetPSB->Entries) {
+                    usedIDs.insert(eU.ID);
+                    if (eU.ID > localHighestID) localHighestID = eU.ID;
+                }
+            }
+            else {
+                for (auto& psbU : subBanks) for (auto& eU : psbU.Entries) usedIDs.insert(eU.ID);
+            }
+
+            std::vector<PendingNewEntry> toAppend;
+            for (auto& item : pendingList) {
+                uint32_t syncedSoundID = 0;
+                if (isDialogueBank && !dialogueHeaderLower.empty()) {
+                    if (!item.Asset->SoundSymbol.empty()) {
+                        std::string symUpper = item.Asset->SoundSymbol;
+                        std::transform(symUpper.begin(), symUpper.end(), symUpper.begin(), ::toupper);
+                        if (g_ResolvedSoundIDs.count(dialogueHeaderLower) &&
+                            g_ResolvedSoundIDs[dialogueHeaderLower].count(symUpper)) {
+                            syncedSoundID = g_ResolvedSoundIDs[dialogueHeaderLower][symUpper];
+                        }
+                    }
+                    if (syncedSoundID == 0 && item.Asset->EntryID > 0) {
+                        if (g_ResolvedSoundIDsByOrigID.count(dialogueHeaderLower) &&
+                            g_ResolvedSoundIDsByOrigID[dialogueHeaderLower].count(item.Asset->EntryID)) {
+                            syncedSoundID = g_ResolvedSoundIDsByOrigID[dialogueHeaderLower][item.Asset->EntryID];
+                        }
+                    }
+                }
+
+                if (syncedSoundID > 0) {
+                    // Check if targetPSB already has an entry with this resolved SoundID -> replace in place
+                    bool replacedExisting = false;
+                    for (size_t idx = 0; idx < targetPSB->Entries.size(); ++idx) {
+                        if (targetPSB->Entries[idx].ID == syncedSoundID) {
+                            targetPSB->Entries[idx].Size = (uint32_t)fs::file_size(item.Asset->ResourcePath);
+                            if (item.Asset->EntryType != -1) targetPSB->Entries[idx].Type = item.Asset->EntryType;
+                            if (!item.Asset->HeaderPath.empty() && fs::exists(item.Asset->HeaderPath)) {
+                                targetPSB->Entries[idx].InfoSize = (uint32_t)fs::file_size(item.Asset->HeaderPath);
+                                targetPSB->MetaList[idx].resize(targetPSB->Entries[idx].InfoSize);
+                                std::ifstream hdrIn(item.Asset->HeaderPath, std::ios::binary);
+                                hdrIn.read((char*)targetPSB->MetaList[idx].data(), targetPSB->Entries[idx].InfoSize);
+                            }
+                            targetPSB->IsModded[idx] = true;
+                            targetPSB->ModResPath[idx] = item.Asset->ResourcePath;
+                            item.Asset->IsHandled = true;
+                            replacedExisting = true;
+                            break;
+                        }
+                    }
+                    if (replacedExisting) continue;
+
+                    item.ResolvedID = syncedSoundID;
+                    usedIDs.insert(syncedSoundID);
+                    if (syncedSoundID > localHighestID) localHighestID = syncedSoundID;
+                    toAppend.push_back(item);
+                    continue;
+                }
+
+                if (item.ResolvedID != 0 && usedIDs.count(item.ResolvedID)) item.ResolvedID = 0; // ID taken by an earlier mod/vanilla
+                if (item.ResolvedID == 0) {
+                    localHighestID++;
+                    item.ResolvedID = localHighestID;
+                    usedIDs.insert(localHighestID);
+                } else if (item.ResolvedID > localHighestID) {
+                    localHighestID = item.ResolvedID;
+                }
+                toAppend.push_back(item);
+            }
+            if (!isDialogueBank) highestID = localHighestID;
+
+            std::sort(toAppend.begin(), toAppend.end(), [](const PendingNewEntry& a, const PendingNewEntry& b) {
                 return a.ResolvedID < b.ResolvedID;
             });
 
-            for (auto& item : pendingList) {
+            for (auto& item : toAppend) {
                 auto& asset = *item.Asset;
                 BankEntry newEntry;
                 newEntry.ID = item.ResolvedID;
-                if (!asset.DevName.empty()) newEntry.Name = asset.DevName;
+                if (isDialogueBank) {
+                    std::string prefix = GetPrefixForSubBank(targetPSB->Info.Name);
+                    newEntry.Name = prefix + "_" + std::to_string(newEntry.ID);
+                }
+                else if (!asset.DevName.empty()) newEntry.Name = asset.DevName;
                 else newEntry.Name = fs::path(asset.ResourcePath).stem().string();
                 if (asset.EntryType != -1) {
                     newEntry.Type = asset.EntryType;
@@ -1042,6 +1182,28 @@ public:
             for (auto& b : g_OpenBanks) { if (b.FileName == entry.BankName) { targetBank = &b; break; } }
             if (!targetBank) continue;
 
+            // Ensure the correct sub-bank is loaded into targetBank->Entries before looking up the entry
+            if (!targetBank->SubBanks.empty() && !entry.SubBankName.empty() && entry.SubBankName != "N/A") {
+                std::string wantSb = entry.SubBankName;
+                std::transform(wantSb.begin(), wantSb.end(), wantSb.begin(), ::tolower);
+                bool needSwitch = true;
+                if (targetBank->ActiveSubBankIndex >= 0 && targetBank->ActiveSubBankIndex < (int)targetBank->SubBanks.size()) {
+                    std::string curSb = targetBank->SubBanks[targetBank->ActiveSubBankIndex].Name;
+                    std::transform(curSb.begin(), curSb.end(), curSb.begin(), ::tolower);
+                    if (curSb == wantSb) needSwitch = false;
+                }
+                if (needSwitch) {
+                    for (int s = 0; s < (int)targetBank->SubBanks.size(); ++s) {
+                        std::string sbNameLower = targetBank->SubBanks[s].Name;
+                        std::transform(sbNameLower.begin(), sbNameLower.end(), sbNameLower.begin(), ::tolower);
+                        if (sbNameLower == wantSb) {
+                            LoadSubBankEntries(targetBank, s);
+                            break;
+                        }
+                    }
+                }
+            }
+
             int entryIndex = -1;
             for (int i = 0; i < (int)targetBank->Entries.size(); ++i) {
                 if (targetBank->Entries[i].ID == entry.EntryID) { entryIndex = i; break; }
@@ -1051,6 +1213,28 @@ public:
             const auto& bankEntry = targetBank->Entries[entryIndex];
             std::string safeEntryName = NormalizeBankEntryName(entry.EntryName);
             std::string resourcePath = targetDir + "\\" + safeEntryName + ".resource";
+
+            // Resolve SoundSymbol for .lut audio entries and dialogue.big lipsync entries
+            std::string soundSymbol = "";
+            if (targetBank->Type == EBankType::Audio && !targetBank->LugParserPtr) {
+                if (!entry.EntryName.empty() && entry.EntryName.rfind("Sound ID ", 0) != 0) {
+                    soundSymbol = entry.EntryName;
+                }
+                else if (!bankEntry.FriendlyName.empty() && bankEntry.FriendlyName.rfind("Sound ID ", 0) != 0) {
+                    soundSymbol = bankEntry.FriendlyName;
+                }
+                else {
+                    auto fMap = BuildFriendlyNameMap(GetHeaderName(entry.BankName));
+                    if (fMap.count(bankEntry.ID)) soundSymbol = fMap[bankEntry.ID];
+                }
+            }
+            else if (targetBank->Type == EBankType::Dialogue) {
+                std::string hdrName = GetHeaderForSubBank(entry.SubBankName);
+                if (!hdrName.empty()) {
+                    auto fMap = BuildFriendlyNameMap(hdrName);
+                    if (fMap.count(bankEntry.ID)) soundSymbol = fMap[bankEntry.ID];
+                }
+            }
 
             std::string metaPath = targetDir + "\\" + safeEntryName + ".meta";
             std::ofstream metaFile(metaPath);
@@ -1063,12 +1247,34 @@ public:
                 if (!entry.EntryName.empty()) {
                     metaFile << "DevName=" << entry.EntryName << "\n";
                 }
+                if (!soundSymbol.empty()) {
+                    metaFile << "SoundSymbol=" << soundSymbol << "\n";
+                }
+                if (targetBank->Type == EBankType::Audio && targetBank->LugParserPtr &&
+                    entryIndex >= 0 && entryIndex < (int)targetBank->LugParserPtr->Entries.size()) {
+                    const auto& le = targetBank->LugParserPtr->Entries[entryIndex];
+                    metaFile << "LugGroup=" << le.GroupName << "\n";
+                    metaFile << "LugFullPath=" << le.FullPath << "\n";
+                    metaFile << "LugFormat=" << le.FormatTag << "\n";
+                    metaFile << "LugChannels=" << le.Channels << "\n";
+                    metaFile << "LugSampleRate=" << le.SampleRate << "\n";
+                    metaFile << "LugPriority=" << le.Priority << "\n";
+                    metaFile << "LugVolume=" << le.Volume << "\n";
+                    metaFile << "LugPitch=" << le.Pitch << "\n";
+                    metaFile << "LugLoopCount=" << le.LoopCount << "\n";
+                }
                 metaFile.close();
             }
 
             std::vector<uint8_t> finalResourceData;
 
-            if (targetBank->ModifiedEntryData.count(entryIndex)) {
+            if (targetBank->Type == EBankType::Audio && targetBank->LugParserPtr) {
+                finalResourceData = targetBank->LugParserPtr->GetAudioBlob(entryIndex);
+            }
+            else if (targetBank->Type == EBankType::Audio && targetBank->AudioParser) {
+                finalResourceData = targetBank->AudioParser->GetRawBlob(entryIndex);
+            }
+            else if (targetBank->ModifiedEntryData.count(entryIndex)) {
                 finalResourceData = targetBank->ModifiedEntryData[entryIndex];
             }
             else if (bankEntry.Size > 0) {
