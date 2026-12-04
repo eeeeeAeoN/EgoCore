@@ -2349,7 +2349,11 @@ void BackgroundTreeBuilder::generateNodePatches(
     if (!node) return;
 
     WaterShoreCalculator waterContext;
-    waterContext.init(lev, worldX, worldY, neighbors);
+    if (settings.worldWaterBodies) {
+        waterContext.initFromWorldBodies(*settings.worldWaterBodies);
+    } else {
+        waterContext.init(lev, worldX, worldY, neighbors);
+    }
 
     struct PatchBuildTask {
         BgLodInfo* lodPtr = nullptr;

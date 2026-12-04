@@ -140,6 +140,7 @@ struct BgTreeSettings {
     bool shareLodBands = false;
     int maxLodBand = 7;
     bool enableRangeCompression = true;
+    const std::vector<WaterBody>* worldWaterBodies = nullptr;
 };
 
 class BackgroundTreeBuilder {

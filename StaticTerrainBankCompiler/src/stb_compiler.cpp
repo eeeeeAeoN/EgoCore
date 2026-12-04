@@ -1515,6 +1515,23 @@ CompileResult StbCompiler::compileWorld(const CompilerConfig& inConfig) {
             worldWaterBodies = MeshBuilder::buildWorldWaterBodies(perMapShore);
             log("World water bodies: " + std::to_string(worldWaterBodies->size()));
         }
+        std::vector<WaterBody> bgWorldWaterBodies;
+        if (worldWaterBodies) {
+            bgWorldWaterBodies.reserve(worldWaterBodies->size());
+            for (const auto& mb : *worldWaterBodies) {
+                WaterBody wb;
+                wb.points.reserve(mb.points.size());
+                for (const auto& pt : mb.points) {
+                    wb.points.push_back({pt.x, pt.y});
+                }
+                wb.minX = mb.minX;
+                wb.maxX = mb.maxX;
+                wb.minY = mb.minY;
+                wb.maxY = mb.maxY;
+                wb.span = mb.span;
+                bgWorldWaterBodies.push_back(std::move(wb));
+            }
+        }
         secShore = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - shoreT0).count();
         // 13. Pass 1: Compile each map in optimal Morton build order
         for (size_t orderIdx = 0; orderIdx < finalMapOrder.size(); ++orderIdx) {
@@ -1678,6 +1695,7 @@ CompileResult StbCompiler::compileWorld(const CompilerConfig& inConfig) {
             bgSettings.shareLodBands = config.shareLodBands;
             bgSettings.maxLodBand = config.maxLodBand;
             bgSettings.enableRangeCompression = config.enableRangeCompression;
+            bgSettings.worldWaterBodies = worldWaterBodies ? &bgWorldWaterBodies : nullptr;
 
             auto bgResult = invokeBgTreeBuild(
                 lev, themeMaterials,

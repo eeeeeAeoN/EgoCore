@@ -20,11 +20,31 @@ struct FSEEntity {
 };
 
 struct FSEQuest {
+    std::string Key;
     std::string Name;
     std::string File;
-    int ID;
+    int ID = 0;
+    std::string Section;
+    bool HasSection = false;
+    bool IsMaster = false;
+    bool NoMasterData = false;
     std::vector<FSEEntity> Entities;
     std::vector<std::string> ExtraScripts;
+
+    std::string GetFolder() const {
+        if (!File.empty()) {
+            fs::path parent = fs::path(File).parent_path();
+            if (!parent.empty()) return parent.generic_string();
+        }
+        return !Key.empty() ? Key : Name;
+    }
+
+    std::string GetMainFileStem() const {
+        if (!File.empty()) {
+            return fs::path(File).filename().string();
+        }
+        return !Key.empty() ? Key : Name;
+    }
 };
 
 struct FSEDragPayload {
@@ -83,13 +103,15 @@ inline bool CheckFSEInstalled(const std::string& gameRoot) {
 
 inline void ScanExtraScripts(FSEQuest& quest) {
     quest.ExtraScripts.clear();
-    fs::path questDir = fs::path(g_FSEWorkspace.FSERoot) / quest.Name;
+    std::string folder = quest.GetFolder();
+    std::string mainStem = quest.GetMainFileStem();
+    fs::path questDir = fs::path(g_FSEWorkspace.FSERoot) / folder;
     if (!fs::exists(questDir)) return;
 
     for (const auto& entry : fs::directory_iterator(questDir)) {
         if (entry.is_regular_file() && entry.path().extension() == ".lua") {
             std::string filename = entry.path().stem().string();
-            if (filename != quest.Name) {
+            if (filename != mainStem) {
                 quest.ExtraScripts.push_back(filename);
             }
         }
@@ -112,51 +134,128 @@ inline void LoadQuestsLua() {
     bool inQuest = false;
     bool inEntities = false;
 
-    std::regex questStartRegex("([a-zA-Z0-9_]+)\\s*=\\s*\\{");
-    std::regex propNameRegex("name\\s*=\\s*\"([^\"]+)\"");
-    std::regex propFileRegex("file\\s*=\\s*\"([^\"]+)\"");
-    std::regex propIdRegex("id\\s*=\\s*(\\d+)");
-    std::regex entityScriptsStartRegex("entity_scripts\\s*=\\s*\\{");
-    std::regex entityRegex("\\{\\s*name\\s*=\\s*\"([^\"]+)\",\\s*file\\s*=\\s*\"([^\"]+)\",\\s*id\\s*=\\s*(\\d+)\\s*\\}");
+    std::regex questStartRegex(R"(([a-zA-Z0-9_]+)\s*=\s*\{)");
+    std::regex propNameRegex(R"(\bname\s*=\s*["']([^"']*)["'])");
+    std::regex propFileRegex(R"(\bfile\s*=\s*["']([^"']*)["'])");
+    std::regex propIdRegex(R"(\bid\s*=\s*(\d+))");
+    std::regex propSectionRegex(R"(\bsection\s*=\s*["']([^"']*)["'])");
+    std::regex propIsMasterRegex(R"(\bis_master\s*=\s*(true|false))");
+    std::regex propNoMasterDataRegex(R"(\bno_master_data\s*=\s*(true|false))");
+    std::regex entityScriptsStartRegex(R"(\bentity_scripts\s*=\s*\{)");
+    std::regex keyedEntityRegex(R"(([a-zA-Z0-9_]+)\s*=\s*\{([^}]*)\})");
+    std::regex anonEntityRegex(R"(\{([^}]*)\})");
+
+    auto parseEntitiesFromText = [&](const std::string& text) {
+        std::smatch km;
+        if (std::regex_search(text, km, keyedEntityRegex)) {
+            FSEEntity e;
+            e.Name = km[1].str();
+            e.ID = 0;
+            std::string body = km[2].str();
+            std::smatch m;
+            if (std::regex_search(body, m, propNameRegex)) e.Name = m[1].str();
+            if (std::regex_search(body, m, propFileRegex)) e.File = m[1].str();
+            if (std::regex_search(body, m, propIdRegex)) e.ID = std::stoi(m[1].str());
+            if (!e.Name.empty() && !e.File.empty()) {
+                currentQuest.Entities.push_back(e);
+            }
+            return;
+        }
+
+        std::sregex_iterator it(text.begin(), text.end(), anonEntityRegex);
+        std::sregex_iterator end;
+        for (; it != end; ++it) {
+            std::string body = (*it)[1].str();
+            FSEEntity e;
+            e.ID = 0;
+            std::smatch m;
+            if (std::regex_search(body, m, propNameRegex)) e.Name = m[1].str();
+            if (std::regex_search(body, m, propFileRegex)) e.File = m[1].str();
+            if (std::regex_search(body, m, propIdRegex)) e.ID = std::stoi(m[1].str());
+            if (!e.Name.empty() && !e.File.empty()) {
+                currentQuest.Entities.push_back(e);
+            }
+        }
+    };
 
     while (std::getline(file, line)) {
+        size_t first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) continue;
+        size_t last = line.find_last_not_of(" \t\r\n");
+        std::string trimmed = line.substr(first, last - first + 1);
+
+        if (trimmed.rfind("--", 0) == 0) continue;
+
         std::smatch match;
-        std::string trimmed = line;
-        trimmed.erase(0, trimmed.find_first_not_of(" \t\r\n"));
 
         if (!inQuest) {
-            if (trimmed.find("Quests") != std::string::npos && trimmed.find("=") != std::string::npos) continue;
+            if (trimmed.find("Quests") != std::string::npos && trimmed.find('=') != std::string::npos) continue;
 
-            if (std::regex_search(line, match, questStartRegex)) {
+            if (std::regex_search(trimmed, match, questStartRegex)) {
                 inQuest = true;
+                inEntities = false;
                 currentQuest = FSEQuest();
+                currentQuest.Key = match[1].str();
             }
         }
         else if (!inEntities) {
-            if (std::regex_search(line, match, propNameRegex)) currentQuest.Name = match[1].str();
-            else if (std::regex_search(line, match, propFileRegex)) currentQuest.File = match[1].str();
-            else if (std::regex_search(line, match, propIdRegex)) currentQuest.ID = std::stoi(match[1].str());
-            else if (std::regex_search(line, match, entityScriptsStartRegex)) {
-                inEntities = true;
-            }
-            else if (trimmed == "}," || trimmed == "}") {
+            if (trimmed == "}," || trimmed == "}") {
+                if (currentQuest.Name.empty() && !currentQuest.Key.empty()) {
+                    currentQuest.Name = currentQuest.Key;
+                }
                 if (!currentQuest.Name.empty()) {
                     ScanExtraScripts(currentQuest);
                     g_FSEWorkspace.Quests.push_back(currentQuest);
                 }
                 inQuest = false;
+                continue;
+            }
+
+            if (std::regex_search(trimmed, match, propNameRegex)) currentQuest.Name = match[1].str();
+            if (std::regex_search(trimmed, match, propFileRegex)) currentQuest.File = match[1].str();
+            if (std::regex_search(trimmed, match, propIdRegex)) currentQuest.ID = std::stoi(match[1].str());
+            if (std::regex_search(trimmed, match, propSectionRegex)) {
+                currentQuest.Section = match[1].str();
+                currentQuest.HasSection = true;
+            }
+            if (std::regex_search(trimmed, match, propIsMasterRegex)) {
+                currentQuest.IsMaster = (match[1].str() == "true");
+            }
+            if (std::regex_search(trimmed, match, propNoMasterDataRegex)) {
+                currentQuest.NoMasterData = (match[1].str() == "true");
+            }
+
+            if (std::regex_search(trimmed, match, entityScriptsStartRegex)) {
+                size_t openBrace = match.position(0) + match.length(0) - 1;
+                int depth = 0;
+                size_t closeBrace = std::string::npos;
+                for (size_t pos = openBrace; pos < trimmed.size(); ++pos) {
+                    if (trimmed[pos] == '{') depth++;
+                    else if (trimmed[pos] == '}') {
+                        depth--;
+                        if (depth == 0) {
+                            closeBrace = pos;
+                            break;
+                        }
+                    }
+                }
+                if (closeBrace != std::string::npos) {
+                    std::string inside = trimmed.substr(openBrace + 1, closeBrace - openBrace - 1);
+                    if (!inside.empty()) {
+                        parseEntitiesFromText(inside);
+                    }
+                }
+                else {
+                    inEntities = true;
+                }
             }
         }
         else {
-            if (std::regex_search(line, match, entityRegex)) {
-                FSEEntity e;
-                e.Name = match[1].str();
-                e.File = match[2].str();
-                e.ID = std::stoi(match[3].str());
-                currentQuest.Entities.push_back(e);
-            }
-            else if (trimmed == "}" || trimmed == "},") {
+            if (trimmed == "}" || trimmed == "},") {
                 inEntities = false;
+            }
+            else {
+                parseEntitiesFromText(trimmed);
             }
         }
     }
@@ -170,10 +269,21 @@ inline void SaveQuestsLua() {
     out << "Quests = {\n\n";
     for (size_t i = 0; i < g_FSEWorkspace.Quests.size(); ++i) {
         const auto& q = g_FSEWorkspace.Quests[i];
-        out << "    " << q.Name << " = {\n";
+        std::string key = !q.Key.empty() ? q.Key : q.Name;
+        out << "    " << key << " = {\n";
         out << "        name = \"" << q.Name << "\",\n";
         out << "        file = \"" << q.File << "\",\n";
-        out << "        id = " << q.ID << ",\n\n";
+        out << "        id = " << q.ID << ",\n";
+        if (q.HasSection) {
+            out << "        section = \"" << q.Section << "\",\n";
+        }
+        if (q.IsMaster) {
+            out << "        is_master = true,\n";
+        }
+        if (q.NoMasterData) {
+            out << "        no_master_data = true,\n";
+        }
+        out << "\n";
         if (q.Entities.empty()) {
             out << "        entity_scripts = {}\n";
         }
@@ -225,6 +335,7 @@ inline void CreateFSEFileIfMissing(const std::string& path, const std::string& d
 
 inline void CreateFSEQuest(const std::string& name) {
     FSEQuest q;
+    q.Key = name;
     q.Name = name;
     q.File = name + "/" + name;
     q.ID = GetNextQuestID();
@@ -246,15 +357,16 @@ inline void CreateFSEQuest(const std::string& name) {
 inline void CreateFSEEntity(int questIdx, const std::string& name) {
     if (questIdx < 0 || questIdx >= g_FSEWorkspace.Quests.size()) return;
     FSEQuest& q = g_FSEWorkspace.Quests[questIdx];
+    std::string folder = q.GetFolder();
 
     FSEEntity e;
     e.Name = name;
-    e.File = q.Name + "/Entities/" + name;
+    e.File = folder + "/Entities/" + name;
     e.ID = GetNextEntityID();
     q.Entities.push_back(e);
     SaveQuestsLua();
 
-    std::string path = (fs::path(g_FSEWorkspace.FSERoot) / q.Name / "Entities" / (name + ".lua")).string();
+    std::string path = (fs::path(g_FSEWorkspace.FSERoot) / folder / "Entities" / (name + ".lua")).string();
     std::string content = "-- Entity: " + name + "\n\nfunction Init(questObject, meObject)\nend\n\nfunction Main(questObject, meObject)\nend\n";
     CreateFSEFileIfMissing(path, content);
 }
@@ -263,7 +375,7 @@ inline void CreateFSEScript(int questIdx, const std::string& name) {
     if (questIdx < 0 || questIdx >= g_FSEWorkspace.Quests.size()) return;
     FSEQuest& q = g_FSEWorkspace.Quests[questIdx];
 
-    std::string path = (fs::path(g_FSEWorkspace.FSERoot) / q.Name / (name + ".lua")).string();
+    std::string path = (fs::path(g_FSEWorkspace.FSERoot) / q.GetFolder() / (name + ".lua")).string();
     std::string content = "-- Script: " + name + "\n\nfunction Init(Quest)\nend\n";
     CreateFSEFileIfMissing(path, content);
 
@@ -310,7 +422,7 @@ inline void DeleteFSEQuest(int questIdx) {
     ModPackageTracker::RemoveMark("FSE", questNameToDelete + ".lua");
 
     std::error_code ec;
-    fs::remove_all(fs::path(g_FSEWorkspace.FSERoot) / q.Name, ec);
+    fs::remove_all(fs::path(g_FSEWorkspace.FSERoot) / q.GetFolder(), ec);
     g_FSEWorkspace.Quests.erase(g_FSEWorkspace.Quests.begin() + questIdx);
     SaveQuestsLua();
 
@@ -374,7 +486,7 @@ inline void DeleteFSEScript(int questIdx, const std::string& scriptName) {
     auto& q = g_FSEWorkspace.Quests[questIdx];
     ModPackageTracker::RemoveMark("FSE", scriptName + ".lua");
     std::error_code ec;
-    fs::remove(fs::path(g_FSEWorkspace.FSERoot) / q.Name / (scriptName + ".lua"), ec);
+    fs::remove(fs::path(g_FSEWorkspace.FSERoot) / q.GetFolder() / (scriptName + ".lua"), ec);
     auto it = std::find(q.ExtraScripts.begin(), q.ExtraScripts.end(), scriptName);
     if (it != q.ExtraScripts.end()) q.ExtraScripts.erase(it);
     SaveQuestsLua();
@@ -398,7 +510,7 @@ inline void DuplicateFSEQuest(int questIdx) {
         return false;
     });
 
-    fs::path origDir = fs::path(g_FSEWorkspace.FSERoot) / orig.Name;
+    fs::path origDir = fs::path(g_FSEWorkspace.FSERoot) / orig.GetFolder();
     fs::path newDir = fs::path(g_FSEWorkspace.FSERoot) / newQuestName;
 
     std::error_code ec;
@@ -409,13 +521,14 @@ inline void DuplicateFSEQuest(int questIdx) {
         fs::create_directories(newDir, ec);
     }
 
-    fs::path oldMainFile = newDir / (orig.Name + ".lua");
+    fs::path oldMainFile = newDir / (orig.GetMainFileStem() + ".lua");
     fs::path newMainFile = newDir / (newQuestName + ".lua");
     if (fs::exists(oldMainFile) && oldMainFile != newMainFile) {
         fs::rename(oldMainFile, newMainFile, ec);
     }
 
     FSEQuest newQ;
+    newQ.Key = newQuestName;
     newQ.Name = newQuestName;
     newQ.File = newQuestName + "/" + newQuestName;
     newQ.ID = GetNextQuestID();
@@ -458,7 +571,7 @@ inline void DuplicateFSEEntity(int questIdx, int entityIdx) {
 
     FSEEntity newEnt;
     newEnt.Name = newName;
-    newEnt.File = q.Name + "/Entities/" + newName;
+    newEnt.File = q.GetFolder() + "/Entities/" + newName;
     newEnt.ID = GetNextEntityID();
 
     std::string oldPath = (fs::path(g_FSEWorkspace.FSERoot) / (orig.File + ".lua")).string();
@@ -492,8 +605,9 @@ inline void DuplicateFSEScript(int questIdx, const std::string& scriptName) {
         return false;
     });
 
-    std::string oldPath = (fs::path(g_FSEWorkspace.FSERoot) / q.Name / (scriptName + ".lua")).string();
-    std::string newPath = (fs::path(g_FSEWorkspace.FSERoot) / q.Name / (newName + ".lua")).string();
+    std::string folder = q.GetFolder();
+    std::string oldPath = (fs::path(g_FSEWorkspace.FSERoot) / folder / (scriptName + ".lua")).string();
+    std::string newPath = (fs::path(g_FSEWorkspace.FSERoot) / folder / (newName + ".lua")).string();
 
     std::error_code ec;
     fs::create_directories(fs::path(newPath).parent_path(), ec);
@@ -508,7 +622,7 @@ inline void DuplicateFSEScript(int questIdx, const std::string& scriptName) {
     q.ExtraScripts.push_back(newName);
     SaveQuestsLua();
 
-    LoadFSEScriptContent(q.Name + "/" + newName, EFSEItemType::ExtraScript, questIdx, -1, newName);
+    LoadFSEScriptContent(folder + "/" + newName, EFSEItemType::ExtraScript, questIdx, -1, newName);
 }
 
 inline void DeleteActiveFSEItem() {

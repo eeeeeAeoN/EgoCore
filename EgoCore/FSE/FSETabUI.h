@@ -47,7 +47,7 @@ static void DrawFSETab() {
                     staged.EntryName = mainFileName;
                     staged.TypeName = "FSE Quest Script";
                     staged.BankName = "FSE";
-                    staged.SubBankName = quest.Name;
+                    staged.SubBankName = quest.GetFolder();
                     staged.SourceFullPath = (fs::path(g_FSEWorkspace.FSERoot) / (quest.File + ".lua")).string();
                     ModPackageTracker::ToggleMark(staged);
                 }
@@ -58,8 +58,8 @@ static void DrawFSETab() {
                     staged.EntryName = extraFile;
                     staged.TypeName = "FSE Extra Script";
                     staged.BankName = "FSE";
-                    staged.SubBankName = quest.Name;
-                    staged.SourceFullPath = (fs::path(g_FSEWorkspace.FSERoot) / quest.Name / extraFile).string();
+                    staged.SubBankName = quest.GetFolder();
+                    staged.SourceFullPath = (fs::path(g_FSEWorkspace.FSERoot) / quest.GetFolder() / extraFile).string();
                     ModPackageTracker::ToggleMark(staged);
                 }
                 else if (g_FSEWorkspace.ActiveItemType == EFSEItemType::Entity && g_FSEWorkspace.ActiveEntityIdx >= 0 && g_FSEWorkspace.ActiveEntityIdx < (int)quest.Entities.size()) {
@@ -71,7 +71,7 @@ static void DrawFSETab() {
                     staged.EntryName = entFile;
                     staged.TypeName = "FSE Entity Script";
                     staged.BankName = "FSE";
-                    staged.SubBankName = quest.Name + "\\Entities";
+                    staged.SubBankName = quest.GetFolder() + "\\Entities";
                     staged.SourceFullPath = (fs::path(g_FSEWorkspace.FSERoot) / (ent.File + ".lua")).string();
                     ModPackageTracker::ToggleMark(staged);
                 }
@@ -183,7 +183,7 @@ static void DrawFSETab() {
                     std::transform(sLo.begin(), sLo.end(), sLo.begin(), ::tolower);
                     if (sLo.find(filterLower) == std::string::npos) continue;
                 }
-                std::string relPath = quest.Name + "/" + script;
+                std::string relPath = quest.GetFolder() + "/" + script;
                 matchingScripts.push_back({ EFSEItemType::ExtraScript, i, -1, script, relPath });
             }
 
@@ -365,8 +365,8 @@ static void DrawFSETab() {
                             stagedExtra.EntryName = extraFile;
                             stagedExtra.TypeName = "FSE Extra Script";
                             stagedExtra.BankName = "FSE";
-                            stagedExtra.SubBankName = quest.Name;
-                            stagedExtra.SourceFullPath = (fs::path(g_FSEWorkspace.FSERoot) / quest.Name / extraFile).string();
+                            stagedExtra.SubBankName = quest.GetFolder();
+                            stagedExtra.SourceFullPath = (fs::path(g_FSEWorkspace.FSERoot) / quest.GetFolder() / extraFile).string();
                             if (!ModPackageTracker::IsMarked("FSE", extraFile)) ModPackageTracker::ToggleMark(stagedExtra);
                         }
 
@@ -406,9 +406,9 @@ static void DrawFSETab() {
                 bool isMainMarked = ModPackageTracker::IsMarked("FSE", mainFileName);
 
                 if ((!hasFilter || questMatches || mainMatches) && (!g_FSEWorkspace.ShowMarkedOnly || isMainMarked)) {
-                    bool isMainSelected = (!g_FSEWorkspace.ActiveFilePath.empty() && g_FSEWorkspace.ActiveFilePath.find(quest.File) != std::string::npos);
+                    bool isMainSelected = (g_FSEWorkspace.ActiveItemType == EFSEItemType::QuestMain && g_FSEWorkspace.ActiveQuestIdx == i);
 
-                    std::string mainLabel = "[Main] " + quest.Name + ".lua";
+                    std::string mainLabel = "[Main] " + mainFileName;
                     if (isMainMarked) mainLabel += " [M]";
 
                     if (isMainMarked) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 1.0f, 1.0f, 1.0f));
@@ -481,14 +481,14 @@ static void DrawFSETab() {
                     }
                     ImGui::SameLine();
 
-                    std::string relPath = quest.Name + "/" + script;
+                    std::string relPath = quest.GetFolder() + "/" + script;
 
                     std::string extraLabel = script + ".lua";
                     if (isExtraMarked) extraLabel += " [M]";
 
                     if (isExtraMarked) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 1.0f, 1.0f, 1.0f));
 
-                    bool isExtraSelected = (!g_FSEWorkspace.ActiveFilePath.empty() && g_FSEWorkspace.ActiveFilePath.find(relPath) != std::string::npos);
+                    bool isExtraSelected = (g_FSEWorkspace.ActiveItemType == EFSEItemType::ExtraScript && g_FSEWorkspace.ActiveQuestIdx == i && g_FSEWorkspace.ActiveExtraScriptName == script);
                     if (ImGui::Selectable(extraLabel.c_str(), isExtraSelected)) {
                         LoadFSEScriptContent(relPath, EFSEItemType::ExtraScript, i, -1, script);
                     }
@@ -515,8 +515,8 @@ static void DrawFSETab() {
                             staged.EntryName = extraFileName;
                             staged.TypeName = "FSE Extra Script";
                             staged.BankName = "FSE";
-                            staged.SubBankName = quest.Name;
-                            staged.SourceFullPath = (fs::path(g_FSEWorkspace.FSERoot) / quest.Name / extraFileName).string();
+                            staged.SubBankName = quest.GetFolder();
+                            staged.SourceFullPath = (fs::path(g_FSEWorkspace.FSERoot) / quest.GetFolder() / extraFileName).string();
                             ModPackageTracker::ToggleMark(staged);
                         }
                         ImGui::Separator();
@@ -594,7 +594,7 @@ static void DrawFSETab() {
 
                             if (isEntMarked) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 1.0f, 1.0f, 1.0f));
 
-                            bool isEntSelected = (!g_FSEWorkspace.ActiveFilePath.empty() && g_FSEWorkspace.ActiveFilePath.find(ent.File) != std::string::npos);
+                            bool isEntSelected = (g_FSEWorkspace.ActiveItemType == EFSEItemType::Entity && g_FSEWorkspace.ActiveQuestIdx == i && g_FSEWorkspace.ActiveEntityIdx == j);
                             if (ImGui::Selectable(entLabel.c_str(), isEntSelected)) {
                                 LoadFSEScriptContent(ent.File, EFSEItemType::Entity, i, j);
                             }

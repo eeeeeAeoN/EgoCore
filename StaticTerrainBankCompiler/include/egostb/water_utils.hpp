@@ -319,6 +319,17 @@ public:
         return sum / count;
     }
 
+    void initFromWorldBodies(const std::vector<WaterBody>& worldBodies) {
+        m_bodies = worldBodies;
+        m_hasAnyWater = !m_bodies.empty();
+        m_waterGrid = PrecomputedWaterGrid{};
+        m_width = 0;
+        m_height = 0;
+        m_worldX = 0;
+        m_worldY = 0;
+        m_neighbors = nullptr;
+    }
+
     void init(const LevData& lev, int worldX, int worldY, const std::vector<WorldWaterNeighbor>* neighbors = nullptr) {
         m_bodies.clear();
         m_hasAnyWater = false;
@@ -377,11 +388,22 @@ public:
                     if (wc && wc->waterType == 7) { // WATER_TYPE_DUMMY_SHORE_POINT
                         addPoint(worldX + cx, worldY + cy);
                     } else if (cx == 0 || cx == w - 1 || cy == 0 || cy == h - 1) {
+                        auto hasNeighborWaterAt = [&](int gx, int gy) -> bool {
+                            if (!m_neighbors) return false;
+                            int wx = worldX + gx;
+                            int wy = worldY + gy;
+                            for (const auto& n : *m_neighbors) {
+                                if (n.containsWorld(wx, wy)) {
+                                    return peekInterpolatedHasWater(gx, gy, 1);
+                                }
+                            }
+                            return false;
+                        };
                         bool emitBorder = false;
-                        if (cx == 0 && !peekInterpolatedHasWater(-1, cy, 1)) emitBorder = true;
-                        if (cx == w - 1 && !peekInterpolatedHasWater(w, cy, 1)) emitBorder = true;
-                        if (cy == 0 && !peekInterpolatedHasWater(cx, -1, 1)) emitBorder = true;
-                        if (cy == h - 1 && !peekInterpolatedHasWater(cx, h, 1)) emitBorder = true;
+                        if (cx == 0 && !hasNeighborWaterAt(-1, cy)) emitBorder = true;
+                        if (cx == w - 1 && !hasNeighborWaterAt(w, cy)) emitBorder = true;
+                        if (cy == 0 && !hasNeighborWaterAt(cx, -1)) emitBorder = true;
+                        if (cy == h - 1 && !hasNeighborWaterAt(cx, h)) emitBorder = true;
 
                         if (emitBorder) {
                             int px = worldX + cx + (cx == w - 1 ? 1 : 0);

@@ -786,17 +786,36 @@ public:
                 }
             }
             else if (!inEntities) {
+                if (trimmed == "}," || trimmed == "}" || trimmed.find('}') == 0) {
+                    if (!currentQuest.Name.empty()) {
+                        result.push_back(currentQuest);
+                    }
+                    inQuest = false;
+                    continue;
+                }
+
                 std::smatch match;
                 if (std::regex_search(line, match, propNameRegex)) {
                     currentQuest.Name = match[1].str();
                 }
-                else if (std::regex_search(line, match, propFileRegex)) {
+                if (std::regex_search(line, match, propFileRegex)) {
                     currentQuest.File = match[1].str();
                 }
-                else if (std::regex_search(line, match, entityScriptsStartRegex)) {
+                if (std::regex_search(line, match, entityScriptsStartRegex)) {
                     // Check if closing brace is on the same line (e.g. entity_scripts = {})
-                    size_t bracePos = line.find('{');
-                    size_t closeBracePos = line.find('}', bracePos);
+                    size_t bracePos = match.position(0) + match.length(0) - 1;
+                    int depth = 0;
+                    size_t closeBracePos = std::string::npos;
+                    for (size_t pos = bracePos; pos < line.size(); ++pos) {
+                        if (line[pos] == '{') depth++;
+                        else if (line[pos] == '}') {
+                            depth--;
+                            if (depth == 0) {
+                                closeBracePos = pos;
+                                break;
+                            }
+                        }
+                    }
                     if (closeBracePos != std::string::npos) {
                         std::string inside = line.substr(bracePos + 1, closeBracePos - bracePos - 1);
                         std::sregex_iterator it(inside.begin(), inside.end(), entityBlockRegex);
@@ -818,31 +837,42 @@ public:
                         inEntities = true;
                     }
                 }
-                else if (trimmed == "}," || trimmed == "}" || trimmed.find('}') == 0) {
-                    if (!currentQuest.Name.empty()) {
-                        result.push_back(currentQuest);
-                    }
-                    inQuest = false;
-                }
             }
             else { // inEntities == true
-                std::sregex_iterator it(line.begin(), line.end(), entityBlockRegex);
-                std::sregex_iterator end;
-                for (; it != end; ++it) {
-                    std::string entContent = (*it)[1].str();
-                    std::smatch eNameMatch, eFileMatch;
-                    if (std::regex_search(entContent, eNameMatch, propNameRegex) &&
-                        std::regex_search(entContent, eFileMatch, propFileRegex)) {
-                        FSEEntity ent;
-                        ent.Name = eNameMatch[1].str();
-                        ent.File = eFileMatch[1].str();
-                        ent.ID = 0;
-                        currentQuest.Entities.push_back(ent);
-                    }
-                }
-
-                if (trimmed == "}" || trimmed == "}," || trimmed.find('}') != std::string::npos) {
+                if (trimmed == "}" || trimmed == "},") {
                     inEntities = false;
+                }
+                else {
+                    static const std::regex keyedEntRegex(R"(([a-zA-Z0-9_]+)\s*=\s*\{([^}]+)\})");
+                    std::smatch km;
+                    if (std::regex_search(line, km, keyedEntRegex)) {
+                        std::string entContent = km[2].str();
+                        std::smatch eNameMatch, eFileMatch;
+                        FSEEntity ent;
+                        ent.Name = km[1].str();
+                        if (std::regex_search(entContent, eNameMatch, propNameRegex)) ent.Name = eNameMatch[1].str();
+                        if (std::regex_search(entContent, eFileMatch, propFileRegex)) {
+                            ent.File = eFileMatch[1].str();
+                            ent.ID = 0;
+                            currentQuest.Entities.push_back(ent);
+                        }
+                    }
+                    else {
+                        std::sregex_iterator it(line.begin(), line.end(), entityBlockRegex);
+                        std::sregex_iterator end;
+                        for (; it != end; ++it) {
+                            std::string entContent = (*it)[1].str();
+                            std::smatch eNameMatch, eFileMatch;
+                            if (std::regex_search(entContent, eNameMatch, propNameRegex) &&
+                                std::regex_search(entContent, eFileMatch, propFileRegex)) {
+                                FSEEntity ent;
+                                ent.Name = eNameMatch[1].str();
+                                ent.File = eFileMatch[1].str();
+                                ent.ID = 0;
+                                currentQuest.Entities.push_back(ent);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -864,7 +894,7 @@ public:
 
         for (const auto& mq : modQuests) {
             // Never overwrite FSE_Master
-            if (mq.Name == "FSE_Master") continue;
+            if (mq.Name == "FSE_Master" || mq.Name == "Q_SunnyvaleMaster") continue;
 
             // If a higher-priority mod already claimed this quest name, skip it
             if (claimedQuestNames.count(mq.Name)) continue;
@@ -900,7 +930,7 @@ public:
         int nextQuestID = 1001;
         int nextEntityID = 1;
         for (auto& q : g_FSEWorkspace.Quests) {
-            if (q.Name == "FSE_Master") {
+            if (q.Key == "FSE_Master" || q.Name == "FSE_Master" || q.IsMaster) {
                 q.ID = 1000;
             } else {
                 q.ID = nextQuestID++;
