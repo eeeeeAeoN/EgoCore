@@ -406,7 +406,8 @@ static void DrawBankTab() {
     bool hasUnsavedChanges = bank.IsDirty ||
                              !bank.ModifiedEntryData.empty() ||
                              !bank.StagedEntries.empty() ||
-                             (bank.Type == EBankType::Audio && bank.LugParserPtr && bank.LugParserPtr->IsDirty);
+                             (bank.Type == EBankType::Audio && bank.LugParserPtr && bank.LugParserPtr->IsDirty) ||
+                             (bank.Type == EBankType::Audio && bank.AudioParser && (bank.AudioParser->IsDirty || !bank.AudioParser->ModifiedCache.empty()));
 
     const float compileBtnSize = 20.0f;
     ImGui::SameLine(ImGui::GetWindowWidth() - compileBtnSize - 16.0f);

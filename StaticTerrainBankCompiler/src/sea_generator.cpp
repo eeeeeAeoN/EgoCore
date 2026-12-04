@@ -322,6 +322,8 @@ std::vector<std::string> SeaGenerator::parseHasSeaRegionDefs(const std::filesyst
         } else if (t.rfind("HasSea", 0) == 0) {
             if (t.find("TRUE") != std::string::npos) {
                 hasSea = true;
+            } else if (t.find("FALSE") != std::string::npos) {
+                hasSea = false;
             }
         } else if (t.rfind("#end_definition", 0) == 0) {
             if (!curDef.empty() && hasSea) {

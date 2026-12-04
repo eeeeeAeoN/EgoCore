@@ -688,7 +688,7 @@ std::vector<MeshBuilder::ShorePoint> MeshBuilder::collectShorePoints() const {
 
 std::vector<MeshBuilder::WaterBody> MeshBuilder::sortShorePointsIntoWaterBodies(std::vector<ShorePoint> unsorted) {
     const float maxDist = 2.0f;
-    const float maxDistWithGap = 25.0f;
+    const float maxDistWithGap = 4.0f;
 
     std::vector<uint8_t> used(unsorted.size(), 0);
     size_t remaining = unsorted.size();
@@ -865,7 +865,7 @@ bool MeshBuilder::constructVertexDistanceToShoreArray(
     const std::vector<WaterBody>& bodies = m_worldWaterBodies ? *m_worldWaterBodies : m_waterBodies;
 
     static constexpr float kZeroedShoreLookUpArray[12] = {
-        1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f
+        -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f
     };
 
     const WaterBody* bodyToUse = nullptr;

@@ -29,6 +29,8 @@ inline bool g_TriggerFSEModal = false;
 inline fs::path g_AppBaseDir;
 inline float g_UIScale = 1.0f;
 inline bool g_TriggerAssetChangesExitPopup = false;
+inline bool g_TriggerLaunchDirtyModsPopup = false;
+inline bool g_TriggerModsInstalledPopup = false;
 inline bool g_PendingRunFableLaunch = false;
 
 inline std::atomic<bool> g_IsEditorLoading = false;
@@ -223,13 +225,12 @@ inline void ApplyModEnvironmentFix(const std::string& gameRoot) {
     SaveConfig();
 }
 
-inline void ApplyFSEInstallation(const std::string& gameRoot) {
+inline void ApplyFSEInstallation(const std::string& gameRoot, bool useLuaScripts = true) {
     fs::path rootPath(gameRoot);
     fs::path resourcesDir = (g_AppBaseDir.empty() ? fs::current_path() : g_AppBaseDir) / "Resources";
+    std::error_code ec;
 
     if (fs::exists(resourcesDir)) {
-        std::error_code ec;
-
         fs::path srcFseDll = resourcesDir / "FableScriptExtender.dll";
         if (fs::exists(srcFseDll)) {
             fs::copy_file(srcFseDll, rootPath / "FableScriptExtender.dll",
@@ -242,12 +243,61 @@ inline void ApplyFSEInstallation(const std::string& gameRoot) {
                 fs::copy_options::overwrite_existing, ec);
         }
 
-        fs::path srcFseFolder = resourcesDir / "FSE";
-        if (fs::exists(srcFseFolder)) {
-            fs::copy(srcFseFolder, rootPath / "FSE",
-                fs::copy_options::overwrite_existing | fs::copy_options::recursive, ec);
+        fs::path dstFseFolder = rootPath / "FSE";
+        if (useLuaScripts) {
+            fs::path srcFseFolder = resourcesDir / "FSE";
+            if (fs::exists(srcFseFolder)) {
+                fs::copy(srcFseFolder, dstFseFolder,
+                    fs::copy_options::overwrite_existing | fs::copy_options::recursive, ec);
+            }
+        }
+        else {
+            fs::path dstMasterDir = dstFseFolder / "Master";
+            fs::create_directories(dstMasterDir, ec);
+
+            fs::path srcMasterLua = resourcesDir / "FSE" / "Master" / "FSE_Master.lua";
+            fs::path dstMasterLua = dstMasterDir / "FSE_Master.lua";
+            if (fs::exists(srcMasterLua)) {
+                fs::copy_file(srcMasterLua, dstMasterLua, fs::copy_options::overwrite_existing, ec);
+            }
+            else {
+                std::ofstream masterOut(dstMasterLua);
+                if (masterOut.is_open()) {
+                    masterOut << "-- FSE_Master.lua\n"
+                              << "-- This script's ONLY job is to persist the global state.\n\n"
+                              << "function Init(quest)\n"
+                              << "end\n\n"
+                              << "function Main(quest)\n"
+                              << "end\n\n"
+                              << "function OnPersist(quest, context)\n"
+                              << "end\n";
+                }
+            }
+
+            std::ofstream questsOut(dstFseFolder / "quests.lua");
+            if (questsOut.is_open()) {
+                questsOut << "Quests = {\n\n"
+                          << "    FSE_Master = {\n"
+                          << "        name = \"FSE_Master\",\n"
+                          << "        file = \"Master/FSE_Master\",\n"
+                          << "        id = 50000,\n"
+                          << "        entity_scripts = {}\n"
+                          << "    }\n"
+                          << "}\n";
+            }
         }
     }
+
+    // Write FableScriptExtender.ini in the game root directory
+    {
+        std::ofstream iniOut(rootPath / "FableScriptExtender.ini");
+        if (iniOut.is_open()) {
+            iniOut << "[General]\n";
+            iniOut << "UseLuaScripts=" << (useLuaScripts ? "1" : "0") << "\n";
+            iniOut << "EnableLogging=0\n";
+        }
+    }
+
     CheckFSEInstalled(gameRoot);
     g_FSEWorkspace.IsLoaded = false;
     LoadQuestsLua();
@@ -410,7 +460,9 @@ inline void DrawEnvironmentModals() {
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(3);
 
+    static bool s_InstallFseUseLuaScripts = true;
     if (g_TriggerFSEModal) {
+        s_InstallFseUseLuaScripts = true;
         ImGui::OpenPopup("Install Fable Script Extender");
         g_TriggerFSEModal = false;
     }
@@ -420,7 +472,7 @@ inline void DrawEnvironmentModals() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
 
-    ImGui::SetNextWindowSize(ImVec2(520, 220), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(520, 260), ImGuiCond_Appearing);
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
 
     if (ImGui::BeginPopupModal("Install Fable Script Extender", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
@@ -465,9 +517,28 @@ inline void DrawEnvironmentModals() {
         ImGui::TextWrapped("Fable Script Extender (FSE) is not installed in your game directory.");
         ImGui::Dummy(ImVec2(0, 4));
         ImGui::TextWrapped("Would you like EgoCore to install FSE now?");
+        ImGui::Dummy(ImVec2(0, 10));
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.16f, 0.18f, 0.24f, 0.90f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.26f, 0.29f, 0.38f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.12f, 0.14f, 0.18f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(0.90f, 0.75f, 0.35f, 1.00f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f);
+        ImGui::Checkbox("Use LUA Scripts", &s_InstallFseUseLuaScripts);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(4);
+        if (ImGui::IsItemHovered()) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
+            ImGui::TextUnformatted(
+                "Replaces vanilla C++ scripts with FSE's Lua scripts. "
+                "Uncheck to keep vanilla scripts and install only the minimal FSE_Master for custom quest mods."
+            );
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
         ImGui::PopStyleColor();
 
-        ImGui::Dummy(ImVec2(0, 16));
+        ImGui::Dummy(ImVec2(0, 14));
 
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.68f, 0.25f, 0.85f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.78f, 0.35f, 1.00f));
@@ -476,7 +547,7 @@ inline void DrawEnvironmentModals() {
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
 
         if (ImGui::Button("Yes, Install FSE", ImVec2(160, 28))) {
-            ApplyFSEInstallation(g_AppConfig.GameRootPath);
+            ApplyFSEInstallation(g_AppConfig.GameRootPath, s_InstallFseUseLuaScripts);
             ImGui::CloseCurrentPopup();
         }
         ImGui::PopStyleVar();
@@ -545,7 +616,7 @@ static void DrawLaunchPopup() {
         );
 
         if (g_TitleFont) ImGui::PushFont(g_TitleFont);
-        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Launching Fable");
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), g_LaunchAfterInstall ? "Launching Fable" : "Installing Mods");
         if (g_TitleFont) ImGui::PopFont();
 
         ImGui::Dummy(ImVec2(0, 4));
@@ -558,7 +629,7 @@ static void DrawLaunchPopup() {
         ImGui::Dummy(ImVec2(0, 12));
 
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.88f, 0.95f, 0.95f));
-        ImGui::TextWrapped("Preparing to launch Fable...");
+        ImGui::TextWrapped(g_LaunchAfterInstall ? "Preparing to launch Fable..." : "Applying pending mod changes...");
         ImGui::Dummy(ImVec2(0, 4));
 
         if (g_IsProcessingLaunch) {
@@ -568,12 +639,14 @@ static void DrawLaunchPopup() {
             std::string spinner = "Please wait"; for (int i = 0; i < dots; i++) spinner += ".";
             ImGui::TextDisabled("%s", spinner.c_str());
         }
-        else if (g_AppConfig.ModSystemDirty || g_AppConfig.DefSystemDirty || g_AppConfig.TngSystemDirty || g_AppConfig.FSESystemDirty) {
+        else if (ModManagerBackend::HasPendingModChanges()) {
             ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Processing modified mods and applying load order...");
-            ImGui::TextDisabled("Please wait. EgoCore will process mods and launch automatically.");
+            ImGui::TextDisabled(g_LaunchAfterInstall
+                ? "Please wait. EgoCore will process mods and launch automatically."
+                : "Please wait. EgoCore is installing your mod changes.");
         }
         else {
-            ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.50f, 1.0f), "Load order clean. Launching directly...");
+            ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.50f, 1.0f), g_LaunchAfterInstall ? "Load order clean. Launching directly..." : "All mod changes are up to date.");
         }
         ImGui::PopStyleColor();
 
@@ -582,23 +655,85 @@ static void DrawLaunchPopup() {
         }
         else if (g_LaunchState == 6) {
             g_LaunchState = 7;
+            bool shouldLaunch = g_LaunchAfterInstall;
             SetLaunchStatus("Patching banks and applying load order...");
             g_IsProcessingLaunch = true;
-            std::thread([]() {
-                ModManagerBackend::ProcessModsAndLaunch();
+            std::thread([shouldLaunch]() {
+                ModManagerBackend::ProcessMods(shouldLaunch);
                 g_IsProcessingLaunch = false;
                 }).detach();
         }
 
-        if (!g_IsProcessingLaunch && (g_IsCompiling || g_ShowFallbackLaunchPopup)) {
-            g_LaunchState = 0;
-            ImGui::CloseCurrentPopup();
+        if (g_LaunchState == 7 && !g_IsProcessingLaunch) {
+            if (g_IsCompiling || g_ShowFallbackLaunchPopup) {
+                g_LaunchState = 0;
+                ImGui::CloseCurrentPopup();
+            }
+            else if (g_PendingModInstallComplete || !g_LaunchAfterInstall) {
+                g_LaunchState = 0;
+                if (g_PendingModInstallComplete) {
+                    g_PendingModInstallComplete = false;
+                    g_TriggerModsInstalledPopup = true;
+                }
+                ImGui::CloseCurrentPopup();
+            }
         }
 
         ImGui::EndPopup();
     }
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(3);
+}
+
+static bool DrawModalGradientButton(const char* id, const char* label, ImVec2 size, ImU32 accentColor) {
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    bool pressed = ImGui::InvisibleButton(id, size);
+    bool hovered = ImGui::IsItemHovered();
+    bool held = ImGui::IsItemActive();
+
+    float offsetY = (hovered && !held) ? -1.0f : (held ? 1.0f : 0.0f);
+    ImVec2 pMin(pos.x, pos.y + offsetY);
+    ImVec2 pMax(pos.x + size.x, pos.y + size.y + offsetY);
+    float rounding = 7.0f;
+
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+
+    if (hovered) {
+        for (int i = 3; i >= 1; i--) {
+            float expand = (float)i * 1.4f;
+            float glowAlpha = (1.0f - (float)i / 4.0f) * 0.38f;
+            ImU32 glowCol = (accentColor & 0x00FFFFFF) | ((uint32_t)(glowAlpha * 255.0f) << 24);
+            drawList->AddRect(
+                ImVec2(pMin.x - expand, pMin.y - expand),
+                ImVec2(pMax.x + expand, pMax.y + expand),
+                glowCol, rounding + expand, 0, 1.2f
+            );
+        }
+    }
+
+    ImU32 bgColor = hovered ? IM_COL32(24, 28, 38, 240) : IM_COL32(14, 16, 22, 220);
+    ImU32 borderColor = hovered ? accentColor : ((accentColor & 0x00FFFFFF) | 0x77000000);
+    drawList->AddRectFilled(pMin, pMax, bgColor, rounding);
+
+    uint32_t alphaLeft = hovered ? 0x88000000 : 0x48000000;
+    ImU32 gradLeft = (accentColor & 0x00FFFFFF) | alphaLeft;
+    ImU32 gradRight = IM_COL32(0, 0, 0, 0);
+    drawList->AddRectFilledMultiColor(
+        ImVec2(pMin.x + 1.0f, pMin.y + 1.0f),
+        ImVec2(pMax.x - 1.0f, pMax.y - 1.0f),
+        gradLeft, gradRight, gradRight, gradLeft
+    );
+
+    drawList->AddRect(pMin, pMax, borderColor, rounding, 0, hovered ? 1.6f : 1.0f);
+
+    ImVec2 textSize = ImGui::CalcTextSize(label);
+    ImU32 textCol = hovered ? IM_COL32(255, 255, 255, 255) : IM_COL32(228, 232, 240, 245);
+    drawList->AddText(
+        ImVec2(pMin.x + (size.x - textSize.x) * 0.5f, pMin.y + (size.y - textSize.y) * 0.5f),
+        textCol, label
+    );
+
+    return pressed;
 }
 
 static bool DrawCardButton(const char* id, const char* title, const char* subtitle, ImVec2 size, ImU32 accentColor) {
@@ -1087,7 +1222,7 @@ static void DrawFrontendHub() {
         ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 0.90f), "AlbionSecrets");
         if (g_TitleFont) ImGui::PopFont();
 
-        const char* verStr = "02.12.26";
+        const char* verStr = "04.12.26";
         float verWidth = ImGui::CalcTextSize(verStr).x;
         float winWidth = ImGui::GetWindowWidth();
 
@@ -1127,14 +1262,22 @@ static void DrawFrontendHub() {
         ImVec2 fullCardSize(cardWidth, 50.0f);
 
         if (DrawCardButton("##BtnLaunch", "Launch Fable", "Hook mods and start game", fullCardSize, IM_COL32(242, 193, 78, 255))) {
-            g_LaunchState = 1;
+            if (ModManagerBackend::HasPendingModChanges()) {
+                g_TriggerLaunchDirtyModsPopup = true;
+            }
+            else {
+                g_LaunchAfterInstall = true;
+                g_LaunchState = 1;
+            }
         }
         ImGui::Dummy(ImVec2(0, 6));
 
         char modSubtext[64];
         snprintf(modSubtext, sizeof(modSubtext), "Manage DLLs & mod packages (%d active)", activeModsCount);
         if (DrawCardButton("##BtnModMgr", "Mod Manager", modSubtext, fullCardSize, IM_COL32(138, 79, 255, 255))) {
-            ModManagerBackend::InitializeAndLoad();
+            if (ModManagerBackend::g_LoadedMods.empty() || !ModManagerBackend::HasPendingModChanges()) {
+                ModManagerBackend::InitializeAndLoad();
+            }
             g_CurrentAppState = EAppState::ModsManager;
         }
         ImGui::Dummy(ImVec2(0, 6));
@@ -1174,7 +1317,7 @@ static void DrawFrontendHub() {
         ImGui::SameLine();
 
         if (DrawCardButton("##BtnExit", "Exit", "Close EgoCore", halfCardSize, IM_COL32(220, 65, 65, 255))) {
-            if (g_AppConfig.ModSystemDirty || g_AppConfig.DefSystemDirty || g_AppConfig.TngSystemDirty || g_AppConfig.FSESystemDirty) {
+            if (ModManagerBackend::HasPendingModChanges()) {
                 g_TriggerAssetChangesExitPopup = true;
             }
             else {
@@ -1349,9 +1492,20 @@ static void DrawBankExplorer() {
         if (!g_IsCompiling) {
             ImGui::CloseCurrentPopup();
             const bool launch = g_PendingGameLaunch && g_DefCompileSuccess;
+            const bool modInstallOnly = g_PendingModInstallComplete;
             g_PendingGameLaunch = false;
+            g_PendingModInstallComplete = false;
             if (launch) {
                 ModManagerBackend::LaunchGame();
+            }
+            else if (modInstallOnly) {
+                if (g_DefCompileSuccess) {
+                    g_TriggerModsInstalledPopup = true;
+                    if (g_CurrentAppState == EAppState::ModCreator) PerformAutoLoad();
+                }
+                else {
+                    g_TriggerCompileSuccess = true; // Opens Compile Error
+                }
             }
             else {
                 g_TriggerCompileSuccess = true;
@@ -1574,7 +1728,7 @@ static void DrawBankExplorer() {
         if (g_TitleFont) ImGui::PopFont();
         ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 0.9f), "Asset Bank Editor and Mod Manager for Fable");
 
-        ImGui::TextDisabled("Version: 02.12.26");
+        ImGui::TextDisabled("Version: 04.12.26");
         ImGui::SameLine();
         ImGui::TextDisabled("|");
         ImGui::SameLine();
@@ -1709,7 +1863,7 @@ static void DrawBankExplorer() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
 
-    ImGui::SetNextWindowSize(ImVec2(550, 220), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(550, 230), ImGuiCond_Appearing);
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
 
     if (ImGui::BeginPopupModal("AssetChangesPending", NULL,
@@ -1742,7 +1896,7 @@ static void DrawBankExplorer() {
         );
 
         if (g_TitleFont) ImGui::PushFont(g_TitleFont);
-        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Pending Asset Changes");
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Pending Mod Changes");
         if (g_TitleFont) ImGui::PopFont();
 
         ImGui::Dummy(ImVec2(0, 4));
@@ -1754,39 +1908,196 @@ static void DrawBankExplorer() {
         ImGui::Dummy(ImVec2(0, 12));
 
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.88f, 0.95f, 0.95f));
-        ImGui::TextWrapped("You have pending changes to asset mods (reordered, enabled/disabled, or added).");
-        ImGui::TextWrapped("These changes will only take effect after you launch the game through EgoCore.");
-        ImGui::TextWrapped("If you exit now, the changes will not be applied.");
+        ImGui::TextWrapped("You have unsaved mod changes (reordered, enabled/disabled, or modified configs).");
+        ImGui::TextWrapped("Install your changes now, or exit without applying them.");
         ImGui::PopStyleColor();
 
+        ImGui::Dummy(ImVec2(0, 18));
+        {
+            const float btnGap = 10.0f;
+            float availW = ImGui::GetContentRegionAvail().x;
+            float btnW = (availW - btnGap * 2.0f) / 3.0f;
+            ImVec2 btnSz(btnW, 34.0f);
+
+            if (DrawModalGradientButton("##ExitInstallLaunch", "Install & Launch", btnSz, IM_COL32(242, 193, 78, 255))) {
+                ImGui::CloseCurrentPopup();
+                g_LaunchAfterInstall = true;
+                g_LaunchState = 1;
+            }
+            ImGui::SameLine(0, btnGap);
+            if (DrawModalGradientButton("##ExitInstallOnly", "Install Mods", btnSz, IM_COL32(32, 178, 170, 255))) {
+                ImGui::CloseCurrentPopup();
+                g_LaunchAfterInstall = false;
+                g_LaunchState = 1;
+            }
+            ImGui::SameLine(0, btnGap);
+            if (DrawModalGradientButton("##ExitDiscard", "Exit", btnSz, IM_COL32(220, 65, 65, 255))) {
+                ImGui::CloseCurrentPopup();
+                exit(0);
+            }
+        }
+
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(3);
+
+    // --- LAUNCH WITH UNSAVED MOD CHANGES MODAL ---
+    if (g_TriggerLaunchDirtyModsPopup) {
+        ImGui::OpenPopup("LaunchDirtyModsPopup");
+        g_TriggerLaunchDirtyModsPopup = false;
+    }
+
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.75f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.07f, 0.08f, 0.11f, 0.96f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.70f, 0.30f, 0.35f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
+
+    ImGui::SetNextWindowSize(ImVec2(550, 230), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+
+    if (ImGui::BeginPopupModal("LaunchDirtyModsPopup", NULL,
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar))
+    {
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        ImVec2 winPos = ImGui::GetWindowPos();
+        ImVec2 winSize = ImGui::GetWindowSize();
+        ImVec2 winMax = ImVec2(winPos.x + winSize.x, winPos.y + winSize.y);
+
+        for (int i = 3; i >= 1; i--) {
+            float expand = (float)i * 1.8f;
+            float glowAlpha = (1.0f - (float)i / 4.0f) * 0.25f;
+            ImU32 glowCol = IM_COL32(242, 193, 78, (uint32_t)(glowAlpha * 255.0f));
+            drawList->AddRect(
+                ImVec2(winPos.x - expand, winPos.y - expand),
+                ImVec2(winMax.x + expand, winMax.y + expand),
+                glowCol, 10.0f + expand, 0, 1.2f
+            );
+        }
+
+        ImVec2 headerMin = winPos;
+        ImVec2 headerMax = ImVec2(winMax.x, winPos.y + 58.0f);
+        drawList->AddRectFilledMultiColor(
+            headerMin, headerMax,
+            IM_COL32(242, 193, 78, 30),
+            IM_COL32(110, 140, 175, 15),
+            IM_COL32(0, 0, 0, 0),
+            IM_COL32(0, 0, 0, 0)
+        );
+
+        if (g_TitleFont) ImGui::PushFont(g_TitleFont);
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Unsaved Mod Changes");
+        if (g_TitleFont) ImGui::PopFont();
+
+        ImGui::Dummy(ImVec2(0, 4));
+        drawList->AddLine(
+            ImVec2(winPos.x + 20.0f, ImGui::GetCursorScreenPos().y),
+            ImVec2(winMax.x - 20.0f, ImGui::GetCursorScreenPos().y),
+            IM_COL32(242, 193, 78, 110), 1.2f
+        );
         ImGui::Dummy(ImVec2(0, 12));
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.68f, 0.25f, 0.85f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.78f, 0.35f, 1.00f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.55f, 0.18f, 1.00f));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
 
-        if (ImGui::Button("Launch Game", ImVec2(160, 28))) {
-            ImGui::CloseCurrentPopup();
-            g_LaunchState = 1;          // triggers the normal launch sequence
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.88f, 0.95f, 0.95f));
+        ImGui::TextWrapped("You have unsaved mod changes that have not been installed yet.");
+        ImGui::TextWrapped("Would you like to install them before launching, or discard your changes and launch Fable as-is?");
+        ImGui::PopStyleColor();
+
+        ImGui::Dummy(ImVec2(0, 18));
+        {
+            const float btnGap = 10.0f;
+            float availW = ImGui::GetContentRegionAvail().x;
+            float btnW = (availW - btnGap * 2.0f) / 3.0f;
+            ImVec2 btnSz(btnW, 34.0f);
+
+            if (DrawModalGradientButton("##LaunchInstall", "Install & Launch", btnSz, IM_COL32(242, 193, 78, 255))) {
+                ImGui::CloseCurrentPopup();
+                g_LaunchAfterInstall = true;
+                g_LaunchState = 1;
+            }
+            ImGui::SameLine(0, btnGap);
+            if (DrawModalGradientButton("##LaunchDiscard", "Launch & Discard", btnSz, IM_COL32(220, 65, 65, 255))) {
+                ImGui::CloseCurrentPopup();
+                ModManagerBackend::DiscardPendingChanges();
+                g_LaunchAfterInstall = true;
+                g_LaunchState = 1;
+            }
+            ImGui::SameLine(0, btnGap);
+            if (DrawModalGradientButton("##LaunchCancel", "Cancel", btnSz, IM_COL32(110, 140, 175, 255))) {
+                ImGui::CloseCurrentPopup();
+            }
         }
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor(4);
 
-        ImGui::SameLine(0, 12.0f);
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(3);
 
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.18f, 0.24f, 0.90f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.32f, 0.42f, 1.00f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.12f, 0.14f, 0.18f, 1.00f));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.88f, 0.95f, 1.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
+    // --- MODS INSTALLED COMPLETE MODAL ---
+    if (g_TriggerModsInstalledPopup) {
+        ImGui::OpenPopup("ModsInstalledPopup");
+        g_TriggerModsInstalledPopup = false;
+    }
 
-        if (ImGui::Button("Exit", ImVec2(100, 28))) {
-            ImGui::CloseCurrentPopup();
-            exit(0);                    // simply exit - flags stay dirty
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.75f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.07f, 0.08f, 0.11f, 0.96f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.70f, 0.30f, 0.35f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
+
+    ImGui::SetNextWindowSize(ImVec2(480, 210), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+
+    if (ImGui::BeginPopupModal("ModsInstalledPopup", NULL,
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar))
+    {
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        ImVec2 winPos = ImGui::GetWindowPos();
+        ImVec2 winSize = ImGui::GetWindowSize();
+        ImVec2 winMax = ImVec2(winPos.x + winSize.x, winPos.y + winSize.y);
+
+        for (int i = 3; i >= 1; i--) {
+            float expand = (float)i * 1.8f;
+            float glowAlpha = (1.0f - (float)i / 4.0f) * 0.25f;
+            ImU32 glowCol = IM_COL32(242, 193, 78, (uint32_t)(glowAlpha * 255.0f));
+            drawList->AddRect(
+                ImVec2(winPos.x - expand, winPos.y - expand),
+                ImVec2(winMax.x + expand, winMax.y + expand),
+                glowCol, 10.0f + expand, 0, 1.2f
+            );
         }
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor(4);
+
+        ImVec2 headerMin = winPos;
+        ImVec2 headerMax = ImVec2(winMax.x, winPos.y + 58.0f);
+        drawList->AddRectFilledMultiColor(
+            headerMin, headerMax,
+            IM_COL32(242, 193, 78, 30),
+            IM_COL32(110, 140, 175, 15),
+            IM_COL32(0, 0, 0, 0),
+            IM_COL32(0, 0, 0, 0)
+        );
+
+        if (g_TitleFont) ImGui::PushFont(g_TitleFont);
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Mods Installed");
+        if (g_TitleFont) ImGui::PopFont();
+
+        ImGui::Dummy(ImVec2(0, 4));
+        drawList->AddLine(
+            ImVec2(winPos.x + 20.0f, ImGui::GetCursorScreenPos().y),
+            ImVec2(winMax.x - 20.0f, ImGui::GetCursorScreenPos().y),
+            IM_COL32(242, 193, 78, 110), 1.2f
+        );
+        ImGui::Dummy(ImVec2(0, 12));
+
+        ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.50f, 1.0f), "All mod changes have been installed!");
+        ImGui::TextDisabled("Banks, definitions, DLLs, and mod configs are up to date.");
+        ImGui::Dummy(ImVec2(0, 16));
+
+        float okWidth = 140.0f;
+        ImGui::SetCursorPosX((winSize.x - okWidth) * 0.5f);
+        if (DrawModalGradientButton("##ModsInstalledOk", "OK", ImVec2(okWidth, 34.0f), IM_COL32(242, 193, 78, 255))) {
+            ImGui::CloseCurrentPopup();
+        }
 
         ImGui::EndPopup();
     }

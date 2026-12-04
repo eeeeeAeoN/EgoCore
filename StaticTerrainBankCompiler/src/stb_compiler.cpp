@@ -1280,7 +1280,6 @@ CompileResult StbCompiler::compileWorld(const CompilerConfig& inConfig) {
 
         std::vector<SeaMapInfo> allWorldMaps(numMaps);
         if (numMaps > 0) {
-            auto& tm = ThemeManager::instance();
             std::atomic<size_t> nextMap{0};
             unsigned int numWorkers = std::min<unsigned int>(
                 std::max(1u, std::thread::hardware_concurrency()),
@@ -1301,40 +1300,18 @@ CompileResult StbCompiler::compileWorld(const CompilerConfig& inConfig) {
                         allWorldMaps[i].bry = mapMetas[i].mapY + mapMetas[i].height;
                         allWorldMaps[i].width = mapMetas[i].width;
                         allWorldMaps[i].height = mapMetas[i].height;
-                        allWorldMaps[i].waterGrid.resize((mapMetas[i].width + 1) * (mapMetas[i].height + 1), 0);
-
-                        const auto& lev = mapMetas[i].lev;
-                        using ThemeDefPtr = decltype(tm.getTheme(std::string{}));
-                        std::vector<ThemeDefPtr> paletteDefs(lev.themePalette.size(), nullptr);
-                        for (size_t pi = 0; pi < lev.themePalette.size(); ++pi) {
-                            const auto& tname = lev.themePalette[pi].name;
-                            if (!tname.empty()) {
-                                paletteDefs[pi] = tm.getTheme(tname);
-                            }
-                        }
-
-                        for (int y = 0; y <= mapMetas[i].height; ++y) {
-                            for (int x = 0; x <= mapMetas[i].width; ++x) {
-                                const auto& cell = lev.getCell(x, y);
-                                float depth = 0.0f;
-                                for (int t = 0; t < 3; ++t) {
-                                    uint8_t thIdx = cell.themes[t];
-                                    if (thIdx < paletteDefs.size()) {
-                                        const auto* def = paletteDefs[thIdx];
-                                        if (def && def->waterType > 0) {
-                                            float blend = 0.0f;
-                                            if (t == 0) blend = static_cast<float>(cell.blends[0]) / 255.0f;
-                                            else if (t == 1) blend = static_cast<float>(cell.blends[1]) / 255.0f;
-                                            else {
-                                                int rem = 255 - static_cast<int>(cell.blends[0]) - static_cast<int>(cell.blends[1]);
-                                                if (rem > 0) blend = static_cast<float>(rem) / 255.0f;
-                                            }
-                                            depth += def->waterHeight * blend;
-                                        }
+                        const auto& wg = mapMetas[i].waterGrid;
+                        allWorldMaps[i].waterGrid.assign(
+                            static_cast<size_t>(mapMetas[i].width + 1) * (mapMetas[i].height + 1), 0);
+                        if (!wg.cells.empty()) {
+                            for (int y = 0; y <= mapMetas[i].height; ++y) {
+                                for (int x = 0; x <= mapMetas[i].width; ++x) {
+                                    int wx = std::min(x, wg.width - 1);
+                                    int wy = std::min(y, wg.height - 1);
+                                    if (wg.cells[static_cast<size_t>(wy) * wg.width + wx].hasWaterFast) {
+                                        allWorldMaps[i].waterGrid[
+                                            static_cast<size_t>(y) * (mapMetas[i].width + 1) + x] = 1;
                                     }
-                                }
-                                if (depth > 0.001f) {
-                                    allWorldMaps[i].waterGrid[y * (mapMetas[i].width + 1) + x] = 1;
                                 }
                             }
                         }
@@ -1353,8 +1330,9 @@ CompileResult StbCompiler::compileWorld(const CompilerConfig& inConfig) {
                 job.regionName = r.regionName;
                 job.regionDef = r.regionDef;
 
+                std::set<int> addedMaps;
                 auto addMapToJob = [&](int mapIdx) {
-                    if (mapIdx >= 1 && mapIdx <= static_cast<int>(numMaps)) {
+                    if (mapIdx >= 1 && mapIdx <= static_cast<int>(numMaps) && addedMaps.insert(mapIdx).second) {
                         const auto& src = allWorldMaps[mapIdx - 1];
                         SeaMapInfo cut;
                         cut.canonicalName = src.canonicalName;

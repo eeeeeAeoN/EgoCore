@@ -416,7 +416,7 @@ public:
 
         // 2. SortShorePointsIntoWaterBodies (0x2e083b0)
         const float maxDist = 2.0f;
-        const float maxDistWithGap = 25.0f;
+        const float maxDistWithGap = 4.0f;
         std::vector<uint8_t> used(unsorted.size(), 0);
         size_t remaining = unsorted.size();
         size_t firstUnused = 0;
@@ -523,7 +523,7 @@ public:
 
         if (!bodyToUse) {
             static constexpr float kZeroedShoreLookUpArray[12] = {
-                1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f
+                -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f
             };
             for (int i = 0; i < size && i < 12; ++i) array[i] = kZeroedShoreLookUpArray[i];
             if (waterBodySpan) *waterBodySpan = 0.0f;
@@ -682,16 +682,12 @@ public:
     bool hasWater() const { return m_hasAnyWater; }
     const std::vector<WaterBody>& bodies() const { return m_bodies; }
 
-    bool areaHasWater(int minX, int minY, int maxX, int maxY, int worldX = 0, int worldY = 0) const {
-        if (!m_hasAnyWater) return false;
-        if (m_waterGrid.cells.empty()) return true;
-        int lx0 = std::clamp(minX - worldX, 0, m_waterGrid.width - 1);
-        int lx1 = std::clamp(maxX - worldX, 0, m_waterGrid.width - 1);
-        int ly0 = std::clamp(minY - worldY, 0, m_waterGrid.height - 1);
-        int ly1 = std::clamp(maxY - worldY, 0, m_waterGrid.height - 1);
-        for (int y = ly0; y <= ly1; ++y) {
-            for (int x = lx0; x <= lx1; ++x) {
-                if (m_waterGrid.cells[y * m_waterGrid.width + x].hasWater) return true;
+    bool areaHasWater(int minX, int minY, int maxX, int maxY, int /*worldX*/ = 0, int /*worldY*/ = 0) const {
+        if (!m_hasAnyWater || m_bodies.empty()) return false;
+        for (const auto& body : m_bodies) {
+            if (minX <= body.maxX && maxX >= body.minX &&
+                minY <= body.maxY && maxY >= body.minY) {
+                return true;
             }
         }
         return false;

@@ -187,8 +187,8 @@ BackgroundTreeBuilder::TopologyGrid BackgroundTreeBuilder::buildTopologyGrid(
     grid.unitSizeVert.resize(width * height);
 
     auto getHeight = [&](int x, int y) -> float {
-        int cx = std::clamp(x, 0, lev.gridWidth - 1);
-        int cy = std::clamp(y, 0, lev.gridHeight - 1);
+        int cx = std::clamp(x, 0, lev.width - 1);
+        int cy = std::clamp(y, 0, lev.height - 1);
         return lev.getCell(cx, cy).height;
     };
 
@@ -215,8 +215,8 @@ BackgroundTreeBuilder::TopologyGrid BackgroundTreeBuilder::buildTopologyGrid(
         for (int x = 0; x <= width; ++x) {
             int gx = mapX + x;
             int gy = mapY + y;
-            int cx = std::clamp(gx, 0, lev.gridWidth - 1);
-            int cy = std::clamp(gy, 0, lev.gridHeight - 1);
+            int cx = std::clamp(gx, 0, lev.width - 1);
+            int cy = std::clamp(gy, 0, lev.height - 1);
             float h = lev.getCell(cx, cy).height;
             float minZ = h;
             float maxZ = h;
@@ -489,8 +489,8 @@ std::unique_ptr<BgTreeNode> BackgroundTreeBuilder::buildTree(
         } else {
             for (int y = mapY; y <= mapY + height; ++y) {
                 for (int x = mapX; x <= mapX + width; ++x) {
-                    int cx = std::clamp(x, 0, lev.gridWidth - 1);
-                    int cy = std::clamp(y, 0, lev.gridHeight - 1);
+                    int cx = std::clamp(x, 0, lev.width - 1);
+                    int cy = std::clamp(y, 0, lev.height - 1);
                     float h = lev.getCell(cx, cy).height;
                     if (h < minZ) minZ = h;
                     if (h > maxZ) maxZ = h;
@@ -580,7 +580,7 @@ std::unique_ptr<BgTreeNode> BackgroundTreeBuilder::buildTree(
         int lockSpacingY = height;
         std::unique_ptr<SubPatchLODLockNode> uvV;
         while (true) {
-            int minLockY = (band > 1) ? std::clamp((16 * std::max(width, height)) / texH, 1, height) : 1;
+            int minLockY = std::clamp((16 * std::max(width, height)) / texH, 1, height);
             uvV = std::make_unique<SubPatchLODLockNode>();
             if (uvV->build(maxUnit, texH, strip_unit_ver.data(), 0, height, 0.0f, 1.0f, minLockY, lockSpacingY)) {
                 vOk = true;
@@ -886,15 +886,10 @@ std::unique_ptr<BgTreeNode> BackgroundTreeBuilder::buildHierarchy(
     return node;
 }
 
-static bool cellHasWater(const LevData& lev, int x, int y, float* outWaterHeight = nullptr, int* outWaterType = nullptr) {
+static bool cellHasWaterFast(const LevData& lev, int x, int y) {
     const auto& grid = getMapWaterGrid(lev);
     const auto& wc = grid.get(x, y);
-    if (wc.hasWater) {
-        if (outWaterHeight) *outWaterHeight = wc.waterHeight;
-        if (outWaterType) *outWaterType = wc.dominantType;
-        return true;
-    }
-    return false;
+    return wc.hasWaterFast != 0;
 }
 
 // Window-recentering peekInterpolatedWaterHeight matching CEngineMap::PeekInterpolatedWaterHeight (0x12615d0)
@@ -905,7 +900,7 @@ static float peekInterpolatedWaterHeight(const LevData& lev, int mapx, int mapy,
     int minY = mapy - distance_to_look;
     int maxY = mapy + distance_to_look;
 
-    bool hasWater = (grid.get(mapx, mapy).hasWater != 0);
+    bool hasWater = (grid.get(mapx, mapy).hasWaterFast != 0);
     if (!hasWater && distance_to_look > 0) {
         bool found = false;
         int searchMinX = std::max(0, mapx - distance_to_look);
@@ -915,7 +910,7 @@ static float peekInterpolatedWaterHeight(const LevData& lev, int mapx, int mapy,
 
         for (int j = searchMinX; j <= searchMaxX && !found; ++j) {
             for (int v5 = searchMinY; v5 <= searchMaxY && !found; ++v5) {
-                if (grid.get(j, v5).hasWater) {
+                if (grid.get(j, v5).hasWaterFast) {
                     // Re-center averaging window around (j, v5)
                     minX = j - distance_to_look;
                     maxX = j + distance_to_look;
@@ -956,7 +951,7 @@ static float peekInterpolatedWaterHeight(const LevData& lev, int mapx, int mapy,
 static bool peekInterpolatedHasWaterFast(const LevData& lev, int gx, int gy, int distanceToLook = 1) {
     for (int y = gy - distanceToLook; y <= gy + distanceToLook; ++y) {
         for (int x = gx - distanceToLook; x <= gx + distanceToLook; ++x) {
-            if (cellHasWater(lev, x, y)) return true;
+            if (cellHasWaterFast(lev, x, y)) return true;
         }
     }
     return false;
@@ -964,19 +959,18 @@ static bool peekInterpolatedHasWaterFast(const LevData& lev, int gx, int gy, int
 
 static int peekInterpolatedWaterType(const LevData& lev, int gx, int gy, int distanceToLook = 1) {
     const auto& grid = getMapWaterGrid(lev);
-    const auto& wc = grid.get(gx, gy);
-    if (wc.hasWater && wc.dominantType != 0 && wc.dominantType != 7) {
-        return wc.dominantType;
-    }
-    for (int y = gy - distanceToLook; y <= gy + distanceToLook; ++y) {
-        for (int x = gx - distanceToLook; x <= gx + distanceToLook; ++x) {
+    int res = 0;
+    for (int x = gx - distanceToLook; x <= gx + distanceToLook; ++x) {
+        for (int y = gy - distanceToLook; y <= gy + distanceToLook; ++y) {
             const auto& nwc = grid.get(x, y);
-            if (nwc.hasWater && nwc.dominantType != 0 && nwc.dominantType != 7) {
-                return nwc.dominantType;
+            if (res == 0 || res == 7) {
+                if (nwc.waterType != 0) {
+                    res = nwc.waterType;
+                }
             }
         }
     }
-    return 0;
+    return res;
 }
 
 static void copyBoundingBoxToAllChildren(BgTreeNode* parent, const BgAABB& aabb) {
@@ -1024,8 +1018,8 @@ void BackgroundTreeBuilder::computeBoundingBoxes(
         float maxZ = -1e30f;
         for (int y = node->mapY; y <= node->mapY + node->height; ++y) {
             for (int x = node->mapX; x <= node->mapX + node->width; ++x) {
-                int cx = std::clamp(x, 0, lev.gridWidth - 1);
-                int cy = std::clamp(y, 0, lev.gridHeight - 1);
+                int cx = std::clamp(x, 0, lev.width - 1);
+                int cy = std::clamp(y, 0, lev.height - 1);
                 float h = lev.getCell(cx, cy).height;
                 if (h < minZ) minZ = h;
                 if (h > maxZ) maxZ = h;
@@ -1109,8 +1103,8 @@ struct BackgroundTreeBuilder::EngineLandscapeLODMap {
         }
 
         auto getHeight = [&](int x, int y) -> float {
-            int cx = std::clamp(x, 0, lev.gridWidth - 1);
-            int cy = std::clamp(y, 0, lev.gridHeight - 1);
+            int cx = std::clamp(x, 0, lev.width - 1);
+            int cy = std::clamp(y, 0, lev.height - 1);
             return lev.getCell(cx, cy).height;
         };
 
@@ -2161,19 +2155,20 @@ std::vector<uint8_t> BackgroundTreeBuilder::createPatchFrame(
                         EdgeWaterVertRaw wev;
                         wev.z = temp_water_verts[wvi].z;
                         std::memcpy(wev.shoreLookup, temp_water_verts[wvi].shoreLookup, 48);
-                        wev.waterVertexIndex = static_cast<uint16_t>(wvi);
                         wev.landscapeTargetVertex = static_cast<uint16_t>(i);
 
-                        int edgeIdx = evs[i].edgeIdx;
-                        if (edgeIdx >= 0 && edgeIdx < static_cast<int>(landscape_to_water_index_mapper.size()) && landscape_to_water_index_mapper[edgeIdx] >= 0) {
-                            wev.waterIndexBufferIndex = static_cast<uint16_t>(landscape_to_water_index_mapper[edgeIdx]);
-                        } else {
-                            wev.waterIndexBufferIndex = 0xFFFF;
-                        }
-
                         if (evs[i].fanBaseIdx == -1) {
+                            wev.waterVertexIndex = 0;
+                            wev.waterIndexBufferIndex = 0xFFFF;
                             wev.fanBaseIndex = -1;
                         } else {
+                            wev.waterVertexIndex = static_cast<uint16_t>(wvi);
+                            int edgeIdx = evs[i].edgeIdx;
+                            if (edgeIdx >= 0 && edgeIdx < static_cast<int>(landscape_to_water_index_mapper.size()) && landscape_to_water_index_mapper[edgeIdx] >= 0) {
+                                wev.waterIndexBufferIndex = static_cast<uint16_t>(landscape_to_water_index_mapper[edgeIdx]);
+                            } else {
+                                wev.waterIndexBufferIndex = 0xFFFF;
+                            }
                             wev.fanBaseIndex = static_cast<int16_t>(waterFanBaseVerts.size());
                             EdgeWaterFanBaseVertRaw wfb;
                             int fbGridIdx = fanBaseVerts[evs[i].fanBaseIdx].gridIdx;
@@ -2513,16 +2508,10 @@ BgTreeBuildResult BackgroundTreeBuilder::build(
     result.totalNodes = static_cast<int>(allNodes.size());
     result.totalPatches = static_cast<int>(allLods.size());
 
-    // 4. Block 0 size: 9881 bytes for 135 nodes
-    size_t estBlock0Size = 0;
-    for (auto* n : allNodes) {
-        estBlock0Size += n->headerSize();
-    }
-
     uint32_t patchTreePos = static_cast<uint32_t>(alignUp(currentPayloadPos, 2048));
     result.patchTreePos = patchTreePos;
 
-    // 5. Partition LOD patches using retail AssignFileBlocks (STBfunctions24.txt:1-139)
+    // 5. Partition LOD patches and tree node blocks using retail AssignFileBlocks (0x12c1500)
     struct BgFileBlockSaveMap {
         std::set<BgTreeNode*> treeNodeBlocks;
         std::array<std::set<BgTreeNode*>, 8> patchBlocks; // 1..7
@@ -2594,113 +2583,131 @@ BgTreeBuildResult BackgroundTreeBuilder::build(
         if (node->rightChild) collectPatchesForBlock(node->rightChild.get(), band, bandBlockRoots, curRoot, outLods);
     };
 
-    struct DynamicBlock {
-        uint32_t startPos = 0;
-        uint32_t blockSize = 0;
-        std::vector<uint8_t> data;
-        std::vector<BgLodInfo*> lods;
-        std::vector<size_t> offsets;
+    // 6. Two-pass multi-block serialization matching SaveRootFileBlockAndChildren (0x12c1aa0),
+    //    SaveDataIntoFileBlock (0x12c1250), SaveChildFileBlocks (0x12c1920), SaveFileBlockAndChildren (0x12c1460).
+    std::vector<uint8_t> outStream;
+    int totalBlocks = 0;
+
+    auto curStreamPos = [&]() -> uint32_t {
+        return patchTreePos + static_cast<uint32_t>(outStream.size());
+    };
+    auto alignOut2048 = [&]() {
+        size_t total = patchTreePos + outStream.size();
+        size_t aligned = alignUp(total, 2048);
+        if (aligned > total) {
+            outStream.resize(outStream.size() + (aligned - total), 0);
+        }
+    };
+    auto writeHeaderAt = [&](const BgTreeNode* n, size_t& cursor) {
+        std::vector<uint8_t> hdr;
+        n->serializeHeader(hdr);
+        if (cursor + hdr.size() > outStream.size()) {
+            outStream.resize(cursor + hdr.size());
+        }
+        std::memcpy(outStream.data() + cursor, hdr.data(), hdr.size());
+        cursor += hdr.size();
     };
 
-    std::vector<DynamicBlock> patchBlocks;
+    std::function<void(BgTreeNode*, uint32_t, int32_t, bool, size_t&)> saveDataIntoFileBlock;
+    saveDataIntoFileBlock = [&](BgTreeNode* node, uint32_t fbPos, int32_t fbSize, bool setOffsets, size_t& cursor) {
+        if (!node || node->isLeaf()) return;
+        if (!fileBlockMap.treeNodeBlocks.count(node->leftChild.get())) {
+            saveDataIntoFileBlock(node->leftChild.get(), fbPos, fbSize, setOffsets, cursor);
+        }
+        if (!fileBlockMap.treeNodeBlocks.count(node->rightChild.get())) {
+            saveDataIntoFileBlock(node->rightChild.get(), fbPos, fbSize, setOffsets, cursor);
+        }
+        if (setOffsets) {
+            node->fileBlockPos = static_cast<int32_t>(fbPos);
+            node->fileBlockSize = fbSize;
+            node->offsetIntoFileBlock = static_cast<int32_t>((patchTreePos + cursor) - fbPos);
+        }
+        writeHeaderAt(node->leftChild.get(), cursor);
+        writeHeaderAt(node->rightChild.get(), cursor);
+    };
 
-    std::function<void(BgTreeNode*)> saveChildFileBlocks = [&](BgTreeNode* node) {
+    std::function<void(BgTreeNode*)> saveChildFileBlocks;
+    std::function<void(BgTreeNode*)> saveFileBlockAndChildren;
+
+    saveChildFileBlocks = [&](BgTreeNode* node) {
         if (!node) return;
-        // 1. Bands 1..7 for this node (STBfunctions13.txt:250-272)
         for (int b = 1; b <= 7; ++b) {
             if (fileBlockMap.patchBlocks[b].count(node)) {
                 std::vector<BgLodInfo*> lods;
                 collectPatchesForBlock(node, b, fileBlockMap.patchBlocks[b], node, lods);
                 if (!lods.empty()) {
-                    DynamicBlock pb;
+                    alignOut2048();
+                    uint32_t pbStart = curStreamPos();
+                    std::vector<int32_t> offsets;
+                    offsets.reserve(lods.size());
                     for (auto* lod : lods) {
-                        pb.offsets.push_back(pb.data.size());
-                        pb.lods.push_back(lod);
-                        pb.data.insert(pb.data.end(), lod->compressedFrame.begin(), lod->compressedFrame.end());
+                        offsets.push_back(static_cast<int32_t>(curStreamPos() - pbStart));
+                        outStream.insert(outStream.end(), lod->compressedFrame.begin(), lod->compressedFrame.end());
                     }
-                    patchBlocks.push_back(std::move(pb));
+                    uint32_t pbSize = curStreamPos() - pbStart;
+                    for (size_t i = 0; i < lods.size(); ++i) {
+                        lods[i]->fileBlockPos = static_cast<int32_t>(pbStart);
+                        lods[i]->fileBlockSize = static_cast<int32_t>(pbSize);
+                        lods[i]->offsetIntoFileBlock = offsets[i];
+                    }
+                    ++totalBlocks;
                 }
             }
         }
-        // 2. Recurse into children in tree order
-        if (node->leftChild) saveChildFileBlocks(node->leftChild.get());
-        if (node->rightChild) saveChildFileBlocks(node->rightChild.get());
+        if (!node->isLeaf()) {
+            if (!fileBlockMap.treeNodeBlocks.count(node->leftChild.get())) {
+                saveChildFileBlocks(node->leftChild.get());
+            } else {
+                saveFileBlockAndChildren(node->leftChild.get());
+            }
+            if (!fileBlockMap.treeNodeBlocks.count(node->rightChild.get())) {
+                saveChildFileBlocks(node->rightChild.get());
+            } else {
+                saveFileBlockAndChildren(node->rightChild.get());
+            }
+        }
     };
 
+    saveFileBlockAndChildren = [&](BgTreeNode* node) {
+        if (!node) return;
+        if (!node->isLeaf()) {
+            alignOut2048();
+            size_t blockOffset = outStream.size();
+            uint32_t blockPos = curStreamPos();
+            size_t cursor = blockOffset;
+            saveDataIntoFileBlock(node, 0, 0, false, cursor);
+            int32_t blockSize = static_cast<int32_t>(cursor - blockOffset);
+            ++totalBlocks;
+            saveChildFileBlocks(node);
+            size_t rewriteCursor = blockOffset;
+            saveDataIntoFileBlock(node, blockPos, blockSize, true, rewriteCursor);
+        } else {
+            saveChildFileBlocks(node);
+        }
+    };
+
+    // SaveRootFileBlockAndChildren (root starts at outStream[0] == patchTreePos)
+    size_t rootCursor = 0;
+    writeHeaderAt(root.get(), rootCursor);
+    size_t rootDataOffset = rootCursor;
+    saveDataIntoFileBlock(root.get(), 0, 0, false, rootCursor);
+    uint32_t rootBlockSize = static_cast<uint32_t>(rootCursor);
+    ++totalBlocks;
     saveChildFileBlocks(root.get());
 
-    size_t block0Aligned = alignUp(estBlock0Size, 2048);
-    uint32_t curBlockPos = patchTreePos + static_cast<uint32_t>(block0Aligned);
+    size_t rewriteRootData = rootDataOffset;
+    saveDataIntoFileBlock(root.get(), patchTreePos, static_cast<int32_t>(rootBlockSize), true, rewriteRootData);
+    size_t rewriteRootHdr = 0;
+    writeHeaderAt(root.get(), rewriteRootHdr);
 
-    for (auto& pb : patchBlocks) {
-        curBlockPos = static_cast<uint32_t>(alignUp(curBlockPos, 2048));
-        pb.startPos = curBlockPos;
-        pb.blockSize = static_cast<uint32_t>(pb.data.size());
-        for (size_t i = 0; i < pb.lods.size(); ++i) {
-            pb.lods[i]->fileBlockPos = pb.startPos;
-            pb.lods[i]->fileBlockSize = pb.blockSize;
-            pb.lods[i]->offsetIntoFileBlock = static_cast<int32_t>(pb.offsets[i]);
-        }
-        curBlockPos += pb.blockSize;
-    }
+    result.patchTreeSize = rootBlockSize;
+    result.totalBlocks = totalBlocks;
 
-    result.totalBlocks = 1 + static_cast<int>(patchBlocks.size());
-
-    // 6. Serialize Block 0: Tree Node Headers in Post-Order
-    std::vector<uint8_t> block0;
-    root->fileBlockPos = patchTreePos;
-    root->fileBlockSize = static_cast<int32_t>(estBlock0Size);
-    root->serializeHeader(block0);
-
-    std::function<void(BgTreeNode*)> serializeChildren = [&](BgTreeNode* parent) {
-        if (!parent || parent->isLeaf()) return;
-
-        serializeChildren(parent->leftChild.get());
-        serializeChildren(parent->rightChild.get());
-
-        parent->fileBlockPos = patchTreePos;
-        parent->fileBlockSize = static_cast<int32_t>(estBlock0Size);
-        parent->offsetIntoFileBlock = static_cast<int32_t>(block0.size());
-
-        parent->leftChild->serializeHeader(block0);
-        parent->rightChild->serializeHeader(block0);
-    };
-
-    serializeChildren(root.get());
-
-    uint32_t actualBlock0Size = static_cast<uint32_t>(block0.size());
-    result.patchTreeSize = actualBlock0Size;
-
-    // Rewrite root header
-    std::vector<uint8_t> finalRootHeader;
-    root->fileBlockSize = actualBlock0Size;
-    root->serializeHeader(finalRootHeader);
-    std::memcpy(block0.data(), finalRootHeader.data(), finalRootHeader.size());
-
-    // Pad Block 0 to 2048 (from 9881 to 10240, so next pos is 221184)
-    size_t finalBlock0Aligned = alignUp(block0.size(), 2048);
-    block0.resize(finalBlock0Aligned, 0);
-
-    // 7. Combine Block 0 and all 23 patch blocks into final stream
+    // 7. Combine leading alignment padding and outStream, then pad to 2048
+    alignOut2048();
     size_t leadingPadding = (patchTreePos > currentPayloadPos) ? (patchTreePos - currentPayloadPos) : 0;
     result.treeAndPatchData.resize(leadingPadding, 0);
-    result.treeAndPatchData.insert(result.treeAndPatchData.end(), block0.begin(), block0.end());
-
-    for (const auto& pb : patchBlocks) {
-        size_t currentLen = currentPayloadPos + result.treeAndPatchData.size();
-        size_t pad = (pb.startPos > currentLen) ? (pb.startPos - currentLen) : 0;
-        if (pad > 0) {
-            result.treeAndPatchData.insert(result.treeAndPatchData.end(), pad, 0);
-        }
-        result.treeAndPatchData.insert(result.treeAndPatchData.end(), pb.data.begin(), pb.data.end());
-    }
-
-    // Final 2048-alignment padding (ends at 1185146 -> pads to 1185792)
-    size_t totalFinalSize = currentPayloadPos + result.treeAndPatchData.size();
-    size_t finalAligned = alignUp(totalFinalSize, 2048);
-    if (finalAligned > totalFinalSize) {
-        result.treeAndPatchData.insert(result.treeAndPatchData.end(), finalAligned - totalFinalSize, 0);
-    }
+    result.treeAndPatchData.insert(result.treeAndPatchData.end(), outStream.begin(), outStream.end());
 
     Dxt1Baker::clearCache();
     return result;

@@ -22,6 +22,44 @@ inline int g_LastEntryID = -1;
 inline void* g_LastBankPtr = nullptr;
 inline std::string g_OriginalIdentifier = "";
 inline std::map<std::string, std::shared_ptr<AudioBankParser>> g_BackgroundAudioBanks;
+inline std::shared_ptr<AudioBankParser> g_CachedLinkedAudioBank;
+inline bool g_LinkedMediaCacheDirty = true;
+
+inline void ReleaseLinkedMediaAudioCache(const std::string& bankKeyLower = "") {
+    if (g_CachedLinkedAudioBank) {
+        bool shouldRelease = bankKeyLower.empty();
+        if (!shouldRelease) {
+            std::string fLower = std::filesystem::path(g_CachedLinkedAudioBank->FileName).filename().string();
+            std::transform(fLower.begin(), fLower.end(), fLower.begin(), ::tolower);
+            if (fLower == bankKeyLower) shouldRelease = true;
+        }
+        if (shouldRelease) {
+            g_CachedLinkedAudioBank->Player.Reset();
+            if (g_CachedLinkedAudioBank->Stream.is_open()) g_CachedLinkedAudioBank->Stream.close();
+            g_CachedLinkedAudioBank.reset();
+            g_LinkedMediaCacheDirty = true;
+        }
+    }
+    if (bankKeyLower.empty()) {
+        for (auto& [k, p] : g_BackgroundAudioBanks) {
+            if (p) {
+                p->Player.Reset();
+                if (p->Stream.is_open()) p->Stream.close();
+            }
+        }
+        g_BackgroundAudioBanks.clear();
+        g_LinkedMediaCacheDirty = true;
+    }
+    else if (g_BackgroundAudioBanks.count(bankKeyLower)) {
+        auto& p = g_BackgroundAudioBanks[bankKeyLower];
+        if (p) {
+            p->Player.Reset();
+            if (p->Stream.is_open()) p->Stream.close();
+        }
+        g_BackgroundAudioBanks.erase(bankKeyLower);
+        g_LinkedMediaCacheDirty = true;
+    }
+}
 
 inline std::string WStringToString(const std::wstring& wstr) {
     if (wstr.empty()) return std::string();
@@ -118,7 +156,7 @@ inline int32_t ResolveAudioID(const std::string& speechBank, const std::string& 
 
     const std::string& content = g_DefWorkspace.AllEnums[enumIdx].FullContent;
     std::string idSafe = identifier;
-    std::string patternStr = "(SND_|TEXT_SND_)" + idSafe + "\\s*=\\s*(\\d+)";
+    std::string idEscaped; idEscaped.reserve(idSafe.size() * 2); for (char ch : idSafe) { if (std::string(".^$|()[]{}*+?\\").find(ch) != std::string::npos) idEscaped.push_back('\\'); idEscaped.push_back(ch); } std::string patternStr = "\\b(SND_|TEXT_SND_)" + idEscaped + "\\s*=\\s*(\\d+)";
     std::regex re(patternStr, std::regex::icase);
     std::smatch match;
     if (std::regex_search(content, match, re)) {
@@ -218,7 +256,23 @@ inline void InjectHeaderDefinition(int enumIdx, const std::string& entryName, ui
     auto& entry = g_DefWorkspace.AllEnums[enumIdx];
     size_t closing = entry.FullContent.rfind("};");
     if (closing != std::string::npos) {
-        std::string insertion = "\t" + entryName + " = " + std::to_string(id) + ",\n";
+        std::string indent = "\t";
+        std::string lineEnding = (entry.FullContent.find("\r\n") != std::string::npos) ? "\r\n" : "\n";
+        size_t pos = closing;
+        while (pos > 0) {
+            size_t lineStart = entry.FullContent.rfind('\n', pos - 1);
+            size_t start = (lineStart == std::string::npos) ? 0 : lineStart + 1;
+            std::string line = entry.FullContent.substr(start, pos - start);
+            size_t firstNonWs = line.find_first_not_of(" \t\r\n");
+            if (firstNonWs != std::string::npos && line[firstNonWs] != '{') {
+                indent = line.substr(0, firstNonWs);
+                break;
+            }
+            if (lineStart == std::string::npos) break;
+            pos = lineStart;
+        }
+        std::string prefix = (closing > 0 && entry.FullContent[closing - 1] != '\n') ? lineEnding : "";
+        std::string insertion = prefix + indent + entryName + " = " + std::to_string(id) + "," + lineEnding;
         entry.FullContent.insert(closing, insertion);
 
         if (!g_DefWorkspace.ShowDefsMode && g_DefWorkspace.SelectedEnumIndex == enumIdx) {

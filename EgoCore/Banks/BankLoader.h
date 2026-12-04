@@ -691,6 +691,8 @@ inline void ReloadBankInPlace(LoadedBank* bank) {
     if (!bank) return;
     std::string path = bank->FullPath;
     if (bank->Stream && bank->Stream->is_open()) bank->Stream->close();
+    if (bank->AudioParser) { bank->AudioParser->Player.Reset(); if (bank->AudioParser->Stream.is_open()) bank->AudioParser->Stream.close(); }
+    if (bank->LugParserPtr && bank->LugParserPtr->Stream.is_open()) bank->LugParserPtr->Stream.close();
     auto newBankPtr = CreateBankFromDisk(path);
     if (newBankPtr) { *bank = std::move(*newBankPtr); g_BankStatus = "Bank Reloaded."; }
     else g_BankStatus = "Error: Failed to reload bank after compilation!";

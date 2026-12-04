@@ -397,10 +397,7 @@ inline void SaveAudioBank(LoadedBank* bank) {
         if (dot != std::string::npos) key = key.substr(0, dot) + ".lut";
         std::transform(key.begin(), key.end(), key.begin(), ::tolower);
 
-        if (g_BackgroundAudioBanks.count(key)) {
-            g_BackgroundAudioBanks[key]->Player.Reset();
-            g_BackgroundAudioBanks.erase(key);
-        }
+        ReleaseLinkedMediaAudioCache(key);
 
         if (bank->AudioParser->SaveBank(bank->FullPath)) {
             g_BankStatus = "Audio Bank (.LUT) Recompiled.";
@@ -1099,6 +1096,7 @@ inline void DeleteBankEntry(LoadedBank* bank, int index) {
         if (bank->LugParserPtr) {
             bank->LugParserPtr->DeleteEntry(index);
             bank->Entries.erase(bank->Entries.begin() + index);
+            bank->IsDirty = true;
             UpdateFilter(*bank);
             bank->SelectedEntryIndex = -1;
             return;
@@ -1106,6 +1104,7 @@ inline void DeleteBankEntry(LoadedBank* bank, int index) {
         else if (bank->AudioParser) {
             bank->AudioParser->DeleteEntry(index);
             bank->Entries.erase(bank->Entries.begin() + index);
+            bank->IsDirty = true;
             UpdateFilter(*bank);
             bank->SelectedEntryIndex = -1;
             return;
@@ -1137,6 +1136,7 @@ inline void DeleteBankEntry(LoadedBank* bank, int index) {
     std::map<int, std::vector<uint8_t>> newMeta; for (auto& [k, v] : bank->SubheaderCache) if (k < index) newMeta[k] = v; else if (k > index) newMeta[k - 1] = v;
     bank->SubheaderCache = newMeta;
 
+    bank->IsDirty = true;
     bank->SelectedEntryIndex = -1; UpdateFilter(*bank);
 }
 
@@ -1374,6 +1374,23 @@ inline void SaveBigBank(LoadedBank* bank) {
             }
             for (auto& [key, parser] : g_BackgroundAudioBanks) {
                 if (parser->IsLoaded && (parser->IsDirty || !parser->ModifiedCache.empty())) {
+                    // Ensure no secondary handle to the same .lut blocks SaveBank's remove/rename
+                    if (g_CachedLinkedAudioBank && g_CachedLinkedAudioBank.get() != parser.get()) {
+                        g_CachedLinkedAudioBank->Player.Reset();
+                        if (g_CachedLinkedAudioBank->Stream.is_open()) g_CachedLinkedAudioBank->Stream.close();
+                        g_CachedLinkedAudioBank.reset();
+                        g_LinkedMediaCacheDirty = true;
+                    }
+                    for (auto& b : g_OpenBanks) {
+                        if (b.Type == EBankType::Audio && b.AudioParser && b.AudioParser.get() != parser.get()) {
+                            std::string bLower = b.FileName;
+                            std::transform(bLower.begin(), bLower.end(), bLower.begin(), ::tolower);
+                            if (bLower == key && b.AudioParser->Stream.is_open()) {
+                                b.AudioParser->Player.Reset();
+                                b.AudioParser->Stream.close();
+                            }
+                        }
+                    }
                     parser->SaveBank(parser->FileName);
                     parser->ModifiedCache.clear();
                     parser->IsDirty = false;

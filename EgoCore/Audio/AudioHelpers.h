@@ -258,3 +258,147 @@ public:
         return pcm;
     }
 };
+
+// Decodes standard WAV files (8/16/24/32-bit PCM, 32-bit IEEE float, WAVE_FORMAT_EXTENSIBLE,
+// and Xbox ADPCM 0x0069) with proper RIFF word-alignment into interleaved 16-bit signed PCM.
+static inline bool DecodeWavFileToPCM16(
+    const std::string& wavPath,
+    std::vector<int16_t>& outPcm,
+    uint16_t& outChannels,
+    uint32_t& outSampleRate)
+{
+    outPcm.clear();
+    outChannels = 0;
+    outSampleRate = 22050;
+
+    std::ifstream f(wavPath, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) return false;
+    std::streamsize fileSize = f.tellg();
+    if (fileSize < 12) return false;
+    std::vector<uint8_t> raw((size_t)fileSize);
+    f.seekg(0, std::ios::beg);
+    if (!f.read((char*)raw.data(), fileSize)) return false;
+
+    if (memcmp(raw.data(), "RIFF", 4) != 0 || memcmp(raw.data() + 8, "WAVE", 4) != 0) return false;
+
+    uint16_t formatTag = 0;
+    uint16_t chans = 0;
+    uint32_t rate = 22050;
+    uint16_t blockAlign = 0;
+    uint16_t bits = 0;
+    bool foundFmt = false;
+
+    const uint8_t* dataPtr = nullptr;
+    size_t dataSz = 0;
+
+    size_t c = 12;
+    while (c + 8 <= raw.size()) {
+        uint32_t chunkID = 0, sz = 0;
+        memcpy(&chunkID, &raw[c], 4);
+        memcpy(&sz, &raw[c + 4], 4);
+        size_t payloadOff = c + 8;
+        size_t avail = (payloadOff < raw.size()) ? (raw.size() - payloadOff) : 0;
+        size_t clampedSz = (std::min)((size_t)sz, avail);
+
+        if (memcmp(&chunkID, "fmt ", 4) == 0 && clampedSz >= 16) {
+            memcpy(&formatTag, &raw[payloadOff + 0], 2);
+            memcpy(&chans, &raw[payloadOff + 2], 2);
+            memcpy(&rate, &raw[payloadOff + 4], 4);
+            memcpy(&blockAlign, &raw[payloadOff + 12], 2);
+            memcpy(&bits, &raw[payloadOff + 14], 2);
+
+            // Handle WAVE_FORMAT_EXTENSIBLE (0xFFFE): read real SubFormat tag (first 2 bytes of GUID at offset 24)
+            if (formatTag == 0xFFFE && clampedSz >= 40) {
+                uint16_t subTag = 0;
+                memcpy(&subTag, &raw[payloadOff + 24], 2);
+                formatTag = subTag;
+            }
+            foundFmt = true;
+        }
+        else if (memcmp(&chunkID, "data", 4) == 0 && clampedSz > 0) {
+            dataPtr = &raw[payloadOff];
+            dataSz = clampedSz;
+        }
+
+        size_t step = 8 + (size_t)sz + (sz & 1u);
+        if (step < 8 || c + step <= c) break;
+        c += step;
+    }
+
+    if (!foundFmt || !dataPtr || dataSz == 0 || chans == 0 || rate == 0) return false;
+
+    std::vector<int16_t> decoded;
+    if (formatTag == 0x0069) {
+        // Xbox ADPCM (e.g. WAVs exported from EgoCore / Fable)
+        std::vector<uint8_t> adpcm(dataPtr, dataPtr + dataSz);
+        decoded = XboxAdpcmDecoder::Decode(adpcm, chans, blockAlign);
+    }
+    else if (formatTag == 1) {
+        // Uncompressed PCM (8, 16, 24, or 32-bit)
+        if (bits == 16) {
+            size_t count = dataSz / 2;
+            decoded.resize(count);
+            memcpy(decoded.data(), dataPtr, count * 2);
+        }
+        else if (bits == 8) {
+            decoded.resize(dataSz);
+            for (size_t i = 0; i < dataSz; ++i) {
+                decoded[i] = (int16_t)(((int)dataPtr[i] - 128) << 8);
+            }
+        }
+        else if (bits == 24) {
+            size_t count = dataSz / 3;
+            decoded.resize(count);
+            for (size_t i = 0; i < count; ++i) {
+                int32_t s24 = (int32_t)dataPtr[i * 3] | ((int32_t)dataPtr[i * 3 + 1] << 8) | ((int32_t)(int8_t)dataPtr[i * 3 + 2] << 16);
+                decoded[i] = (int16_t)(s24 >> 8);
+            }
+        }
+        else if (bits == 32) {
+            size_t count = dataSz / 4;
+            decoded.resize(count);
+            for (size_t i = 0; i < count; ++i) {
+                int32_t s32 = 0;
+                memcpy(&s32, dataPtr + i * 4, 4);
+                decoded[i] = (int16_t)(s32 >> 16);
+            }
+        }
+        else {
+            return false;
+        }
+    }
+    else if (formatTag == 3 && bits == 32) {
+        // 32-bit IEEE Float PCM
+        size_t count = dataSz / 4;
+        decoded.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            float fv = 0.0f;
+            memcpy(&fv, dataPtr + i * 4, 4);
+            fv = (std::clamp)(fv, -1.0f, 1.0f);
+            decoded[i] = (int16_t)(fv * 32767.0f);
+        }
+    }
+    else {
+        return false;
+    }
+
+    if (decoded.empty()) return false;
+
+    // Fable Xbox ADPCM only supports 1 (mono) or 2 (stereo) channels; downmix >2 channels to stereo
+    if (chans > 2) {
+        size_t frames = decoded.size() / chans;
+        outPcm.resize(frames * 2);
+        for (size_t i = 0; i < frames; ++i) {
+            outPcm[i * 2] = decoded[i * chans];
+            outPcm[i * 2 + 1] = decoded[i * chans + 1];
+        }
+        outChannels = 2;
+    }
+    else {
+        outPcm = std::move(decoded);
+        outChannels = chans;
+    }
+
+    outSampleRate = rate;
+    return true;
+}

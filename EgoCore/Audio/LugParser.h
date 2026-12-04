@@ -154,63 +154,30 @@ public:
     }
 
     bool ImportWav(int index, const std::string& wavPath) {
-        if (index < 0 || index >= Entries.size()) return false;
-        std::ifstream f(wavPath, std::ios::binary);
-        if (!f.is_open()) return false;
-        f.seekg(0, std::ios::end);
-        std::vector<uint8_t> raw((size_t)f.tellg());
-        f.seekg(0, std::ios::beg);
-        f.read((char*)raw.data(), raw.size());
+        if (index < 0 || index >= (int)Entries.size()) return false;
+        std::vector<int16_t> pcm16;
+        uint16_t chans = 0;
+        uint32_t rate = 22050;
+        if (!DecodeWavFileToPCM16(wavPath, pcm16, chans, rate) || pcm16.empty() || chans == 0) return false;
 
-        if (raw.size() < 12 || memcmp(&raw[0], "RIFF", 4) != 0) return false;
+        std::vector<uint8_t> adpcm = XboxAdpcmEncoder::Encode(pcm16, chans);
+        if (adpcm.empty()) return false;
 
-        uint16_t chans = 0; uint32_t rate = 22050; uint16_t bits = 0;
-        const uint8_t* pcm = nullptr; size_t pcmSz = 0;
-
-        size_t c = 12;
-        while (c < raw.size() - 8) {
-            uint32_t chunkID = *(uint32_t*)&raw[c];
-            uint32_t sz = *(uint32_t*)&raw[c + 4];
-            if (memcmp(&chunkID, "fmt ", 4) == 0) {
-                chans = *(uint16_t*)&raw[c + 10];
-                rate = *(uint32_t*)&raw[c + 12];
-                bits = *(uint16_t*)&raw[c + 22];
-            }
-            else if (memcmp(&chunkID, "data", 4) == 0) { pcm = &raw[c + 8]; pcmSz = sz; }
-            c += 8 + sz;
-        }
-
-        if (!pcm) return false;
-
+        uint32_t riffPayloadSize = 36 + 4 + (uint32_t)adpcm.size();
         std::vector<uint8_t> riffData;
+        riffData.reserve(riffPayloadSize + 8);
+        auto u32 = [&](uint32_t v) { riffData.insert(riffData.end(), (uint8_t*)&v, (uint8_t*)&v + 4); };
+        auto u16 = [&](uint16_t v) { riffData.insert(riffData.end(), (uint8_t*)&v, (uint8_t*)&v + 2); };
+        auto str = [&](const char* s) { riffData.insert(riffData.end(), s, s + 4); };
 
-        if (bits == 16) {
-            std::vector<int16_t> pcm16; size_t count = pcmSz / 2;
-            const int16_t* s = (const int16_t*)pcm;
-            pcm16.assign(s, s + count);
-
-            std::vector<uint8_t> adpcm = XboxAdpcmEncoder::Encode(pcm16, chans);
-
-            uint32_t riffPayloadSize = 36 + 4 + (uint32_t)adpcm.size();
-            riffData.reserve(riffPayloadSize + 8);
-            auto u32 = [&](uint32_t v) { riffData.insert(riffData.end(), (uint8_t*)&v, (uint8_t*)&v + 4); };
-            auto u16 = [&](uint16_t v) { riffData.insert(riffData.end(), (uint8_t*)&v, (uint8_t*)&v + 2); };
-            auto str = [&](const char* s) { riffData.insert(riffData.end(), s, s + 4); };
-
-            uint16_t blockAlign = (chans == 2) ? 72 : 36;
-            str("RIFF"); u32(riffPayloadSize); str("WAVE");
-            str("fmt "); u32(20); u16(0x0069); u16(chans); u32(rate); u32((rate * blockAlign) / 64); u16(blockAlign); u16(4); u16(2); u16(64);
-            str("data"); u32((uint32_t)adpcm.size());
-            riffData.insert(riffData.end(), adpcm.begin(), adpcm.end());
-
-            Entries[index].FormatTag = 0x0069;
-        }
-        else {
-            riffData = raw;
-            Entries[index].FormatTag = 1;
-        }
+        uint16_t blockAlign = (chans == 2) ? 72 : 36;
+        str("RIFF"); u32(riffPayloadSize); str("WAVE");
+        str("fmt "); u32(20); u16(0x0069); u16(chans); u32(rate); u32((rate * blockAlign) / 64); u16(blockAlign); u16(4); u16(2); u16(64);
+        str("data"); u32((uint32_t)adpcm.size());
+        riffData.insert(riffData.end(), adpcm.begin(), adpcm.end());
 
         auto& e = Entries[index];
+        e.FormatTag = 0x0069;
         e.CachedData = riffData;
         e.Channels = chans;
         e.SampleRate = rate;
@@ -491,9 +458,22 @@ public:
             out.write((char*)&vC, 4); out.write((char*)s.SoundIDs.data(), vC * 4);
         }
 
-        out.close(); Stream.close();
+        out.close();
+        if (Stream.is_open()) Stream.close();
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        if (ec) {
+            std::error_code ecClean;
+            std::filesystem::remove(tmp, ecClean);
+            Parse(path);
+            return false;
+        }
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            Parse(path);
+            return false;
+        }
         IsDirty = false;
-        std::filesystem::remove(path); std::filesystem::rename(tmp, path);
         return Parse(path);
     }
 

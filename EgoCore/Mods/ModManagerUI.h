@@ -351,9 +351,13 @@ inline void DrawModManagerWindow() {
             searchAreaWidth += inputWidth + spacing;
         }
 
+        bool hasPendingChanges = ModManagerBackend::HasPendingModChanges();
         float returnBtnWidth = 140.0f;
+        float installBtnWidth = 136.0f;
         float returnBtnX = headerSize.x - returnBtnWidth - 16.0f;
-        float searchAreaX = returnBtnX - searchAreaWidth - 8.0f;
+        float installBtnX = returnBtnX - installBtnWidth - 10.0f;
+        float rightAnchorX = hasPendingChanges ? installBtnX : returnBtnX;
+        float searchAreaX = rightAnchorX - searchAreaWidth - 8.0f;
         if (searchAreaX < 20.0f) searchAreaX = 20.0f;
 
         ImGui::SameLine(searchAreaX);
@@ -396,38 +400,71 @@ inline void DrawModManagerWindow() {
             }
         }
 
-        ImGui::SameLine(returnBtnX);
-        ImVec2 btnPos = ImGui::GetCursorScreenPos();
-        ImVec2 returnBtnSize(returnBtnWidth, 32.0f);
+        auto DrawHeaderGradientBtn = [&](const char* id, const char* label, ImVec2 size, ImU32 accentCol, bool pulseGlow) -> bool {
+            ImVec2 pos = ImGui::GetCursorScreenPos();
+            bool pressed = ImGui::InvisibleButton(id, size);
+            bool hovered = ImGui::IsItemHovered();
+            bool held = ImGui::IsItemActive();
 
-        bool btnHovered = ImGui::IsMouseHoveringRect(btnPos, ImVec2(btnPos.x + returnBtnSize.x, btnPos.y + returnBtnSize.y));
-        if (btnHovered) {
-            for (int g = 3; g >= 1; g--) {
-                float expand = (float)g * 1.5f;
-                float glowAlpha = (1.0f - (float)g / 4.0f) * 0.40f;
-                ImU32 glowCol = IM_COL32(138, 79, 255, (uint32_t)(glowAlpha * 255.0f));
-                drawList->AddRect(
-                    ImVec2(btnPos.x - expand, btnPos.y - expand),
-                    ImVec2(btnPos.x + returnBtnSize.x + expand, btnPos.y + returnBtnSize.y + expand),
-                    glowCol, 6.0f + expand, 0, 1.2f
-                );
+            float offsetY = (hovered && !held) ? -1.0f : (held ? 1.0f : 0.0f);
+            ImVec2 pMin(pos.x, pos.y + offsetY);
+            ImVec2 pMax(pos.x + size.x, pos.y + size.y + offsetY);
+            float rounding = 7.0f;
+
+            if (hovered || pulseGlow) {
+                float pulse = 0.55f + 0.45f * sinf((float)ImGui::GetTime() * 3.5f);
+                float baseGlow = hovered ? 0.42f : (0.16f + 0.16f * pulse);
+                for (int g = 3; g >= 1; g--) {
+                    float expand = (float)g * 1.5f;
+                    float glowAlpha = (1.0f - (float)g / 4.0f) * baseGlow;
+                    ImU32 glowCol = (accentCol & 0x00FFFFFF) | ((uint32_t)(glowAlpha * 255.0f) << 24);
+                    drawList->AddRect(
+                        ImVec2(pMin.x - expand, pMin.y - expand),
+                        ImVec2(pMax.x + expand, pMax.y + expand),
+                        glowCol, rounding + expand, 0, 1.2f
+                    );
+                }
+            }
+
+            ImU32 bgCol = hovered ? IM_COL32(24, 28, 38, 240) : IM_COL32(14, 16, 22, 220);
+            ImU32 borderCol = hovered ? accentCol : (pulseGlow ? ((accentCol & 0x00FFFFFF) | 0xBB000000) : IM_COL32(58, 64, 80, 180));
+            drawList->AddRectFilled(pMin, pMax, bgCol, rounding);
+
+            uint32_t alphaLeft = hovered ? 0x99000000 : (pulseGlow ? 0x66000000 : 0x48000000);
+            ImU32 gradLeft = (accentCol & 0x00FFFFFF) | alphaLeft;
+            ImU32 gradRight = IM_COL32(0, 0, 0, 0);
+            drawList->AddRectFilledMultiColor(
+                ImVec2(pMin.x + 1.0f, pMin.y + 1.0f),
+                ImVec2(pMax.x - 1.0f, pMax.y - 1.0f),
+                gradLeft, gradRight, gradRight, gradLeft
+            );
+
+            drawList->AddRect(pMin, pMax, borderCol, rounding, 0, hovered ? 1.6f : 1.0f);
+
+            ImVec2 textSize = ImGui::CalcTextSize(label);
+            ImU32 textCol = hovered ? IM_COL32(255, 255, 255, 255) : IM_COL32(228, 232, 240, 245);
+            drawList->AddText(
+                ImVec2(pMin.x + (size.x - textSize.x) * 0.5f, pMin.y + (size.y - textSize.y) * 0.5f),
+                textCol, label
+            );
+            return pressed;
+        };
+
+        if (hasPendingChanges) {
+            ImGui::SameLine(installBtnX);
+            if (DrawHeaderGradientBtn("##InstallMods", "Install Mods", ImVec2(installBtnWidth, 32.0f), IM_COL32(242, 193, 78, 255), true)) {
+                g_LaunchAfterInstall = false;
+                g_LaunchState = 1;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Apply pending mod, DLL, and config changes without launching the game");
             }
         }
 
-        ImGui::PushID("ReturnToHubBtn");
-        if (DrawAccentButton("##ReturnToHub", returnBtnSize,
-            ImVec4(0.20f, 0.22f, 0.28f, 0.90f),
-            ImVec4(0.54f, 0.31f, 1.00f, 0.85f))) {
+        ImGui::SameLine(returnBtnX);
+        if (DrawHeaderGradientBtn("##ReturnToHub", "Main Menu", ImVec2(returnBtnWidth, 32.0f), IM_COL32(138, 79, 255, 255), false)) {
             g_CurrentAppState = EAppState::Frontend;
         }
-        ImGui::PopID();
-
-        ImVec2 textSize = ImGui::CalcTextSize("Main Menu");
-        drawList->AddText(
-            ImVec2(btnPos.x + (returnBtnSize.x - textSize.x) * 0.5f,
-                btnPos.y + (returnBtnSize.y - textSize.y) * 0.5f),
-            IM_COL32(255, 255, 255, 255), "Main Menu"
-        );
 
         ImGui::Unindent(16.0f);
         ImGui::EndChild();
@@ -554,21 +591,22 @@ inline void DrawModManagerWindow() {
                 if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("DND_MOD_ORDER")) {
                     int sourceIdx = *(const int*)payload->Data;
                     if (sourceIdx != i && sourceIdx >= 0 && sourceIdx < (int)ModManagerBackend::g_LoadedMods.size()) {
-                        bool wasAsset = ModManagerBackend::g_LoadedMods[sourceIdx].IsAssetMod;
-                        bool wasDef = ModManagerBackend::g_LoadedMods[sourceIdx].IsDefMod;
-                        bool wasTng = ModManagerBackend::g_LoadedMods[sourceIdx].IsTngMod;
-                        bool wasFSE = ModManagerBackend::g_LoadedMods[sourceIdx].IsFSEMod;
+                        const auto& modA = ModManagerBackend::g_LoadedMods[sourceIdx];
+                        const auto& modB = ModManagerBackend::g_LoadedMods[i];
+                        bool anyAsset = modA.IsAssetMod || modB.IsAssetMod;
+                        bool anyDef = modA.IsDefMod || modB.IsDefMod;
+                        bool anyTng = modA.IsTngMod || modB.IsTngMod;
+                        bool anyFSE = modA.IsFSEMod || modB.IsFSEMod;
+                        bool anyDll = modA.HasDll || modA.IsCoreMod || modB.HasDll || modB.IsCoreMod;
 
                         std::swap(ModManagerBackend::g_LoadedMods[sourceIdx], ModManagerBackend::g_LoadedMods[i]);
 
-                        ModManagerBackend::SaveLoadOrder();
-                        ModManagerBackend::UpdateGlobalModsIni();
-
-                        if (wasAsset) g_AppConfig.ModSystemDirty = true;
-                        if (wasDef) { g_AppConfig.DefSystemDirty = true; g_AppConfig.ModSystemDirty = true; }
-                        if (wasTng) g_AppConfig.TngSystemDirty = true;
-                        if (wasFSE) g_AppConfig.FSESystemDirty = true;
-                        SaveConfig();
+                        ModManagerBackend::g_PendingModOrderChanges = true;
+                        if (anyDll) ModManagerBackend::g_PendingDllOrConfigChanges = true;
+                        if (anyAsset) g_AppConfig.ModSystemDirty = true;
+                        if (anyDef) { g_AppConfig.DefSystemDirty = true; g_AppConfig.ModSystemDirty = true; }
+                        if (anyTng) g_AppConfig.TngSystemDirty = true;
+                        if (anyFSE) g_AppConfig.FSESystemDirty = true;
                     }
                 }
                 ImGui::EndDragDropTarget();
@@ -636,13 +674,12 @@ inline void DrawModManagerWindow() {
             ImGui::SetCursorScreenPos(ImVec2(pMax.x - 54.0f, pMin.y + (cardSize.y - 20.0f) * 0.5f));
             bool wasEnabled = mod.IsEnabled;
             if (DrawModToggle("##ActiveToggle", &mod.IsEnabled, GetModTypeColor(mod)) && wasEnabled != mod.IsEnabled) {
-                ModManagerBackend::UpdateGlobalModsIni();
-                ModManagerBackend::SaveLoadOrder();
+                ModManagerBackend::g_PendingModOrderChanges = true;
+                if (mod.HasDll || mod.IsCoreMod) ModManagerBackend::g_PendingDllOrConfigChanges = true;
                 if (mod.IsAssetMod) g_AppConfig.ModSystemDirty = true;
                 if (mod.IsDefMod) { g_AppConfig.DefSystemDirty = true; g_AppConfig.ModSystemDirty = true; }
                 if (mod.IsTngMod)   g_AppConfig.TngSystemDirty = true;
                 if (mod.IsFSEMod)   g_AppConfig.FSESystemDirty = true;
-                SaveConfig();
             }
 
             if (showInsertAbove || showInsertBelow) {
@@ -746,6 +783,13 @@ inline void DrawModManagerWindow() {
                 static std::unordered_map<std::string, std::vector<IniSection>> s_IniData;
                 static std::unordered_map<std::string, bool> s_IniLoaded;
                 static std::unordered_map<std::string, std::array<char, 256>> s_EditBuffers;
+
+                if (g_ResetModIniCache) {
+                    s_IniData.clear();
+                    s_IniLoaded.clear();
+                    s_EditBuffers.clear();
+                    g_ResetModIniCache = false;
+                }
 
                 std::string modKey = mod.ModFolderPath;
 
@@ -858,14 +902,12 @@ inline void DrawModManagerWindow() {
                         newContent += "\n";
                     }
 
-                    std::ofstream file(mod.SettingsIniPath);
-                    if (file) {
-                        file << newContent;
-                        if (mod.IsAssetMod) g_AppConfig.ModSystemDirty = true;
-                        if (mod.IsDefMod) { g_AppConfig.DefSystemDirty = true; g_AppConfig.ModSystemDirty = true; }
-                        if (mod.IsTngMod)   g_AppConfig.TngSystemDirty = true;
-                        SaveConfig();
-                    }
+                    // Stage config edit in memory; only flush to disk when user presses Install Mods
+                    ModManagerBackend::g_PendingIniWrites[mod.SettingsIniPath] = newContent;
+                    ModManagerBackend::g_PendingDllOrConfigChanges = true;
+                    if (mod.IsAssetMod) g_AppConfig.ModSystemDirty = true;
+                    if (mod.IsDefMod) { g_AppConfig.DefSystemDirty = true; g_AppConfig.ModSystemDirty = true; }
+                    if (mod.IsTngMod)   g_AppConfig.TngSystemDirty = true;
                 }
             }
             else {
@@ -968,7 +1010,6 @@ inline void DrawModManagerWindow() {
             if (wasDef) g_AppConfig.DefSystemDirty = true;
             if (wasFSE) g_AppConfig.FSESystemDirty = true;
             if (wasTng) g_AppConfig.TngSystemDirty = true;
-            SaveConfig();
 
             if (s_SelectedModIndex == g_ModToDeleteIndex) s_SelectedModIndex = -1;
             else if (s_SelectedModIndex > g_ModToDeleteIndex) s_SelectedModIndex -= 1;

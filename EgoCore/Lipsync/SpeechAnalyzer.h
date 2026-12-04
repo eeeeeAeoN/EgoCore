@@ -4,7 +4,8 @@
 #include <algorithm>
 #include <fstream>
 #include <cstring>
-#include "LipSyncParser.h" 
+#include "LipSyncParser.h"
+#include "AudioHelpers.h"
 
 class CSpeechAnalyzer {
 private:
@@ -94,63 +95,28 @@ private:
 
 public:
     static bool LoadWav(const std::string& path, std::vector<int16_t>& outPcm, int& outSampleRate) {
-        std::ifstream f(path, std::ios::binary);
-        if (!f.is_open()) return false;
-
-        char chunkID[4]; f.read(chunkID, 4);
-        if (strncmp(chunkID, "RIFF", 4) != 0) return false;
-        f.seekg(4, std::ios::cur);
-        char format[4]; f.read(format, 4);
-        if (strncmp(format, "WAVE", 4) != 0) return false;
-
-        uint16_t audioFormat = 0;
+        std::vector<int16_t> rawData;
         uint16_t numChannels = 0;
-
-        bool foundFmt = false;
-        bool foundData = false;
-
-        while (f.good() && !foundData) {
-            char subChunkID[4];
-            uint32_t subChunkSize = 0;
-            f.read(subChunkID, 4);
-            f.read((char*)&subChunkSize, 4);
-            if (f.gcount() < 4) break;
-
-            if (strncmp(subChunkID, "fmt ", 4) == 0) {
-                f.read((char*)&audioFormat, 2);
-                f.read((char*)&numChannels, 2);
-                f.read((char*)&outSampleRate, 4);
-                f.seekg(subChunkSize - 8, std::ios::cur);
-                foundFmt = true;
-            }
-            else if (strncmp(subChunkID, "data", 4) == 0) {
-                if (!foundFmt) return false;
-                if (audioFormat != 1) return false;
-
-                int samples = subChunkSize / 2;
-                std::vector<int16_t> rawData(samples);
-                f.read((char*)rawData.data(), subChunkSize);
-
-                if (numChannels == 1) {
-                    outPcm = rawData;
-                }
-                else if (numChannels == 2) {
-                    outPcm.clear();
-                    outPcm.reserve(samples / 2);
-                    for (size_t i = 0; i < rawData.size(); i += 2) {
-                        int32_t mixed = (rawData[i] + rawData[i + 1]) / 2;
-                        outPcm.push_back((int16_t)mixed);
-                    }
-                }
-                else return false;
-
-                foundData = true;
-            }
-            else {
-                f.seekg(subChunkSize, std::ios::cur);
-            }
+        uint32_t sampleRate = 0;
+        if (!DecodeWavFileToPCM16(path, rawData, numChannels, sampleRate) || rawData.empty()) {
+            return false;
         }
-        return foundData;
+
+        outSampleRate = (int)sampleRate;
+        if (numChannels == 1) {
+            outPcm = std::move(rawData);
+            return true;
+        }
+        if (numChannels == 2) {
+            outPcm.clear();
+            outPcm.reserve(rawData.size() / 2);
+            for (size_t i = 0; i + 1 < rawData.size(); i += 2) {
+                int32_t mixed = ((int32_t)rawData[i] + (int32_t)rawData[i + 1]) / 2;
+                outPcm.push_back((int16_t)mixed);
+            }
+            return true;
+        }
+        return false;
     }
 
     static CLipSyncData AnalyzeWav(const std::vector<int16_t>& pcmData, int sampleRate) {

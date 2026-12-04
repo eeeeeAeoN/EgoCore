@@ -22,6 +22,9 @@
 namespace fs = std::filesystem;
 
 inline int g_LaunchState = 0;
+inline bool g_LaunchAfterInstall = true;
+inline bool g_PendingModInstallComplete = false;
+inline bool g_ResetModIniCache = false;
 inline bool g_ShowFallbackLaunchPopup = false;
 
 // --- Launch (ProcessModsAndLaunch) background state ---
@@ -45,6 +48,55 @@ inline std::string GetLaunchStatus() {
 class ModManagerBackend {
 public:
     static inline std::vector<ModEntry> g_LoadedMods;
+    static inline bool g_PendingDllOrConfigChanges = false;
+    static inline bool g_PendingModOrderChanges = false;
+    static inline std::map<std::string, std::string> g_PendingIniWrites;
+
+    static bool HasPendingModChanges() {
+        return g_AppConfig.ModSystemDirty ||
+               g_AppConfig.DefSystemDirty ||
+               g_AppConfig.TngSystemDirty ||
+               g_AppConfig.FSESystemDirty ||
+               g_PendingDllOrConfigChanges ||
+               g_PendingModOrderChanges ||
+               !g_PendingIniWrites.empty();
+    }
+
+    static void CommitStagedChanges() {
+        // Flush any staged mod .ini config edits to disk
+        for (const auto& [iniPath, content] : g_PendingIniWrites) {
+            std::ofstream file(iniPath, std::ios::binary | std::ios::trunc);
+            if (file.is_open()) {
+                file << content;
+                file.close();
+            }
+        }
+        g_PendingIniWrites.clear();
+
+        if (!g_LoadedMods.empty()) {
+            SaveLoadOrder();
+            UpdateGlobalModsIni();
+        }
+
+        g_PendingDllOrConfigChanges = false;
+        g_PendingModOrderChanges = false;
+    }
+
+    static void DiscardPendingChanges() {
+        g_PendingIniWrites.clear();
+        g_PendingDllOrConfigChanges = false;
+        g_PendingModOrderChanges = false;
+        g_ResetModIniCache = true;
+
+        g_AppConfig.ModSystemDirty = false;
+        g_AppConfig.DefSystemDirty = false;
+        g_AppConfig.TngSystemDirty = false;
+        g_AppConfig.FSESystemDirty = false;
+        SaveConfig();
+
+        // Reload last committed mod order & enabled states from disk
+        InitializeAndLoad();
+    }
 
     static bool FileContainsEnumFadeDistances(const std::string& filePath) {
         try {
@@ -162,6 +214,8 @@ public:
             fse.HasDll = true;
             fse.IsCoreMod = true;
             fse.ModFolderPath = g_AppConfig.GameRootPath;
+            fse.SettingsIniPath = fse.ModFolderPath + "\\FableScriptExtender.ini";
+            if (fs::exists(fse.SettingsIniPath)) LoadModSettings(fse);
             discoveredMods.push_back(fse);
         }
 
@@ -309,9 +363,6 @@ public:
             }
         }
         for (const auto& newMod : discoveredMods) g_LoadedMods.push_back(newMod);
-
-        SaveLoadOrder();
-        UpdateGlobalModsIni();
     }
 
     static void SyncWithGlobalModsIni(std::vector<ModEntry>& modsList) {
@@ -437,19 +488,22 @@ public:
         bool wasTng = g_LoadedMods[index].IsTngMod;
         bool wasFSE = g_LoadedMods[index].IsFSEMod;
 
+        bool wasDll = g_LoadedMods[index].HasDll;
+        std::string iniPath = g_LoadedMods[index].SettingsIniPath;
+        if (!iniPath.empty()) g_PendingIniWrites.erase(iniPath);
+
         std::string path = g_LoadedMods[index].ModFolderPath;
         try { if (fs::exists(path)) fs::remove_all(path); }
         catch (...) {}
 
         g_LoadedMods.erase(g_LoadedMods.begin() + index);
-        SaveLoadOrder();
-        UpdateGlobalModsIni();
 
+        if (wasDll) g_PendingDllOrConfigChanges = true;
+        g_PendingModOrderChanges = true;
         if (wasAsset) g_AppConfig.ModSystemDirty = true;
         if (wasDef) g_AppConfig.DefSystemDirty = true;
         if (wasTng) g_AppConfig.TngSystemDirty = true;
         if (wasFSE) g_AppConfig.FSESystemDirty = true;
-        if (wasAsset || wasDef || wasTng || wasFSE) SaveConfig();
     }
 
     static void MergeDefFile(const std::string& modFile, const std::string& targetFile) {
@@ -1105,24 +1159,30 @@ public:
     }
 
     static void ProcessModsAndLaunch() {
+        ProcessMods(true);
+    }
+
+    static void ProcessMods(bool launchAfter) {
         SetLaunchStatus("Reading mod load order...");
 
-        // FIX: Force mod state loading from disk before processing.
-        // If launching directly from cold boot, g_LoadedMods is empty and would 
-        // otherwise trigger RestoreAllTmpBackups() and wipe active asset mods.
-        ModManagerBackend::InitializeAndLoad();
+        // Only load from disk if g_LoadedMods has not been populated in this session yet
+        // (so unsaved staged toggles/order in Mod Manager are preserved before committing).
+        if (g_LoadedMods.empty()) {
+            ModManagerBackend::InitializeAndLoad();
+        }
+
+        // Commit staged DLLs (Mods.ini), mod .ini configs, and load order now
+        if (HasPendingModChanges()) {
+            SetLaunchStatus("Applying DLL & configuration changes...");
+            CommitStagedChanges();
+        }
 
         for (auto& bank : g_OpenBanks) {
             if (bank.Stream && bank.Stream->is_open()) bank.Stream->close();
             if (bank.AudioParser && bank.AudioParser->Stream.is_open()) bank.AudioParser->Stream.close();
             if (bank.LugParserPtr && bank.LugParserPtr->Stream.is_open()) bank.LugParserPtr->Stream.close();
         }
-        for (auto& [key, parser] : g_BackgroundAudioBanks) {
-            if (parser) {
-                parser->Player.Reset();
-                if (parser->Stream.is_open()) parser->Stream.close();
-            }
-        }
+        ReleaseLinkedMediaAudioCache();
 
         bool hasActiveAssetMods = false;
         bool hasActiveDefMods = false;
@@ -1153,8 +1213,11 @@ public:
             bool wasTngDirty = g_AppConfig.TngSystemDirty;
             bool wasFSEDirty = g_AppConfig.FSESystemDirty;
 
-            RestoreAllTmpBackups();
-            if (wasFSEDirty) RestoreFSEFiles();
+            if (wasBankDirty || wasDefDirty || wasTngDirty || wasFSEDirty) {
+                SetLaunchStatus("Restoring vanilla files...");
+                RestoreAllTmpBackups();
+                if (wasFSEDirty) RestoreFSEFiles();
+            }
 
             g_AppConfig.ModSystemDirty = false;
             g_AppConfig.DefSystemDirty = false;
@@ -1163,32 +1226,26 @@ public:
             SaveConfig();
 
             if (wasDefDirty) {
-                g_PendingGameLaunch = true;
+                g_PendingGameLaunch = launchAfter;
+                g_PendingModInstallComplete = !launchAfter;
                 CompileAllDefs_Native();
                 return;
             }
 
-            LaunchGame();
+            if (launchAfter) LaunchGame();
+            else g_PendingModInstallComplete = true;
             return;
         }
 
         // Defs depend directly on symbols in banks (meshes, textures, sounds, text).
-
-
         // If defs are dirty and there are active asset mods, the banks must be repatched and their enums synced.
-
-
         if (g_AppConfig.DefSystemDirty && hasActiveAssetMods) {
-
-
             g_AppConfig.ModSystemDirty = true;
-
-
         }
 
-
         if (!g_AppConfig.ModSystemDirty && !g_AppConfig.DefSystemDirty && !g_AppConfig.TngSystemDirty && !g_AppConfig.FSESystemDirty) {
-            LaunchGame();
+            if (launchAfter) LaunchGame();
+            else g_PendingModInstallComplete = true;
             return;
         }
 
@@ -1644,7 +1701,8 @@ public:
             SaveConfig();
 
             SetLaunchStatus("Compiling definitions...");
-            g_PendingGameLaunch = true;
+            g_PendingGameLaunch = launchAfter;
+            g_PendingModInstallComplete = !launchAfter;
             CompileAllDefs_Native();
             return;
         }
@@ -1653,8 +1711,14 @@ public:
 
         g_AppConfig.DefSystemDirty = false;
         SaveConfig();
-        SetLaunchStatus("Launching game...");
-        LaunchGame();
+        if (launchAfter) {
+            SetLaunchStatus("Launching game...");
+            LaunchGame();
+        }
+        else {
+            SetLaunchStatus("Mods installed!");
+            g_PendingModInstallComplete = true;
+        }
     }
 
     static void RestoreVanillaFiles(bool restoreBanks, bool restoreDefs, bool restoreTngs) {

@@ -135,7 +135,7 @@ public:
                 }
                 return;
             }
-            cursor += chunkSz;
+            cursor += chunkSz + (chunkSz & 1u);
         }
     }
 
@@ -191,6 +191,8 @@ public:
     AudioPlayer Player;
 
     bool Parse(const std::string& path) {
+        if (Stream.is_open()) Stream.close();
+        Stream.clear();
         FileName = path;
         Stream.open(path, std::ios::binary | std::ios::in);
         if (!Stream.is_open()) return false;
@@ -351,9 +353,20 @@ public:
 
         out.close();
         if (path == FileName) {
-            Stream.close();
-            std::filesystem::remove(path);
-            std::filesystem::rename(target, path);
+            if (Stream.is_open()) Stream.close();
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            if (ec) {
+                std::error_code ecClean;
+                std::filesystem::remove(target, ecClean);
+                Parse(path);
+                return false;
+            }
+            std::filesystem::rename(target, path, ec);
+            if (ec) {
+                Parse(path);
+                return false;
+            }
             Parse(path);
         }
         return true;
@@ -388,40 +401,13 @@ public:
 private:
 
     std::vector<uint8_t> CreateAudioBlob(uint32_t id, const std::string& wavPath) {
-        std::ifstream f(wavPath, std::ios::binary);
-        if (!f.is_open()) return {};
-        f.seekg(0, std::ios::end);
-        std::vector<uint8_t> raw((size_t)f.tellg());
-        f.seekg(0, std::ios::beg);
-        f.read((char*)raw.data(), raw.size());
-
-        if (raw.size() < 12 || memcmp(&raw[0], "RIFF", 4) != 0) return {};
-
-        uint16_t chans = 0; uint32_t rate = 22050; uint16_t bits = 0;
-        const uint8_t* pcm = nullptr; size_t pcmSz = 0;
-
-        size_t c = 12;
-        while (c < raw.size() - 8) {
-            uint32_t chunkID = *(uint32_t*)&raw[c];
-            uint32_t sz = *(uint32_t*)&raw[c + 4];
-            if (memcmp(&chunkID, "fmt ", 4) == 0) {
-                chans = *(uint16_t*)&raw[c + 10];
-                rate = *(uint32_t*)&raw[c + 12];
-                bits = *(uint16_t*)&raw[c + 22];
-            }
-            else if (memcmp(&chunkID, "data", 4) == 0) {
-                pcm = &raw[c + 8]; pcmSz = sz;
-            }
-            c += 8 + sz;
-        }
-        if (!pcm || bits != 16) return {};
-
         std::vector<int16_t> pcm16;
-        size_t count = pcmSz / 2;
-        const int16_t* s = (const int16_t*)pcm;
-        pcm16.assign(s, s + count);
+        uint16_t chans = 0;
+        uint32_t rate = 22050;
+        if (!DecodeWavFileToPCM16(wavPath, pcm16, chans, rate) || pcm16.empty() || chans == 0) return {};
 
         std::vector<uint8_t> adpcm = XboxAdpcmEncoder::Encode(pcm16, chans);
+        if (adpcm.empty()) return {};
 
         uint32_t riffPayloadSize = 36 + 4 + (uint32_t)adpcm.size();
         std::vector<uint8_t> riff;
