@@ -23,7 +23,7 @@ namespace TextCompiler {
     inline bool CompileTextBank(LoadedBank* bank) {
         if (!bank || !bank->Stream->is_open()) return false;
 
-        std::string tempPath = bank->FullPath + ".tmp";
+        std::string tempPath = bank->FullPath + ".build_tmp";
         std::ofstream out(tempPath, std::ios::binary);
         if (!out.is_open()) return false;
 
@@ -143,8 +143,17 @@ namespace TextCompiler {
         out.close();
 
         bank->Stream->close();
-        std::filesystem::remove(bank->FullPath);
-        std::filesystem::rename(tempPath, bank->FullPath);
+        std::error_code ec;
+        std::filesystem::remove(bank->FullPath, ec);
+        if (ec) {
+            std::error_code ecClean;
+            std::filesystem::remove(tempPath, ecClean);
+            return false;
+        }
+        std::filesystem::rename(tempPath, bank->FullPath, ec);
+        if (ec) {
+            return false;
+        }
 
         return true;
     }

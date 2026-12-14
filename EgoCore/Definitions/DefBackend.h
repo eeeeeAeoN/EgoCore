@@ -693,13 +693,6 @@ inline bool ReplaceAndSaveEnum(const std::string& enumName, const std::string& n
 
     EnumEntry& entry = g_DefWorkspace.AllEnums[idx];
 
-    // Ensure .tmp backup exists before modifying
-    std::string tmpPath = entry.FilePath + ".tmp";
-    if (!fs::exists(tmpPath)) {
-        std::error_code ec;
-        fs::copy_file(entry.FilePath, tmpPath, ec);
-    }
-
     std::string newContent = "enum " + enumName + "\n{\n" + newBody + "};";
 
     std::ifstream inFile(entry.FilePath, std::ios::binary);
@@ -707,31 +700,106 @@ inline bool ReplaceAndSaveEnum(const std::string& enumName, const std::string& n
     std::string fileContent((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
     inFile.close();
 
-    if (fileContent.size() < entry.EndOffset) return false;
+    size_t startOff = entry.StartOffset;
+    size_t endOff = entry.EndOffset;
+    if (fileContent.size() < endOff || startOff >= endOff) {
+        std::string masked = CreateCommentMaskedString(fileContent);
+        std::regex re("enum\\s+" + entry.Name + "\\s*\\{[\\s\\S]*?\\};");
+        std::smatch m;
+        if (!std::regex_search(masked, m, re)) return false;
+        startOff = (size_t)m.position(0);
+        endOff = startOff + (size_t)m.length(0);
+        entry.StartOffset = startOff;
+        entry.EndOffset = endOff;
+    }
 
-    std::string pre = fileContent.substr(0, entry.StartOffset);
-    std::string post = fileContent.substr(entry.EndOffset);
+    std::string pre = fileContent.substr(0, startOff);
+    std::string post = fileContent.substr(endOff);
     std::string finalContent = pre + newContent + post;
 
-    std::ofstream outFile(entry.FilePath, std::ios::binary);
+    std::ofstream outFile(entry.FilePath, std::ios::binary | std::ios::trunc);
     if (!outFile.is_open()) return false;
     outFile << finalContent;
     outFile.close();
 
-    long long sizeDiff = (long long)newContent.size() - (long long)(entry.EndOffset - entry.StartOffset);
+    long long sizeDiff = (long long)newContent.size() - (long long)(endOff - startOff);
 
     for (auto& other : g_DefWorkspace.AllEnums) {
-        if (other.FilePath == entry.FilePath && other.StartOffset > entry.StartOffset) {
+        if (other.FilePath == entry.FilePath && other.StartOffset > startOff) {
             other.StartOffset += sizeDiff;
             other.EndOffset += sizeDiff;
         }
     }
-    entry.EndOffset += sizeDiff;
+    entry.EndOffset = startOff + newContent.size();
     entry.FullContent = newContent;
 
     if (g_DefWorkspace.ShowDefsMode == false && g_DefWorkspace.SelectedEnumIndex == idx) {
         g_DefWorkspace.Editor.SetText(newContent);
         g_DefWorkspace.OriginalContent = newContent;
+        g_DefWorkspace.SavedUndoIndex = g_DefWorkspace.Editor.GetUndoIndex();
+    }
+    return true;
+}
+
+inline bool SaveEnumEntryToDisk(int idx) {
+    if (idx < 0 || idx >= (int)g_DefWorkspace.AllEnums.size()) return false;
+    EnumEntry& entry = g_DefWorkspace.AllEnums[idx];
+
+    std::ifstream inFile(entry.FilePath, std::ios::binary);
+    if (!inFile.is_open()) {
+        std::ofstream outFile(entry.FilePath, std::ios::binary | std::ios::trunc);
+        if (!outFile.is_open()) return false;
+        outFile << entry.FullContent;
+        outFile.close();
+        entry.StartOffset = 0;
+        entry.EndOffset = entry.FullContent.size();
+        return true;
+    }
+    std::string fileContent((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
+    inFile.close();
+
+    size_t startOff = entry.StartOffset;
+    size_t endOff = entry.EndOffset;
+    if (fileContent.size() < endOff || startOff >= endOff) {
+        std::string masked = CreateCommentMaskedString(fileContent);
+        std::regex re("enum\\s+" + entry.Name + "\\s*\\{[\\s\\S]*?\\};");
+        std::smatch m;
+        if (!std::regex_search(masked, m, re)) {
+            std::ofstream outFile(entry.FilePath, std::ios::binary | std::ios::trunc);
+            if (!outFile.is_open()) return false;
+            outFile << entry.FullContent;
+            outFile.close();
+            entry.StartOffset = 0;
+            entry.EndOffset = entry.FullContent.size();
+            return true;
+        }
+        startOff = (size_t)m.position(0);
+        endOff = startOff + (size_t)m.length(0);
+        entry.StartOffset = startOff;
+        entry.EndOffset = endOff;
+    }
+
+    std::string pre = fileContent.substr(0, startOff);
+    std::string post = fileContent.substr(endOff);
+    std::string finalContent = pre + entry.FullContent + post;
+
+    std::ofstream outFile(entry.FilePath, std::ios::binary | std::ios::trunc);
+    if (!outFile.is_open()) return false;
+    outFile << finalContent;
+    outFile.close();
+
+    long long sizeDiff = (long long)entry.FullContent.size() - (long long)(endOff - startOff);
+    for (auto& other : g_DefWorkspace.AllEnums) {
+        if (other.FilePath == entry.FilePath && other.StartOffset > startOff) {
+            other.StartOffset += sizeDiff;
+            other.EndOffset += sizeDiff;
+        }
+    }
+    entry.EndOffset = startOff + entry.FullContent.size();
+
+    if (g_DefWorkspace.ShowDefsMode == false && g_DefWorkspace.SelectedEnumIndex == idx) {
+        g_DefWorkspace.Editor.SetText(entry.FullContent);
+        g_DefWorkspace.OriginalContent = entry.FullContent;
         g_DefWorkspace.SavedUndoIndex = g_DefWorkspace.Editor.GetUndoIndex();
     }
     return true;

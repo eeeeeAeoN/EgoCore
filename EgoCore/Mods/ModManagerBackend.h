@@ -1207,13 +1207,6 @@ public:
             CommitStagedChanges();
         }
 
-        for (auto& bank : g_OpenBanks) {
-            if (bank.Stream && bank.Stream->is_open()) bank.Stream->close();
-            if (bank.AudioParser && bank.AudioParser->Stream.is_open()) bank.AudioParser->Stream.close();
-            if (bank.LugParserPtr && bank.LugParserPtr->Stream.is_open()) bank.LugParserPtr->Stream.close();
-        }
-        ReleaseLinkedMediaAudioCache();
-
         bool hasActiveAssetMods = false;
         bool hasActiveDefMods = false;
         bool hasActiveTngMods = false;
@@ -1242,11 +1235,15 @@ public:
             bool wasDefDirty = g_AppConfig.DefSystemDirty;
             bool wasTngDirty = g_AppConfig.TngSystemDirty;
             bool wasFSEDirty = g_AppConfig.FSESystemDirty;
+            bool anyRestored = false;
 
             if (wasBankDirty || wasDefDirty || wasTngDirty || wasFSEDirty) {
+                // Close & drop all in-memory banks/headers/lipsync/audio caches before restoring on disk
+                // so no closed-stream zombie banks or stale modded entries survive into the Editor.
+                ResetWorkspaceForCompile();
+
                 SetLaunchStatus("Restoring vanilla files...");
-                RestoreAllTmpBackups();
-                if (wasFSEDirty) RestoreFSEFiles();
+                anyRestored = RestoreAllTmpBackups();
             }
 
             g_AppConfig.ModSystemDirty = false;
@@ -1255,7 +1252,10 @@ public:
             g_AppConfig.FSESystemDirty = false;
             SaveConfig();
 
-            if (wasDefDirty) {
+            // Asset mods (text/audio/lipsync/meshes/textures) compile their synced enums into CompiledDefs
+            // on install, so disabling the last asset mod MUST also recompile CompiledDefs back to vanilla.
+            if (wasBankDirty || wasDefDirty || anyRestored) {
+                LoadHeadersFromDir(g_AppConfig.GameRootPath);
                 g_PendingGameLaunch = launchAfter;
                 g_PendingModInstallComplete = !launchAfter;
                 CompileAllDefs_Native();
@@ -1279,10 +1279,22 @@ public:
             return;
         }
 
+        for (auto& bank : g_OpenBanks) {
+            if (bank.Stream && bank.Stream->is_open()) bank.Stream->close();
+            if (bank.AudioParser) {
+                bank.AudioParser->Player.Reset();
+                if (bank.AudioParser->Stream.is_open()) bank.AudioParser->Stream.close();
+            }
+            if (bank.LugParserPtr && bank.LugParserPtr->Stream.is_open()) bank.LugParserPtr->Stream.close();
+        }
+        ReleaseLinkedMediaAudioCache("");
+        ResetLipSyncState();
+        ResetTextParserState();
+
         ModBankPatcher::BuildMasterModIndex(g_LoadedMods);
 
         SetLaunchStatus("Restoring vanilla files...");
-        RestoreVanillaFiles(g_AppConfig.ModSystemDirty, g_AppConfig.DefSystemDirty, g_AppConfig.TngSystemDirty);
+        bool anyRestored = RestoreVanillaFiles(g_AppConfig.ModSystemDirty, g_AppConfig.DefSystemDirty, g_AppConfig.TngSystemDirty);
 
         SetLaunchStatus("Backing up affected files...");
         if (g_AppConfig.ModSystemDirty) BackupNeededBankFiles(neededBankFiles);
@@ -1347,11 +1359,15 @@ public:
 
                     if (modBanks.find(bankFileName) != modBanks.end()) {
                         if (bank.Type == EBankType::Audio) {
-                            if (firstPass) ReloadBankInPlace(&bank);
+                            if (firstPass ||
+                                (bank.AudioParser && !bank.AudioParser->Stream.is_open()) ||
+                                (bank.LugParserPtr && !bank.LugParserPtr->Stream.is_open())) {
+                                ReloadBankInPlace(&bank);
+                            }
                             bank.ModifiedEntryData.clear();
                             ImplantAudioMods(&bank);
                             if (bank.IsDirty) {
-                                SaveAudioBank(&bank);
+                                SaveAudioBank(&bank, true);
                                 bank.IsDirty = false;
                                 anyBankPatched = true;
                                 anyAudioBankPatched = true;
@@ -1387,11 +1403,14 @@ public:
             if (anyAudioBankPatched) {
                 CompileAudioBinFiles();
             }
-            if (anyBankPatched) {
+            if (anyBankPatched || anyRestored) {
                 g_AppConfig.DefSystemDirty = true;
             }
             SetLaunchStatus("Deploying loose asset mods...");
             DeployLooseAssetMods();
+        }
+        else if (g_AppConfig.ModSystemDirty && anyRestored) {
+            g_AppConfig.DefSystemDirty = true;
         }
         g_AppConfig.ModSystemDirty = false;
 
@@ -1739,6 +1758,9 @@ public:
 
         performSTBRecompileIfNeeded();
 
+        // Since we closed open bank streams above, clear workspace caches so the Editor reloads cleanly.
+        ResetWorkspaceForCompile();
+
         g_AppConfig.DefSystemDirty = false;
         SaveConfig();
         if (launchAfter) {
@@ -1751,9 +1773,10 @@ public:
         }
     }
 
-    static void RestoreVanillaFiles(bool restoreBanks, bool restoreDefs, bool restoreTngs) {
+    static bool RestoreVanillaFiles(bool restoreBanks, bool restoreDefs, bool restoreTngs) {
         std::string dataPath = g_AppConfig.GameRootPath + "\\Data";
-        if (!fs::exists(dataPath)) return;
+        if (!fs::exists(dataPath)) return false;
+        bool anyRestored = false;
 
         // 1. Clean up brand-new deployed level files recorded in manifest
         if (restoreTngs) {
@@ -1842,13 +1865,15 @@ public:
             std::transform(origExt.begin(), origExt.end(), origExt.begin(), ::tolower);
 
             bool isBank = (origExt == ".big" || origExt == ".lut" || origExt == ".lug" || origExt == ".met");
-            bool isBankHeader = (origExt == ".h" && IsBankHeader(fs::path(originalPath).filename().string()));
+            std::string origFnameLower = fs::path(originalPath).filename().string();
+            std::transform(origFnameLower.begin(), origFnameLower.end(), origFnameLower.begin(), ::tolower);
+            bool isBankHeader = (origExt == ".h" && IsBankHeader(origFnameLower));
             bool isAudioBin = (origExt == ".bin" && (
-                fs::path(originalPath).filename().string() == "gamesnds.bin" ||
-                fs::path(originalPath).filename().string() == "dialoguesnds.bin" ||
-                fs::path(originalPath).filename().string() == "dialoguesnds2.bin" ||
-                fs::path(originalPath).filename().string() == "scriptdialoguesnds.bin" ||
-                fs::path(originalPath).filename().string() == "scriptdialoguesnds2.bin"));
+                origFnameLower == "gamesnds.bin" ||
+                origFnameLower == "dialoguesnds.bin" ||
+                origFnameLower == "dialoguesnds2.bin" ||
+                origFnameLower == "scriptdialoguesnds.bin" ||
+                origFnameLower == "scriptdialoguesnds2.bin"));
             bool isDef = (origExt == ".def" || origExt == ".tpl" || origExt == ".txt" || (origExt == ".h" && !isBankHeader) || (origExt == ".bin" && !isAudioBin));
             bool isLevelFile = (origExt == ".tng" || origExt == ".wld" || origExt == ".gtg" || origExt == ".lev" || origExt == ".stb" || origExt == ".ism");
             bool isLooseAsset = (!isBank && !isBankHeader && !isAudioBin && !isDef && !isLevelFile && origExt != ".qst" && origExt != ".lua" && origExt != ".ini");
@@ -1858,15 +1883,18 @@ public:
                 try {
                     if (fs::exists(originalPath)) fs::remove(originalPath);
                     fs::rename(tmpPath, originalPath);
+                    if (isBank || isBankHeader || isAudioBin || isDef) anyRestored = true;
                 }
                 catch (...) {}
             }
         }
+        return anyRestored;
     }
 
-    static void RestoreAllTmpBackups() {
-        RestoreVanillaFiles(true, true, true);
+    static bool RestoreAllTmpBackups() {
+        bool anyRestored = RestoreVanillaFiles(true, true, true);
         RestoreFSEFiles();
+        return anyRestored;
     }
 
     static void BackupNeededBankFiles(const std::set<std::string>& neededBankFileNames) {
@@ -1906,6 +1934,21 @@ public:
                 expandedNeeds.insert("dialogue_lipsync2.h");
                 expandedNeeds.insert("script_lipsync.h");
                 expandedNeeds.insert("script_lipsync2.h");
+            }
+            else if (name == "textures.big") {
+                expandedNeeds.insert("textures.h");
+                expandedNeeds.insert("gui_bank.h");
+            }
+            else if (name == "frontend.big") {
+                expandedNeeds.insert("front_end_bank.h");
+            }
+            else if (name == "graphics.big" || name == "xboxgraphics.big") {
+                expandedNeeds.insert("meshdata.h");
+                expandedNeeds.insert("engmesh.h");
+            }
+            else if (name == "effects.big" || name == "xboxeffects.big") {
+                expandedNeeds.insert("particles.h");
+                expandedNeeds.insert("particles_frontend.h");
             }
         }
 
@@ -2195,54 +2238,8 @@ private:
     static void CompileAudioBinFiles() {
         std::string defsDir = g_AppConfig.GameRootPath + "\\Data\\Defs";
         if (!fs::exists(defsDir)) return;
-
-        std::vector<std::string> targetHeaders = {
-            "gamesnds.h", "dialoguesnds.h", "dialoguesnds2.h",
-            "scriptdialoguesnds.h", "scriptdialoguesnds2.h"
-        };
-
-        std::regex entryRegex(R"(([A-Za-z0-9_]+)\s*=\s*(\d+))");
-
-        for (const auto& header : targetHeaders) {
-            std::string headerPath = defsDir + "\\" + header;
-            if (!fs::exists(headerPath)) continue;
-
-            std::ifstream inFile(headerPath);
-            if (!inFile.is_open()) continue;
-
-            std::string content((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
-            inFile.close();
-
-            struct BinEntry { uint32_t ID; uint32_t CRC; };
-            std::vector<BinEntry> entries;
-
-            std::sregex_iterator begin(content.begin(), content.end(), entryRegex);
-            std::sregex_iterator end;
-            for (auto it = begin; it != end; ++it) {
-                BinEntry be;
-                be.ID = std::stoul((*it)[2].str());
-                be.CRC = BinaryParser::CalculateCRC32_Fable((*it)[1].str());
-                entries.push_back(be);
-            }
-
-            if (entries.empty()) continue;
-
-            std::sort(entries.begin(), entries.end(), [](const BinEntry& a, const BinEntry& b) {
-                return a.CRC < b.CRC;
-                });
-
-            std::string binPath = defsDir + "\\" + fs::path(header).stem().string() + ".bin";
-            std::ofstream outFile(binPath, std::ios::binary);
-            if (outFile.is_open()) {
-                uint32_t count = (uint32_t)entries.size();
-                outFile.write((char*)&count, 4);
-                for (const auto& e : entries) {
-                    outFile.write((char*)&e.CRC, 4);
-                    outFile.write((char*)&e.ID, 4);
-                }
-                outFile.close();
-            }
-        }
+        std::string log;
+        BinaryParser::CompileSoundBinaries(defsDir, log);
     }
 
     static void EnsureNeededBanksAreLoaded(const std::set<std::string>& neededFiles) {
@@ -2399,15 +2396,16 @@ private:
 
             if (hIdx != -1) {
                 std::regex entryRegex(R"(([A-Za-z0-9_]+)\s*=\s*(\d+))");
-                const std::string& content = g_DefWorkspace.AllEnums[hIdx].FullContent;
-                for (auto it = std::sregex_iterator(content.begin(), content.end(), entryRegex); it != std::sregex_iterator(); ++it) {
+                std::string masked = CreateCommentMaskedString(g_DefWorkspace.AllEnums[hIdx].FullContent);
+                for (auto it = std::sregex_iterator(masked.begin(), masked.end(), entryRegex); it != std::sregex_iterator(); ++it) {
                     std::string sym = (*it)[1].str();
+                    if (sym == "force_dword" || sym == "FORCE_DWORD") continue;
                     std::string symUpper = sym;
                     std::transform(symUpper.begin(), symUpper.end(), symUpper.begin(), ::toupper);
                     uint32_t id = 0;
                     try { id = (uint32_t)std::stoul((*it)[2].str()); } catch (...) { continue; }
                     headerSymbols[symUpper] = id;
-                    if (id > maxID) maxID = id;
+                    if (id > maxID && id < 999999) maxID = id;
                 }
             }
 
@@ -2415,8 +2413,13 @@ private:
             for (int i = 0; i < (int)ap->Entries.size(); ++i) {
                 uint32_t sid = ap->Entries[i].SoundID;
                 existingLutIdxByID[sid] = i;
-                if (sid > maxID) maxID = sid;
+                if (sid > maxID && sid < 999999) maxID = sid;
             }
+
+            // 3-way ID sync: also account for the max ID already present in the matching dialogue.big subbank
+            // so newly allocated SoundIDs can never collide with an existing lipsync entry.
+            uint32_t dialogueMaxID = GetMaxIDInDialogueSubBank(bank->FileName);
+            if (dialogueMaxID > maxID && dialogueMaxID < 999999) maxID = dialogueMaxID;
 
             bool headerModified = false;
 
@@ -2492,11 +2495,7 @@ private:
             }
 
             if (headerModified && hIdx != -1) {
-                std::ofstream outHdr(g_DefWorkspace.AllEnums[hIdx].FilePath, std::ios::binary | std::ios::trunc);
-                if (outHdr.is_open()) {
-                    outHdr << g_DefWorkspace.AllEnums[hIdx].FullContent;
-                    outHdr.close();
-                }
+                SaveEnumEntryToDisk(hIdx);
             }
 
             if (audioInjected) {

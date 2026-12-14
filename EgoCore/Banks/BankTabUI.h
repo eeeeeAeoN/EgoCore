@@ -17,6 +17,37 @@
 extern bool g_IsMeshViewportHovered;
 static int g_ContextEntryIndex = -1;
 static bool g_ShowDeleteBankEntryPopup = false;
+static bool g_ShowDeleteTextWithMediaPopup = false;
+static std::string g_PendingDelTextSpeechBank = "";
+static std::string g_PendingDelTextIdentifier = "";
+static int32_t g_PendingDelTextSoundID = -1;
+
+inline void RequestDeleteBankEntry(LoadedBank& bank, int idx) {
+    if (idx < 0 || idx >= (int)bank.Entries.size()) return;
+
+    if (bank.Type == EBankType::Text && bank.Entries[idx].Type == 0) {
+        std::string sb, id;
+        int32_t sid = -1;
+        if (ResolveTextEntryLinkedMedia(&bank, idx, sb, id, sid)) {
+            g_ContextEntryIndex = idx;
+            g_PendingDelTextSpeechBank = sb;
+            g_PendingDelTextIdentifier = id;
+            g_PendingDelTextSoundID = sid;
+            g_ShowDeleteTextWithMediaPopup = true;
+            ImGui::OpenPopup("Delete Text Entry with Linked Media?");
+            return;
+        }
+    }
+
+    if (g_AppConfig.ShowBankDeleteConfirm) {
+        g_ContextEntryIndex = idx;
+        g_ShowDeleteBankEntryPopup = true;
+        ImGui::OpenPopup("Delete Bank Entry?");
+    }
+    else {
+        DeleteBankEntry(&bank, idx);
+    }
+}
 static bool g_ShowAddEntryPopup = false;
 static bool g_ShowTexImportPopup = false;
 static std::string g_PendingImportPath = "";
@@ -419,6 +450,7 @@ static void DrawBankTab() {
 
     if (g_CompileTexture) {
         if (ImGui::ImageButton("##RecompileBankBtn", g_CompileTexture, ImVec2(compileBtnSize, compileBtnSize), ImVec2(0, 0), ImVec2(1, 1), ImVec4(0, 0, 0, 0), orangeCol)) {
+            if (bank.Type == EBankType::Text && g_IsTextDirty) SaveEntryChanges(&bank);
             if (bank.Type == EBankType::Audio) SaveAudioBank(&bank);
             else SaveBigBank(&bank);
         }
@@ -426,6 +458,7 @@ static void DrawBankTab() {
     else {
         ImGui::PushStyleColor(ImGuiCol_Button, orangeCol);
         if (ImGui::Button("Compile", ImVec2(60, compileBtnSize))) {
+            if (bank.Type == EBankType::Text && g_IsTextDirty) SaveEntryChanges(&bank);
             if (bank.Type == EBankType::Audio) SaveAudioBank(&bank);
             else SaveBigBank(&bank);
         }
@@ -473,14 +506,7 @@ static void DrawBankTab() {
         }
         if (g_Keybinds.DeleteEntry.IsPressed() && bank.Type != EBankType::Shaders && bank.Type != EBankType::Fonts && g_LugExplorerMode == 0) {
             if (bank.Entries.size() > 1) {
-                if (g_AppConfig.ShowBankDeleteConfirm) {
-                    g_ContextEntryIndex = bank.SelectedEntryIndex;
-                    g_ShowDeleteBankEntryPopup = true;
-                    ImGui::OpenPopup("Delete Bank Entry?");
-                }
-                else {
-                    DeleteBankEntry(&bank, bank.SelectedEntryIndex);
-                }
+                RequestDeleteBankEntry(bank, bank.SelectedEntryIndex);
             }
             else {
                 g_BankStatus = "Cannot delete the last remaining entry.";
@@ -862,14 +888,7 @@ static void DrawBankTab() {
                         }
                         bool canDelete = bank.Entries.size() > 1;
                         if (ImGui::MenuItem("Delete Entry", NULL, false, canDelete)) {
-                            if (g_AppConfig.ShowBankDeleteConfirm) {
-                                g_ContextEntryIndex = idx;
-                                g_ShowDeleteBankEntryPopup = true;
-                                ImGui::OpenPopup("Delete Bank Entry?");
-                            }
-                            else {
-                                DeleteBankEntry(&bank, idx);
-                            }
+                            RequestDeleteBankEntry(bank, idx);
                         }
                         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !canDelete) {
                             ImGui::SetTooltip("Cannot delete the last remaining entry.");
@@ -1078,14 +1097,7 @@ static void DrawBankTab() {
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.0f, 0.2f, 0.2f, 0.5f));
             ImVec4 deleteTint = ImVec4(1.0f, 0.2f, 0.2f, 1.0f);
             if (ImGui::ImageButton("##DeleteBtn", g_DeleteTexture, ImVec2(btnSize, btnSize), ImVec2(0, 0), ImVec2(1, 1), ImVec4(0, 0, 0, 0), deleteTint)) {
-                if (g_AppConfig.ShowBankDeleteConfirm) {
-                    g_ContextEntryIndex = bank.SelectedEntryIndex;
-                    g_ShowDeleteBankEntryPopup = true;
-                    ImGui::OpenPopup("Delete Bank Entry?");
-                }
-                else {
-                    DeleteBankEntry(&bank, bank.SelectedEntryIndex);
-                }
+                RequestDeleteBankEntry(bank, bank.SelectedEntryIndex);
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Delete this entry");
             ImGui::PopStyleColor(3);
@@ -1491,6 +1503,48 @@ static void DrawBankTab() {
         if (ImGui::Button("Cancel", ImVec2(120, 0))) {
             g_ShowType2SettingsPopup = false;
             g_PendingGltfPath = "";
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (g_ShowDeleteTextWithMediaPopup) ImGui::OpenPopup("Delete Text Entry with Linked Media?");
+
+    if (ImGui::BeginPopupModal("Delete Text Entry with Linked Media?", &g_ShowDeleteTextWithMediaPopup, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("This text entry has linked media:");
+        ImGui::BulletText("Identifier: %s", g_PendingDelTextIdentifier.c_str());
+        ImGui::BulletText("Sound Bank: %s (Sound ID: %d)", g_PendingDelTextSpeechBank.c_str(), g_PendingDelTextSoundID);
+        ImGui::Spacing();
+        ImGui::Text("Do you want to delete the linked media as well?");
+        ImGui::Spacing();
+        ImGui::PushTextWrapPos(460.0f);
+        ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+            "Warning: If you choose NOT to delete the linked media, orphaned entries will remain in *snds.h/.bin, the .lut audio bank, and dialogue.big. You should manually delete those remaining entries to avoid dereferencing issues.");
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
+            "This will immediately recompile the affected bank(s) and regenerate enums. This action cannot be undone.");
+        ImGui::PopTextWrapPos();
+        ImGui::Separator();
+
+        if (ImGui::Button("Yes, Delete All", ImVec2(145, 0))) {
+            DeleteLinkedMedia(g_PendingDelTextSpeechBank, g_PendingDelTextIdentifier, true);
+            DeleteBankEntry(&bank, g_ContextEntryIndex);
+            g_LinkedMediaCacheDirty = true;
+            SaveBigBank(&bank);
+            g_ShowDeleteTextWithMediaPopup = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("No, Text Only", ImVec2(145, 0))) {
+            DeleteBankEntry(&bank, g_ContextEntryIndex);
+            g_LinkedMediaCacheDirty = true;
+            SaveBigBank(&bank);
+            g_ShowDeleteTextWithMediaPopup = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(110, 0))) {
+            g_ShowDeleteTextWithMediaPopup = false;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();

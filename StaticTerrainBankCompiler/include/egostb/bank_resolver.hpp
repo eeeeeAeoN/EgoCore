@@ -71,7 +71,7 @@ public:
     void setTextureId(const std::string& name, uint32_t id);
     void setMeshId(const std::string& name, uint32_t id);
 
-    bool isTexturesLoaded() const { return !m_textureIds.empty(); }
+    bool isTexturesLoaded() const { return !m_textureBankEntries.empty(); }
     bool isMeshesLoaded() const { return !m_meshIds.empty(); }
 
     size_t textureCount() const { return m_textureIds.size(); }

@@ -674,6 +674,9 @@ static void DrawLaunchPopup() {
                 if (g_PendingModInstallComplete) {
                     g_PendingModInstallComplete = false;
                     g_TriggerModsInstalledPopup = true;
+                    if (g_CurrentAppState == EAppState::ModCreator && g_OpenBanks.empty()) {
+                        PerformAutoLoad();
+                    }
                 }
                 ImGui::CloseCurrentPopup();
             }
@@ -1222,7 +1225,7 @@ static void DrawFrontendHub() {
         ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 0.90f), "AlbionSecrets");
         if (g_TitleFont) ImGui::PopFont();
 
-        const char* verStr = "04.12.26";
+        const char* verStr = "14.12.26";
         float verWidth = ImGui::CalcTextSize(verStr).x;
         float winWidth = ImGui::GetWindowWidth();
 
@@ -1728,7 +1731,7 @@ static void DrawBankExplorer() {
         if (g_TitleFont) ImGui::PopFont();
         ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 0.9f), "Asset Bank Editor and Mod Manager for Fable");
 
-        ImGui::TextDisabled("Version: 04.12.26");
+        ImGui::TextDisabled("Version: 14.12.26");
         ImGui::SameLine();
         ImGui::TextDisabled("|");
         ImGui::SameLine();

@@ -7,7 +7,7 @@
 #include <functional> 
 #include <algorithm>
 
-bool LoadDialogueBankInBackground();
+bool LoadDialogueBankInBackground(bool forceRefresh = false);
 
 static bool g_ShowAddGroupItemPopup = false;
 static char g_GroupSearchBuf[128] = "";
@@ -16,6 +16,13 @@ static std::string g_PendingWavPath = "";
 static std::string g_PendingSpeechBank = "";
 static std::string g_PendingIdentifier = "";
 static int32_t g_PendingExistingSoundID = -1;
+static bool g_ShowReplaceWavConfirmPopup = false;
+static std::string g_PendingReplaceWavPath = "";
+static std::string g_PendingReplaceSpeechBank = "";
+static int g_PendingReplaceAudioIndex = -1;
+static bool g_ShowDeleteLinkedMediaPopup = false;
+static std::string g_PendingDeleteSpeechBank = "";
+static std::string g_PendingDeleteIdentifier = "";
 static std::string g_LinkedMediaErrorMsg = "";
 static bool g_LinkedMediaLoopEnabled = false;
 
@@ -26,7 +33,39 @@ struct GroupItemPreview {
 };
 static std::map<uint32_t, GroupItemPreview> g_GroupPreviewCache;
 
-void DeleteLinkedMedia(const std::string& speechBankName, const std::string& identifier);
+inline void ResetTextPropertiesCache() {
+    g_GroupPreviewCache.clear();
+}
+
+void DeleteLinkedMedia(const std::string& speechBankName, const std::string& identifier, bool forceDeleteVanilla = false);
+
+inline void RecompileLinkedMediaCascade(LoadedBank* bank) {
+    if (!bank) return;
+
+    int savedSubBank = bank->ActiveSubBankIndex;
+    uint32_t savedEntryID = 0;
+    bool hasSelectedEntry = (bank->SelectedEntryIndex >= 0 && bank->SelectedEntryIndex < (int)bank->Entries.size());
+    if (hasSelectedEntry) {
+        savedEntryID = bank->Entries[bank->SelectedEntryIndex].ID;
+    }
+
+    SaveEntryChanges(bank);
+    SaveBigBank(bank);
+
+    if (savedSubBank >= 0 && savedSubBank < (int)bank->SubBanks.size() && savedSubBank != bank->ActiveSubBankIndex) {
+        LoadSubBankEntries(bank, savedSubBank);
+    }
+    if (hasSelectedEntry) {
+        for (int i = 0; i < (int)bank->Entries.size(); ++i) {
+            if (bank->Entries[i].ID == savedEntryID) {
+                SelectEntry(bank, i);
+                break;
+            }
+        }
+    }
+
+    g_LinkedMediaCacheDirty = true;
+}
 
 inline bool TextInputField(const char* label, std::string& str, float width = 0.0f) {
     static char buffer[1024];
@@ -427,7 +466,12 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
             if (TextInputField("##soundbank", e.SpeechBank)) g_IsTextDirty = true;
         }
         else {
-            if (ImGui::BeginCombo("##soundbank", e.SpeechBank.c_str(), (ImGuiComboFlags)0)) {
+            const char* previewSB = e.SpeechBank.empty() ? "(None)" : e.SpeechBank.c_str();
+            if (ImGui::BeginCombo("##soundbank", previewSB, (ImGuiComboFlags)0)) {
+                if (ImGui::Selectable("(None)", e.SpeechBank.empty(), (ImGuiSelectableFlags)0)) {
+                    e.SpeechBank.clear();
+                    g_IsTextDirty = true;
+                }
                 for (const auto& sb : g_AvailableSoundBanks) {
                     std::string cleanName = EnforceLugExtension(sb);
                     bool isSelected = (e.SpeechBank == cleanName);
@@ -529,10 +573,15 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
             static int s_CachedAudioIndex = -1;
             static bool s_CachedAudioFound = false;
 
-            if (g_LinkedMediaCacheDirty || s_CachedSpeechBank != e.SpeechBank || s_CachedIdentifier != e.Identifier) {
+            std::string entryTocName = (bank && bank->SelectedEntryIndex >= 0 && bank->SelectedEntryIndex < (int)bank->Entries.size())
+                ? bank->Entries[bank->SelectedEntryIndex].Name
+                : "";
+            std::string effectiveIdentifier = !e.Identifier.empty() ? e.Identifier : entryTocName;
+
+            if (g_LinkedMediaCacheDirty || s_CachedSpeechBank != e.SpeechBank || s_CachedIdentifier != effectiveIdentifier) {
                 s_CachedSpeechBank = e.SpeechBank;
-                s_CachedIdentifier = e.Identifier;
-                s_CachedCanLinkMedia = !e.SpeechBank.empty() && !e.Identifier.empty();
+                s_CachedIdentifier = effectiveIdentifier;
+                s_CachedCanLinkMedia = !e.SpeechBank.empty() && !effectiveIdentifier.empty();
                 s_CachedSoundID = -1;
                 g_CachedLinkedAudioBank = nullptr;
                 s_CachedAudioIndex = -1;
@@ -542,7 +591,7 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
                     if (g_DefWorkspace.AllEnums.empty() && !g_AppConfig.GameRootPath.empty()) {
                         LoadHeadersFromDir(g_AppConfig.GameRootPath);
                     }
-                    s_CachedSoundID = ResolveAudioID(e.SpeechBank, e.Identifier);
+                    s_CachedSoundID = ResolveAudioID(e.SpeechBank, effectiveIdentifier);
                     if (s_CachedSoundID != -1) {
                         std::string loadPath = e.SpeechBank;
                         if (loadPath.find(".lug") != std::string::npos) loadPath = loadPath.substr(0, loadPath.find(".lug")) + ".lut";
@@ -568,18 +617,32 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
             ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 24);
 
             if (audioFound) {
+                bool isVanillaMedia = (soundID > 0 && IsVanillaDialogueSoundID(e.SpeechBank, (uint32_t)soundID));
                 if (ImGui::Button("-##RemoveLinkedMedia", ImVec2(20, 0))) {
-                    DeleteLinkedMedia(e.SpeechBank, e.Identifier);
-                    g_LinkedMediaCacheDirty = true;
-                    return;
+                    g_PendingDeleteSpeechBank = e.SpeechBank;
+                    g_PendingDeleteIdentifier = effectiveIdentifier;
+                    g_ShowDeleteLinkedMediaPopup = true;
+                    ImGui::OpenPopup("Confirm Remove Linked Media?");
                 }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove Linked Media");
+                if (ImGui::IsItemHovered()) {
+                    if (isVanillaMedia) {
+                        ImGui::SetTooltip("Unlink Vanilla Media\nClears Sound Bank so this text entry plays silently (mod-safe; preserves vanilla audio/lipsync entries).");
+                    }
+                    else {
+                        ImGui::SetTooltip("Remove Linked Media\nWarning: Recompiles text, audio, and dialogue banks immediately.");
+                    }
+                }
             }
             else {
                 bool canCreateNow = canLinkMedia;
                 ImGui::BeginDisabled(!canCreateNow);
                 if (ImGui::Button("+##AddLinkedMedia", ImVec2(20, 0))) {
                     g_LinkedMediaErrorMsg.clear();
+                    // Auto-populate empty Identifier from the bank entry's TOC name (common on unvoiced vanilla text entries)
+                    if (e.Identifier.empty() && !entryTocName.empty()) {
+                        e.Identifier = entryTocName;
+                        g_IsTextDirty = true;
+                    }
                     std::string loadPath = e.SpeechBank;
                     if (loadPath.find(".lug") != std::string::npos) loadPath = loadPath.substr(0, loadPath.find(".lug")) + ".lut";
                     audioBank = GetOrLoadAudioBank(loadPath);
@@ -601,8 +664,8 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
                 ImGui::EndDisabled();
                 if (ImGui::IsItemHovered()) {
                     if (!canLinkMedia) ImGui::SetTooltip("Assign an Identifier and Sound Bank first");
-                    else if (soundID != -1) ImGui::SetTooltip("Attach WAV to existing Sound ID %d", soundID);
-                    else ImGui::SetTooltip("Create Linked Media (Import WAV)");
+                    else if (soundID != -1) ImGui::SetTooltip("Attach WAV to existing Sound ID %d\nWarning: Recompiles text, audio, and dialogue banks immediately.", soundID);
+                    else ImGui::SetTooltip("Create Linked Media (Import WAV)\nWarning: Recompiles text, audio, and dialogue banks immediately.");
                 }
             }
 
@@ -660,10 +723,14 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
                     }
 
                     ImGui::SameLine(0.0f, 12.0f);
-                    if (AudioIconButton("##LinkedImport", g_ImportTexture, "Import", "Import WAV (replace)")) {
+                    if (AudioIconButton("##LinkedImport", g_ImportTexture, "Import", "Import WAV (replace)\nWarning: Recompiles text and audio banks immediately.")) {
                         std::string openPath = OpenFileDialog("WAV File\0*.wav\0All Files\0*.*\0");
                         if (!openPath.empty()) {
-                            if (audioBank->ImportWav(audioIndex, openPath)) { player.Reset(); g_IsTextDirty = true; }
+                            g_PendingReplaceWavPath = openPath;
+                            g_PendingReplaceSpeechBank = e.SpeechBank;
+                            g_PendingReplaceAudioIndex = audioIndex;
+                            g_ShowReplaceWavConfirmPopup = true;
+                            ImGui::OpenPopup("Confirm Replace WAV?");
                         }
                     }
 
@@ -700,6 +767,8 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
     if (ImGui::BeginPopupModal("Analyze LipSync?", &g_ShowLipSyncAnalysisPopup, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("Do you want to automatically generate lip-sync animation?");
         ImGui::TextDisabled("This uses spectral analysis to guess phonemes.");
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "Warning: Importing a WAV will immediately recompile the text, audio, and dialogue banks.");
         ImGui::Spacing();
 
         auto GetAudioBank = [&](std::string bankName) {
@@ -753,10 +822,7 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
             std::string hName = GetHeaderName(g_PendingSpeechBank);
             int hIdx = FindHeaderIndex(hName);
             std::string defName = "SND_" + g_PendingIdentifier;
-
-            uint32_t targetID = (g_PendingExistingSoundID > 0)
-                ? (uint32_t)g_PendingExistingSoundID
-                : GetNextIDFromHeader(g_PendingSpeechBank);
+            std::transform(defName.begin(), defName.end(), defName.begin(), ::toupper);
 
             auto audioBank = GetAudioBank(g_PendingSpeechBank);
             if (!audioBank) {
@@ -764,6 +830,13 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
                 g_LinkedMediaCacheDirty = true;
                 return;
             }
+
+            // Refresh dialogue.big state from disk before allocating so 3-way ID check sees the live bank
+            LoadDialogueBankInBackground(true);
+
+            uint32_t targetID = (g_PendingExistingSoundID > 0)
+                ? (uint32_t)g_PendingExistingSoundID
+                : GetNextSyncedSoundID(g_PendingSpeechBank, audioBank);
 
             // Add audio entry FIRST so we never leave an orphaned Sound ID in *snds.h if WAV import fails
             if (!audioBank->AddEntry(targetID, g_PendingWavPath)) {
@@ -780,7 +853,6 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
             if (!audioBank->Entries.empty()) size = audioBank->Entries.back().Length;
 
             SyncLoadedBank(g_PendingSpeechBank, targetID, size, defName);
-            LoadDialogueBankInBackground();
 
             if (autoAnalyze) {
                 AddLipSyncEntryFromWav(g_PendingSpeechBank, targetID, g_PendingWavPath);
@@ -798,7 +870,7 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
 
             g_LinkedMediaErrorMsg.clear();
             g_IsTextDirty = true;
-            g_LinkedMediaCacheDirty = true;
+            RecompileLinkedMediaCascade(bank);
         };
 
         if (ImGui::Button("Yes (Auto-Analyze)", ImVec2(160, 0))) {
@@ -818,6 +890,85 @@ inline void DrawTextProperties(LoadedBank* bank, std::function<void()> onSave, s
         ImGui::Spacing();
         if (ImGui::Button("Cancel", ImVec2(330, 0))) {
             g_ShowLipSyncAnalysisPopup = false;
+            ImGui::CloseCurrentPopup();
+        }
+
+        ImGui::EndPopup();
+    }
+
+    if (ImGui::BeginPopupModal("Confirm Replace WAV?", &g_ShowReplaceWavConfirmPopup, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Replace the linked audio sample with this WAV file?");
+        ImGui::TextDisabled("%s", std::filesystem::path(g_PendingReplaceWavPath).filename().string().c_str());
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "Warning: Importing a WAV will immediately recompile the text and audio banks.");
+        ImGui::Spacing();
+
+        if (ImGui::Button("Replace & Recompile", ImVec2(165, 0))) {
+            std::string loadPath = g_PendingReplaceSpeechBank;
+            if (loadPath.find(".lug") != std::string::npos) loadPath = loadPath.substr(0, loadPath.find(".lug")) + ".lut";
+            else if (loadPath.find(".") == std::string::npos) loadPath += ".lut";
+
+            auto replaceAudioBank = GetOrLoadAudioBank(loadPath);
+            if (!replaceAudioBank) {
+                g_LinkedMediaErrorMsg = "Could not load audio bank (.lut) for " + g_PendingReplaceSpeechBank;
+                g_LinkedMediaCacheDirty = true;
+            }
+            else if (!replaceAudioBank->ImportWav(g_PendingReplaceAudioIndex, g_PendingReplaceWavPath)) {
+                g_LinkedMediaErrorMsg = "Failed to import WAV (invalid or unsupported WAV format).";
+                g_LinkedMediaCacheDirty = true;
+            }
+            else {
+                replaceAudioBank->Player.Reset();
+                g_LinkedMediaErrorMsg.clear();
+                g_IsTextDirty = true;
+                RecompileLinkedMediaCascade(bank);
+            }
+            g_ShowReplaceWavConfirmPopup = false;
+            ImGui::CloseCurrentPopup();
+        }
+
+        ImGui::SameLine();
+
+        if (ImGui::Button("Cancel", ImVec2(165, 0))) {
+            g_ShowReplaceWavConfirmPopup = false;
+            ImGui::CloseCurrentPopup();
+        }
+
+        ImGui::EndPopup();
+    }
+
+    if (ImGui::BeginPopupModal("Confirm Remove Linked Media?", &g_ShowDeleteLinkedMediaPopup, ImGuiWindowFlags_AlwaysAutoResize)) {
+        int32_t pendingDelID = ResolveAudioID(g_PendingDeleteSpeechBank, g_PendingDeleteIdentifier);
+        bool isVanillaDel = (pendingDelID > 0 && IsVanillaDialogueSoundID(g_PendingDeleteSpeechBank, (uint32_t)pendingDelID));
+
+        if (isVanillaDel) {
+            ImGui::Text("Unlink vanilla media from '%s'?", g_PendingDeleteIdentifier.c_str());
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f),
+                "Clears the entry's Sound Bank in text.big so it plays silently (mod-safe).\nThe vanilla audio/lipsync entry itself is preserved to avoid breaking defs or other mods.");
+        }
+        else {
+            ImGui::Text("Remove linked media for '%s'?", g_PendingDeleteIdentifier.c_str());
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f),
+                "Warning: Removing linked media will clear the entry's Sound Bank and immediately recompile the text, audio, and dialogue banks.");
+        }
+        ImGui::Spacing();
+
+        if (ImGui::Button(isVanillaDel ? "Unlink & Recompile" : "Remove & Recompile", ImVec2(165, 0))) {
+            DeleteLinkedMedia(g_PendingDeleteSpeechBank, g_PendingDeleteIdentifier);
+            g_TextParser.TextData.SpeechBank.clear();
+            g_IsTextDirty = true;
+            g_LinkedMediaCacheDirty = true;
+            RecompileLinkedMediaCascade(bank);
+            g_ShowDeleteLinkedMediaPopup = false;
+            ImGui::CloseCurrentPopup();
+        }
+
+        ImGui::SameLine();
+
+        if (ImGui::Button("Cancel", ImVec2(165, 0))) {
+            g_ShowDeleteLinkedMediaPopup = false;
             ImGui::CloseCurrentPopup();
         }
 

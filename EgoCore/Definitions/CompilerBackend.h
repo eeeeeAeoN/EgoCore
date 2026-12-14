@@ -36,10 +36,35 @@ inline std::string GetCompileStatus() {
 // Drop cached banks and def state so the reload after compiling sees the new
 // binaries.
 static void ResetWorkspaceForCompile() {
+    for (auto& bank : g_OpenBanks) {
+        if (bank.Stream && bank.Stream->is_open()) bank.Stream->close();
+        if (bank.AudioParser) {
+            bank.AudioParser->Player.Reset();
+            if (bank.AudioParser->Stream.is_open()) bank.AudioParser->Stream.close();
+        }
+        if (bank.LugParserPtr && bank.LugParserPtr->Stream.is_open()) bank.LugParserPtr->Stream.close();
+    }
     if (!g_OpenBanks.empty()) {
         g_OpenBanks.clear();
         g_ActiveBankIndex = -1;
     }
+
+    ReleaseLinkedMediaAudioCache("");
+    ResetLipSyncState();
+    ResetTextParserState();
+    ResetTextPropertiesCache();
+    ResetBankNavigationHistory();
+
+    g_ActiveMeshContent = C3DMeshContent();
+    g_BBMParser = CBBMParser();
+    g_TextureParser.DecodedPixels.clear();
+    g_TextureParser.IsParsed = false;
+    g_TextureParser.IsStagedRaw = false;
+    g_ActiveAnim = C3DAnimationInfo();
+    g_AnimParseSuccess = false;
+    g_ActiveParticleEmitter = CParticleEmitter();
+    g_ShaderParser.IsParsed = false;
+    g_ShaderParser.Data = CShaderData();
 
     for (auto& ctx : g_DefWorkspace.Contexts) {
         ctx.IsLoaded = false;

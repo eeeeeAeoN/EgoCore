@@ -28,11 +28,15 @@ inline std::map<uint32_t, std::string> BuildFriendlyNameMap(const std::string& h
     int enumIdx = FindHeaderIndex(headerName);
     if (enumIdx == -1) return result;
     const std::string& content = g_DefWorkspace.AllEnums[enumIdx].FullContent;
-    std::regex re("([A-Z0-9_]+)\\s*=\\s*(\\d+)");
+    std::regex re("([A-Za-z0-9_]+)\\s*=\\s*(\\d+)");
     std::sregex_iterator next(content.begin(), content.end(), re);
     std::sregex_iterator end;
     while (next != end) {
-        try { result[std::stoul((*next)[2].str())] = (*next)[1].str(); }
+        try {
+            std::string sym = (*next)[1].str();
+            if (sym == "force_dword" || sym == "FORCE_DWORD") { next++; continue; }
+            result[std::stoul((*next)[2].str())] = sym;
+        }
         catch (...) {}
         next++;
     }
