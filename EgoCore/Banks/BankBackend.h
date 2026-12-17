@@ -340,6 +340,13 @@ inline void UpdateFilter(LoadedBank& bank);
 // -- I know a project of all headers isn't even remotely how one should program. I don't care, bite me! --
 inline void FlushStagedEntries(LoadedBank* bank);
 inline void SaveEntryChanges(LoadedBank* bank);
+inline void SelectEntry(LoadedBank* bank, int index);
+inline void LoadSubBankEntries(LoadedBank* bank, int subBankIndex);
 
 inline void SaveBigBank(LoadedBank* bank);
-inline void SaveAudioBank(LoadedBank* bank);
+inline void SaveAudioBank(LoadedBank* bank, bool silent = false);
+inline void ReleaseLinkedMediaAudioCache(const std::string& bankKeyLower);
+inline void ResetLipSyncState();
+inline void ResetTextParserState();
+inline void ResetTextPropertiesCache();
+inline void ResetBankNavigationHistory();

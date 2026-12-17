@@ -54,6 +54,7 @@ struct ModAssetOverride {
     std::string ParticleMapPath;
     std::string DevName;
     std::string SoundSymbol;
+    std::string LipSyncSpeaker;
     int32_t EntryType = -1;
     uint32_t EntryID = 0;
     // Optional .lug audio metadata for newly added sound entries
@@ -112,7 +113,6 @@ public:
                     }
 
                     if (!bankName.empty()) {
-                        std::string lookupKey = bankName + "/" + subBankName + "/" + entryName;
                         ModAssetOverride asset;
                         asset.ResourcePath = resPath;
                         if (fs::exists(hdrPath)) asset.HeaderPath = hdrPath;
@@ -122,6 +122,7 @@ public:
                             if (metaIn.is_open()) {
                                 std::string line;
                                 while (std::getline(metaIn, line)) {
+                                    if (!line.empty() && line.back() == '\r') line.pop_back();
                                     if (line.rfind("Type=", 0) == 0) {
                                         try { asset.EntryType = std::stoi(line.substr(5)); } catch (...) {}
                                     }
@@ -133,6 +134,9 @@ public:
                                     }
                                     else if (line.rfind("SoundSymbol=", 0) == 0) {
                                         asset.SoundSymbol = line.substr(12);
+                                    }
+                                    else if (line.rfind("LipSyncSpeaker=", 0) == 0) {
+                                        asset.LipSyncSpeaker = line.substr(15);
                                     }
                                     else if (line.rfind("LugGroup=", 0) == 0) {
                                         asset.LugGroup = line.substr(9);
@@ -165,6 +169,17 @@ public:
                                 metaIn.close();
                             }
                         }
+
+                        // Key dialogue.big (and .lut) assets by canonical SoundSymbol when available so two mods
+                        // authoring new lines on vanilla (same author-time ID like Dialogue_12135) never collide.
+                        std::string keyLeaf = entryName;
+                        if (!asset.SoundSymbol.empty() &&
+                            (bankName == "dialogue.big" || (bankName.size() > 4 && bankName.substr(bankName.size() - 4) == ".lut"))) {
+                            std::string symLower = asset.SoundSymbol;
+                            std::transform(symLower.begin(), symLower.end(), symLower.begin(), ::tolower);
+                            keyLeaf = "sym:" + symLower;
+                        }
+                        std::string lookupKey = bankName + "/" + subBankName + "/" + keyLeaf;
 
                         std::string texMapPath = resPath.substr(0, resPath.find_last_of('.')) + ".texmap";
                         if (fs::exists(texMapPath)) asset.TexMapPath = texMapPath;
@@ -253,6 +268,10 @@ public:
                         dep.erase(std::remove(dep.begin(), dep.end(), '\0'), dep.end());
                         entry.Dependencies.push_back(dep);
                     }
+                    else {
+                        // Preserve empty dependency strings (critical for dialogue.big's dep[0]="" + dep[1]=speaker layout)
+                        entry.Dependencies.push_back("");
+                    }
                 }
 
                 in.read((char*)&entry.InfoSize, 4);
@@ -260,23 +279,27 @@ public:
                 if (entry.InfoSize > 0) in.read((char*)metaData.data(), entry.InfoSize);
                 if (entry.ID > highestID) highestID = entry.ID;
 
-                std::string entryNameLower = entry.Name;
-                std::transform(entryNameLower.begin(), entryNameLower.end(), entryNameLower.begin(), ::tolower);
-                std::string key = lowerBankName + "/" + psb.Info.Name + "/" + entryNameLower;
-
-                std::string normNameLower = NormalizeBankEntryName(entry.Name);
-                std::transform(normNameLower.begin(), normNameLower.end(), normNameLower.begin(), ::tolower);
-                std::string normKey = lowerBankName + "/" + psb.Info.Name + "/" + normNameLower;
-
                 bool isModded = false;
                 std::string modResPath = "";
                 std::string matchedKey = "";
 
-                if (g_ActiveModAssets.count(key)) {
-                    matchedKey = key;
-                }
-                else if (g_ActiveModAssets.count(normKey)) {
-                    matchedKey = normKey;
+                // Never match dialogue.big entries by raw filename (e.g. Dialogue_12135): all lipsync overrides
+                // and additions MUST resolve through SoundSymbol / live *snds.h SoundID in the pass below.
+                if (lowerBankName != "dialogue.big") {
+                    std::string entryNameLower = entry.Name;
+                    std::transform(entryNameLower.begin(), entryNameLower.end(), entryNameLower.begin(), ::tolower);
+                    std::string key = lowerBankName + "/" + psb.Info.Name + "/" + entryNameLower;
+
+                    std::string normNameLower = NormalizeBankEntryName(entry.Name);
+                    std::transform(normNameLower.begin(), normNameLower.end(), normNameLower.begin(), ::tolower);
+                    std::string normKey = lowerBankName + "/" + psb.Info.Name + "/" + normNameLower;
+
+                    if (g_ActiveModAssets.count(key)) {
+                        matchedKey = key;
+                    }
+                    else if (g_ActiveModAssets.count(normKey)) {
+                        matchedKey = normKey;
+                    }
                 }
 
                 if (!matchedKey.empty()) {
@@ -356,9 +379,21 @@ public:
             // For dialogue.big, IDs are scoped per sub-bank and must match the resolved .lut / *snds.h SoundID
             bool isDialogueBank = (lowerBankName == "dialogue.big");
             std::string dialogueHeaderLower;
+            std::map<std::string, uint32_t> liveHeaderSymbols;
             if (isDialogueBank) {
                 dialogueHeaderLower = GetHeaderForSubBank(targetPSB->Info.Name);
                 std::transform(dialogueHeaderLower.begin(), dialogueHeaderLower.end(), dialogueHeaderLower.begin(), ::tolower);
+                int hIdx = FindHeaderIndex(dialogueHeaderLower);
+                if (hIdx != -1) {
+                    std::regex entryRegex(R"(([A-Za-z0-9_]+)\s*=\s*(\d+))");
+                    std::string masked = CreateCommentMaskedString(g_DefWorkspace.AllEnums[hIdx].FullContent);
+                    for (auto it = std::sregex_iterator(masked.begin(), masked.end(), entryRegex); it != std::sregex_iterator(); ++it) {
+                        std::string sym = (*it)[1].str();
+                        if (sym == "force_dword" || sym == "FORCE_DWORD") continue;
+                        std::transform(sym.begin(), sym.end(), sym.begin(), ::toupper);
+                        try { liveHeaderSymbols[sym] = (uint32_t)std::stoul((*it)[2].str()); } catch (...) {}
+                    }
+                }
             }
 
             std::set<uint32_t> usedIDs;
@@ -385,11 +420,19 @@ public:
                             g_ResolvedSoundIDs[dialogueHeaderLower].count(symUpper)) {
                             syncedSoundID = g_ResolvedSoundIDs[dialogueHeaderLower][symUpper];
                         }
+                        else if (liveHeaderSymbols.count(symUpper)) {
+                            // Covers vanilla overrides and cross-mod lipsync overrides where .lut wasn't in this mod
+                            syncedSoundID = liveHeaderSymbols[symUpper];
+                        }
                     }
                     if (syncedSoundID == 0 && item.Asset->EntryID > 0) {
                         if (g_ResolvedSoundIDsByOrigID.count(dialogueHeaderLower) &&
                             g_ResolvedSoundIDsByOrigID[dialogueHeaderLower].count(item.Asset->EntryID)) {
                             syncedSoundID = g_ResolvedSoundIDsByOrigID[dialogueHeaderLower][item.Asset->EntryID];
+                        }
+                        else if (item.Asset->SoundSymbol.empty() && usedIDs.count(item.Asset->EntryID)) {
+                            // Legacy package without SoundSymbol overriding an existing lipsync entry by ID
+                            syncedSoundID = item.Asset->EntryID;
                         }
                     }
                 }
@@ -401,6 +444,12 @@ public:
                         if (targetPSB->Entries[idx].ID == syncedSoundID) {
                             targetPSB->Entries[idx].Size = (uint32_t)fs::file_size(item.Asset->ResourcePath);
                             if (item.Asset->EntryType != -1) targetPSB->Entries[idx].Type = item.Asset->EntryType;
+                            else if (targetPSB->Entries[idx].Type == 0) targetPSB->Entries[idx].Type = 1;
+                            if (targetPSB->Entries[idx].Dependencies.empty()) {
+                                std::string spk = !item.Asset->LipSyncSpeaker.empty() ? item.Asset->LipSyncSpeaker : "SPEAKER_FEMALE1";
+                                targetPSB->Entries[idx].Dependencies.push_back("");
+                                if (targetPSB->Entries[idx].Size > 0) targetPSB->Entries[idx].Dependencies.push_back(spk);
+                            }
                             if (!item.Asset->HeaderPath.empty() && fs::exists(item.Asset->HeaderPath)) {
                                 targetPSB->Entries[idx].InfoSize = (uint32_t)fs::file_size(item.Asset->HeaderPath);
                                 targetPSB->MetaList[idx].resize(targetPSB->Entries[idx].InfoSize);
@@ -452,7 +501,7 @@ public:
                 if (asset.EntryType != -1) {
                     newEntry.Type = asset.EntryType;
                 }
-                else if (lowerBankName == "graphics.big" || lowerBankName == "xboxgraphics.big") {
+                else if (lowerBankName == "graphics.big" || lowerBankName == "xboxgraphics.big" || isDialogueBank) {
                     newEntry.Type = 1;
                 }
                 else {
@@ -460,6 +509,13 @@ public:
                 }
                 newEntry.Size = (uint32_t)fs::file_size(asset.ResourcePath);
                 newEntry.Offset = 0; newEntry.CRC = 0; newEntry.Timestamp = 0;
+
+                // Match Fable's dialogue.big dependency layout (dep[0] = "", dep[1] = speaker)
+                if (isDialogueBank) {
+                    std::string spk = !asset.LipSyncSpeaker.empty() ? asset.LipSyncSpeaker : "SPEAKER_FEMALE1";
+                    newEntry.Dependencies.push_back("");
+                    if (newEntry.Size > 0) newEntry.Dependencies.push_back(spk);
+                }
 
                 std::vector<uint8_t> newMeta;
                 if (!asset.HeaderPath.empty() && fs::exists(asset.HeaderPath)) {
@@ -1211,10 +1267,8 @@ public:
             if (entryIndex == -1) continue;
 
             const auto& bankEntry = targetBank->Entries[entryIndex];
-            std::string safeEntryName = NormalizeBankEntryName(entry.EntryName);
-            std::string resourcePath = targetDir + "\\" + safeEntryName + ".resource";
 
-            // Resolve SoundSymbol for .lut audio entries and dialogue.big lipsync entries
+            // Resolve canonical uppercase SoundSymbol for .lut audio entries and dialogue.big lipsync entries
             std::string soundSymbol = "";
             if (targetBank->Type == EBankType::Audio && !targetBank->LugParserPtr) {
                 if (!entry.EntryName.empty() && entry.EntryName.rfind("Sound ID ", 0) != 0) {
@@ -1235,6 +1289,17 @@ public:
                     if (fMap.count(bankEntry.ID)) soundSymbol = fMap[bankEntry.ID];
                 }
             }
+            if (!soundSymbol.empty()) {
+                std::transform(soundSymbol.begin(), soundSymbol.end(), soundSymbol.begin(), ::toupper);
+            }
+
+            // Use canonical SoundSymbol as the packaged filename for dialogue.big & .lut entries when known
+            // so exported filenames are meaningful and never collide across mods on author-time numeric IDs.
+            std::string safeEntryName = NormalizeBankEntryName(
+                (!soundSymbol.empty() && (targetBank->Type == EBankType::Dialogue || (targetBank->Type == EBankType::Audio && !targetBank->LugParserPtr)))
+                ? soundSymbol
+                : entry.EntryName);
+            std::string resourcePath = targetDir + "\\" + safeEntryName + ".resource";
 
             std::string metaPath = targetDir + "\\" + safeEntryName + ".meta";
             std::ofstream metaFile(metaPath);
@@ -1249,6 +1314,15 @@ public:
                 }
                 if (!soundSymbol.empty()) {
                     metaFile << "SoundSymbol=" << soundSymbol << "\n";
+                }
+                if (targetBank->Type == EBankType::Dialogue) {
+                    std::string speakerDep;
+                    for (const auto& d : bankEntry.Dependencies) {
+                        if (!d.empty()) { speakerDep = d; break; }
+                    }
+                    if (!speakerDep.empty()) {
+                        metaFile << "LipSyncSpeaker=" << speakerDep << "\n";
+                    }
                 }
                 if (targetBank->Type == EBankType::Audio && targetBank->LugParserPtr &&
                     entryIndex >= 0 && entryIndex < (int)targetBank->LugParserPtr->Entries.size()) {

@@ -30,6 +30,47 @@ struct AppConfig {
     bool FseSetup = false;
     bool EnableMusic = true;
     float RendererBgColor[4] = { 0.13f, 0.13f, 0.13f, 1.0f };
+    bool WorldEditorLeftPanelOpen = false;
+    bool WorldEditorRightPanelOpen = false;
+    float WorldEditorLeftPanelWidth = 295.0f;
+    float WorldEditorRightPanelWidth = 315.0f;
+    bool WorldEditorShowCompass = true;
+    // Persisted World Editor Options & View settings (#15)
+    bool WorldEditorKeepSeesMapsAsStb = true;
+    int WorldEditorVSyncInterval = 1;
+    int WorldEditorMsaaSamples = 4;
+    int WorldEditorShadowResolution = 1024;
+    float WorldEditorShadowDistanceMult = 1.0f;
+    bool WorldEditorFrustumCulling = true;
+    bool WorldEditorMeshLOD = true;
+    bool WorldEditorTerrainLOD = true;
+    float WorldEditorLodDistanceScale = 1.0f;
+    float WorldEditorFloraDistanceScale = 1.0f;
+    float WorldEditorFlySpeed = 60.0f;
+    float WorldEditorFovDeg = 45.0f;
+    bool WorldEditorAutoDayNight = false;
+    float WorldEditorTimeOfDay = 12.0f;
+    float WorldEditorTimeOfDaySpeed = 0.125f;
+    float WorldEditorSurveyOpacity = 1.8f;
+    bool WorldEditorShowGrid = true;
+    bool WorldEditorShowLabels = true;
+    bool WorldEditorShowRegionOutlines = true;
+    int WorldEditorColorMode2D = 0;
+    bool WorldEditorShowStbBackdrop = true;
+    bool WorldEditorShowSkybox = true;
+    bool WorldEditorShowWater = true;
+    bool WorldEditorShowFlora = true;
+    bool WorldEditorShowObjects = true;
+    bool WorldEditorShowCreatures = true;
+    bool WorldEditorShowMarkers = true;
+    bool WorldEditorShowParticles = true;
+    bool WorldEditorShowLights = true;
+    bool WorldEditorShowShadows = true;
+    bool WorldEditorShowBloom = true;
+    bool WorldEditorShowWeather = true;
+    bool WorldEditorShowFog = true;
+    bool WorldEditorShowWireframe = false;
+    bool WorldEditorWireframeOnly = false;
 };
 
 inline AppConfig g_AppConfig;
@@ -96,6 +137,46 @@ inline void SaveConfig() {
                                    << g_AppConfig.RendererBgColor[1] << ","
                                    << g_AppConfig.RendererBgColor[2] << ","
                                    << g_AppConfig.RendererBgColor[3] << "\n";
+        file << "WorldEditorLeftPanelOpen=" << (g_AppConfig.WorldEditorLeftPanelOpen ? "1" : "0") << "\n";
+        file << "WorldEditorRightPanelOpen=" << (g_AppConfig.WorldEditorRightPanelOpen ? "1" : "0") << "\n";
+        file << "WorldEditorLeftPanelWidth=" << g_AppConfig.WorldEditorLeftPanelWidth << "\n";
+        file << "WorldEditorRightPanelWidth=" << g_AppConfig.WorldEditorRightPanelWidth << "\n";
+        file << "WorldEditorShowCompass=" << (g_AppConfig.WorldEditorShowCompass ? "1" : "0") << "\n";
+        file << "WorldEditorKeepSeesMapsAsStb=" << (g_AppConfig.WorldEditorKeepSeesMapsAsStb ? "1" : "0") << "\n";
+        file << "WorldEditorVSyncInterval=" << g_AppConfig.WorldEditorVSyncInterval << "\n";
+        file << "WorldEditorMsaaSamples=" << g_AppConfig.WorldEditorMsaaSamples << "\n";
+        file << "WorldEditorShadowResolution=" << g_AppConfig.WorldEditorShadowResolution << "\n";
+        file << "WorldEditorShadowDistanceMult=" << g_AppConfig.WorldEditorShadowDistanceMult << "\n";
+        file << "WorldEditorFrustumCulling=" << (g_AppConfig.WorldEditorFrustumCulling ? "1" : "0") << "\n";
+        file << "WorldEditorMeshLOD=" << (g_AppConfig.WorldEditorMeshLOD ? "1" : "0") << "\n";
+        file << "WorldEditorTerrainLOD=" << (g_AppConfig.WorldEditorTerrainLOD ? "1" : "0") << "\n";
+        file << "WorldEditorLodDistanceScale=" << g_AppConfig.WorldEditorLodDistanceScale << "\n";
+        file << "WorldEditorFloraDistanceScale=" << g_AppConfig.WorldEditorFloraDistanceScale << "\n";
+        file << "WorldEditorFlySpeed=" << g_AppConfig.WorldEditorFlySpeed << "\n";
+        file << "WorldEditorFovDeg=" << g_AppConfig.WorldEditorFovDeg << "\n";
+        file << "WorldEditorAutoDayNight=" << (g_AppConfig.WorldEditorAutoDayNight ? "1" : "0") << "\n";
+        file << "WorldEditorTimeOfDay=" << g_AppConfig.WorldEditorTimeOfDay << "\n";
+        file << "WorldEditorTimeOfDaySpeed=" << g_AppConfig.WorldEditorTimeOfDaySpeed << "\n";
+        file << "WorldEditorSurveyOpacity=" << g_AppConfig.WorldEditorSurveyOpacity << "\n";
+        file << "WorldEditorShowGrid=" << (g_AppConfig.WorldEditorShowGrid ? "1" : "0") << "\n";
+        file << "WorldEditorShowLabels=" << (g_AppConfig.WorldEditorShowLabels ? "1" : "0") << "\n";
+        file << "WorldEditorShowRegionOutlines=" << (g_AppConfig.WorldEditorShowRegionOutlines ? "1" : "0") << "\n";
+        file << "WorldEditorColorMode2D=" << g_AppConfig.WorldEditorColorMode2D << "\n";
+        file << "WorldEditorShowStbBackdrop=" << (g_AppConfig.WorldEditorShowStbBackdrop ? "1" : "0") << "\n";
+        file << "WorldEditorShowSkybox=" << (g_AppConfig.WorldEditorShowSkybox ? "1" : "0") << "\n";
+        file << "WorldEditorShowWater=" << (g_AppConfig.WorldEditorShowWater ? "1" : "0") << "\n";
+        file << "WorldEditorShowFlora=" << (g_AppConfig.WorldEditorShowFlora ? "1" : "0") << "\n";
+        file << "WorldEditorShowObjects=" << (g_AppConfig.WorldEditorShowObjects ? "1" : "0") << "\n";
+        file << "WorldEditorShowCreatures=" << (g_AppConfig.WorldEditorShowCreatures ? "1" : "0") << "\n";
+        file << "WorldEditorShowMarkers=" << (g_AppConfig.WorldEditorShowMarkers ? "1" : "0") << "\n";
+        file << "WorldEditorShowParticles=" << (g_AppConfig.WorldEditorShowParticles ? "1" : "0") << "\n";
+        file << "WorldEditorShowLights=" << (g_AppConfig.WorldEditorShowLights ? "1" : "0") << "\n";
+        file << "WorldEditorShowShadows=" << (g_AppConfig.WorldEditorShowShadows ? "1" : "0") << "\n";
+        file << "WorldEditorShowBloom=" << (g_AppConfig.WorldEditorShowBloom ? "1" : "0") << "\n";
+        file << "WorldEditorShowWeather=" << (g_AppConfig.WorldEditorShowWeather ? "1" : "0") << "\n";
+        file << "WorldEditorShowFog=" << (g_AppConfig.WorldEditorShowFog ? "1" : "0") << "\n";
+        file << "WorldEditorShowWireframe=" << (g_AppConfig.WorldEditorShowWireframe ? "1" : "0") << "\n";
+        file << "WorldEditorWireframeOnly=" << (g_AppConfig.WorldEditorWireframeOnly ? "1" : "0") << "\n";
 
         auto SaveKey = [&](const std::string& name, const ShortcutKey& k) {
             file << name << "=" << (int)k.Key << "," << k.Ctrl << "," << k.Shift << "," << k.Alt << "\n";
@@ -155,6 +236,11 @@ inline void LoadConfig() {
     g_AppConfig.RendererBgColor[1] = 0.13f;
     g_AppConfig.RendererBgColor[2] = 0.13f;
     g_AppConfig.RendererBgColor[3] = 1.0f;
+    g_AppConfig.WorldEditorLeftPanelOpen = false;
+    g_AppConfig.WorldEditorRightPanelOpen = false;
+    g_AppConfig.WorldEditorLeftPanelWidth = 295.0f;
+    g_AppConfig.WorldEditorRightPanelWidth = 315.0f;
+    g_AppConfig.WorldEditorShowCompass = true;
     g_SavedModOrder.clear();
     g_SavedMarkedEntries.clear();
 
@@ -230,6 +316,46 @@ inline void LoadConfig() {
             else if (line.find("ModEnvironmentSetup=") == 0) g_AppConfig.ModEnvironmentSetup = (line.substr(20) == "1");
             else if (line.find("FseSetup=") == 0) g_AppConfig.FseSetup = (line.substr(9) == "1");
             else if (line.find("EnableMusic=") == 0) g_AppConfig.EnableMusic = (line.substr(12) == "1");
+            else if (line.find("WorldEditorLeftPanelOpen=") == 0) g_AppConfig.WorldEditorLeftPanelOpen = (line.substr(25) == "1");
+            else if (line.find("WorldEditorRightPanelOpen=") == 0) g_AppConfig.WorldEditorRightPanelOpen = (line.substr(26) == "1");
+            else if (line.find("WorldEditorLeftPanelWidth=") == 0) { try { g_AppConfig.WorldEditorLeftPanelWidth = std::clamp(std::stof(line.substr(26)), 200.0f, 520.0f); } catch (...) {} }
+            else if (line.find("WorldEditorRightPanelWidth=") == 0) { try { g_AppConfig.WorldEditorRightPanelWidth = std::clamp(std::stof(line.substr(27)), 200.0f, 560.0f); } catch (...) {} }
+            else if (line.find("WorldEditorShowCompass=") == 0) g_AppConfig.WorldEditorShowCompass = (line.substr(23) == "1");
+            else if (line.find("WorldEditorKeepSeesMapsAsStb=") == 0) g_AppConfig.WorldEditorKeepSeesMapsAsStb = (line.substr(29) == "1");
+            else if (line.find("WorldEditorVSyncInterval=") == 0) { try { g_AppConfig.WorldEditorVSyncInterval = std::clamp(std::stoi(line.substr(25)), 0, 4); } catch (...) {} }
+            else if (line.find("WorldEditorMsaaSamples=") == 0) { try { int v = std::stoi(line.substr(23)); g_AppConfig.WorldEditorMsaaSamples = (v >= 4) ? 4 : (v == 2 ? 2 : 1); } catch (...) {} }
+            else if (line.find("WorldEditorShadowResolution=") == 0) { try { int v = std::stoi(line.substr(28)); g_AppConfig.WorldEditorShadowResolution = std::clamp(v, 512, 4096); } catch (...) {} }
+            else if (line.find("WorldEditorShadowDistanceMult=") == 0) { try { g_AppConfig.WorldEditorShadowDistanceMult = std::clamp(std::stof(line.substr(30)), 0.5f, 4.0f); } catch (...) {} }
+            else if (line.find("WorldEditorFrustumCulling=") == 0) g_AppConfig.WorldEditorFrustumCulling = (line.substr(26) == "1");
+            else if (line.find("WorldEditorMeshLOD=") == 0) g_AppConfig.WorldEditorMeshLOD = (line.substr(19) == "1");
+            else if (line.find("WorldEditorTerrainLOD=") == 0) g_AppConfig.WorldEditorTerrainLOD = (line.substr(22) == "1");
+            else if (line.find("WorldEditorLodDistanceScale=") == 0) { try { g_AppConfig.WorldEditorLodDistanceScale = std::clamp(std::stof(line.substr(28)), 0.4f, 3.0f); } catch (...) {} }
+            else if (line.find("WorldEditorFloraDistanceScale=") == 0) { try { g_AppConfig.WorldEditorFloraDistanceScale = std::clamp(std::stof(line.substr(30)), 0.25f, 10.0f); } catch (...) {} }
+            else if (line.find("WorldEditorFlySpeed=") == 0) { try { g_AppConfig.WorldEditorFlySpeed = std::clamp(std::stof(line.substr(20)), 10.0f, 300.0f); } catch (...) {} }
+            else if (line.find("WorldEditorFovDeg=") == 0) { try { g_AppConfig.WorldEditorFovDeg = std::clamp(std::stof(line.substr(18)), 25.0f, 100.0f); } catch (...) {} }
+            else if (line.find("WorldEditorAutoDayNight=") == 0) g_AppConfig.WorldEditorAutoDayNight = (line.substr(24) == "1");
+            else if (line.find("WorldEditorTimeOfDay=") == 0) { try { g_AppConfig.WorldEditorTimeOfDay = std::clamp(std::stof(line.substr(21)), 0.0f, 23.99f); } catch (...) {} }
+            else if (line.find("WorldEditorTimeOfDaySpeed=") == 0) { try { g_AppConfig.WorldEditorTimeOfDaySpeed = std::clamp(std::stof(line.substr(26)), 0.01f, 2.0f); } catch (...) {} }
+            else if (line.find("WorldEditorSurveyOpacity=") == 0) { try { g_AppConfig.WorldEditorSurveyOpacity = std::clamp(std::stof(line.substr(25)), 0.25f, 3.0f); } catch (...) {} }
+            else if (line.find("WorldEditorShowGrid=") == 0) g_AppConfig.WorldEditorShowGrid = (line.substr(20) == "1");
+            else if (line.find("WorldEditorShowLabels=") == 0) g_AppConfig.WorldEditorShowLabels = (line.substr(22) == "1");
+            else if (line.find("WorldEditorShowRegionOutlines=") == 0) g_AppConfig.WorldEditorShowRegionOutlines = (line.substr(30) == "1");
+            else if (line.find("WorldEditorColorMode2D=") == 0) { try { g_AppConfig.WorldEditorColorMode2D = std::clamp(std::stoi(line.substr(23)), 0, 1); } catch (...) {} }
+            else if (line.find("WorldEditorShowStbBackdrop=") == 0) g_AppConfig.WorldEditorShowStbBackdrop = (line.substr(27) == "1");
+            else if (line.find("WorldEditorShowSkybox=") == 0) g_AppConfig.WorldEditorShowSkybox = (line.substr(22) == "1");
+            else if (line.find("WorldEditorShowWater=") == 0) g_AppConfig.WorldEditorShowWater = (line.substr(21) == "1");
+            else if (line.find("WorldEditorShowFlora=") == 0) g_AppConfig.WorldEditorShowFlora = (line.substr(21) == "1");
+            else if (line.find("WorldEditorShowObjects=") == 0) g_AppConfig.WorldEditorShowObjects = (line.substr(23) == "1");
+            else if (line.find("WorldEditorShowCreatures=") == 0) g_AppConfig.WorldEditorShowCreatures = (line.substr(25) == "1");
+            else if (line.find("WorldEditorShowMarkers=") == 0) g_AppConfig.WorldEditorShowMarkers = (line.substr(23) == "1");
+            else if (line.find("WorldEditorShowParticles=") == 0) g_AppConfig.WorldEditorShowParticles = (line.substr(25) == "1");
+            else if (line.find("WorldEditorShowLights=") == 0) g_AppConfig.WorldEditorShowLights = (line.substr(22) == "1");
+            else if (line.find("WorldEditorShowShadows=") == 0) g_AppConfig.WorldEditorShowShadows = (line.substr(23) == "1");
+            else if (line.find("WorldEditorShowBloom=") == 0) g_AppConfig.WorldEditorShowBloom = (line.substr(21) == "1");
+            else if (line.find("WorldEditorShowWeather=") == 0) g_AppConfig.WorldEditorShowWeather = (line.substr(23) == "1");
+            else if (line.find("WorldEditorShowFog=") == 0) g_AppConfig.WorldEditorShowFog = (line.substr(19) == "1");
+            else if (line.find("WorldEditorShowWireframe=") == 0) g_AppConfig.WorldEditorShowWireframe = (line.substr(25) == "1");
+            else if (line.find("WorldEditorWireframeOnly=") == 0) g_AppConfig.WorldEditorWireframeOnly = (line.substr(25) == "1");
             else if (line.find("RendererBgColor=") == 0) {
                 std::stringstream ss(line.substr(16));
                 std::string item;

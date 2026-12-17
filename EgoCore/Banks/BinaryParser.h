@@ -100,21 +100,17 @@ public:
     }
 
     static void CompileSoundBinaries(const std::string& outputFolder, std::string& outStatus) {
-        if (!g_DefWorkspace.IsLoaded) {
-            outStatus = "Error: Definitions not loaded! Please set game path first.";
-            return;
-        }
-
         outStatus = "Scanning SOUND_SETUP definitions...\n";
 
         std::set<std::string> targetHeaders;
 
+        targetHeaders.insert("gamesnds.h");
         targetHeaders.insert("dialoguesnds.h");
         targetHeaders.insert("dialoguesnds2.h");
         targetHeaders.insert("scriptdialoguesnds.h");
         targetHeaders.insert("scriptdialoguesnds2.h");
 
-        if (g_DefWorkspace.CategorizedDefs.count("SOUND_SETUP")) {
+        if (g_DefWorkspace.IsLoaded && g_DefWorkspace.CategorizedDefs.count("SOUND_SETUP")) {
             const auto& setups = g_DefWorkspace.CategorizedDefs["SOUND_SETUP"];
 
             std::regex bankRegex(R"Rgx(CSoundBankEntry\s*\(\s*[^,]+,\s*"[^"]+",\s*"([^"]+)")Rgx");
@@ -132,8 +128,10 @@ public:
                     for (std::sregex_iterator i = begin; i != end; ++i) {
                         std::smatch match = *i;
                         std::string headerName = match[1].str();
-                        if (targetHeaders.find(headerName) == targetHeaders.end()) {
-                            targetHeaders.insert(headerName);
+                        std::string headerLower = headerName;
+                        std::transform(headerLower.begin(), headerLower.end(), headerLower.begin(), ::tolower);
+                        if (targetHeaders.find(headerLower) == targetHeaders.end()) {
+                            targetHeaders.insert(headerLower);
                             outStatus += "> Found new dependency: " + headerName + "\n";
                         }
                     }
@@ -141,35 +139,79 @@ public:
             }
         }
 
+        // Index actual header files on disk inside outputFolder (case-insensitive) so we always compile
+        // from the real on-disk headers rather than potentially stale in-memory AllEnums.
+        std::map<std::string, std::filesystem::path> diskHeaders;
+        try {
+            if (std::filesystem::exists(outputFolder)) {
+                for (const auto& entry : std::filesystem::recursive_directory_iterator(outputFolder)) {
+                    if (!entry.is_regular_file()) continue;
+                    std::string ext = entry.path().extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                    if (ext != ".h") continue;
+                    std::string pathLower = entry.path().string();
+                    std::transform(pathLower.begin(), pathLower.end(), pathLower.begin(), ::tolower);
+                    if (pathLower.find("devheaders") != std::string::npos) continue;
+                    std::string fname = entry.path().filename().string();
+                    std::transform(fname.begin(), fname.end(), fname.begin(), ::tolower);
+                    if (diskHeaders.find(fname) == diskHeaders.end()) {
+                        diskHeaders[fname] = entry.path();
+                    }
+                }
+            }
+        }
+        catch (...) {}
+
         int successCount = 0;
-        std::regex entryRegex(R"(^\s*(\w+)\s*=\s*(\d+)\s*,?)");
+        std::regex entryRegex(R"(([A-Za-z0-9_]+)\s*=\s*(\d+))");
 
         for (const auto& target : targetHeaders) {
-            auto it = std::find_if(g_DefWorkspace.AllEnums.begin(), g_DefWorkspace.AllEnums.end(),
-                [&](const EnumEntry& e) {
-                    return std::filesystem::path(e.FilePath).filename().string() == target;
-                });
+            std::string targetLower = target;
+            std::transform(targetLower.begin(), targetLower.end(), targetLower.begin(), ::tolower);
 
-            if (it == g_DefWorkspace.AllEnums.end()) {
-                outStatus += "Skipped (Not Loaded): " + target + "\n";
+            std::string fileContent;
+            if (diskHeaders.count(targetLower)) {
+                std::ifstream inFile(diskHeaders[targetLower], std::ios::binary);
+                if (inFile.is_open()) {
+                    fileContent.assign((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
+                    inFile.close();
+                }
+            }
+            if (fileContent.empty()) {
+                auto it = std::find_if(g_DefWorkspace.AllEnums.begin(), g_DefWorkspace.AllEnums.end(),
+                    [&](const EnumEntry& e) {
+                        std::string fn = std::filesystem::path(e.FilePath).filename().string();
+                        std::transform(fn.begin(), fn.end(), fn.begin(), ::tolower);
+                        return fn == targetLower;
+                    });
+                if (it != g_DefWorkspace.AllEnums.end()) {
+                    fileContent = it->FullContent;
+                }
+            }
+
+            if (fileContent.empty()) {
+                outStatus += "Skipped (Not Found): " + target + "\n";
                 continue;
             }
 
+            std::string masked = CreateCommentMaskedString(fileContent);
             std::vector<BinaryEntry> binEntries;
-            std::stringstream ss(it->FullContent);
-            std::string line;
+            std::set<std::string> seenNames;
 
-            while (std::getline(ss, line)) {
-                std::smatch match;
-                if (std::regex_search(line, match, entryRegex)) {
-                    std::string name = match[1].str();
-                    int id = std::stoi(match[2].str());
+            std::sregex_iterator begin(masked.begin(), masked.end(), entryRegex);
+            std::sregex_iterator end;
+            for (auto it = begin; it != end; ++it) {
+                std::string name = (*it)[1].str();
+                if (name == "force_dword" || name == "FORCE_DWORD") continue;
+                if (seenNames.count(name)) continue;
+                seenNames.insert(name);
+                int id = 0;
+                try { id = std::stoi((*it)[2].str()); } catch (...) { continue; }
 
-                    BinaryEntry be;
-                    be.ID = id;
-                    be.CRC = CalculateCRC32_Fable(name);
-                    binEntries.push_back(be);
-                }
+                BinaryEntry be;
+                be.ID = id;
+                be.CRC = CalculateCRC32_Fable(name);
+                binEntries.push_back(be);
             }
 
             if (binEntries.empty()) {
@@ -177,10 +219,10 @@ public:
                 continue;
             }
 
-            std::filesystem::path outPath = std::filesystem::path(outputFolder) / target;
+            std::filesystem::path outPath = std::filesystem::path(outputFolder) / targetLower;
             outPath.replace_extension(".bin");
 
-            std::ofstream outFile(outPath, std::ios::binary);
+            std::ofstream outFile(outPath, std::ios::binary | std::ios::trunc);
             if (outFile.is_open()) {
                 int32_t count = (int32_t)binEntries.size();
                 outFile.write((char*)&count, 4);

@@ -493,8 +493,8 @@ private:
             for (int k = 0; k < 3; ++k) {
                 if ((size_t)k < orbitComp->OrbitsData.size()) {
                     const auto& orb = orbitComp->OrbitsData[k];
-                    state.OrbitAngles[k] = orb.RotateStart + RandFloat(-orb.RotateStartRandom, orb.RotateStartRandom);
-                    state.OrbitSpeedRand[k] = RandFloat(-orb.RotateSpeedRandom, orb.RotateSpeedRandom);
+                    state.OrbitAngles[k] = (orb.RotateStart + RandFloat(-orb.RotateStartRandom, orb.RotateStartRandom)) * XM_2PI;
+                    state.OrbitSpeedRand[k] = RandFloat(-orb.RotateSpeedRandom, orb.RotateSpeedRandom) * XM_2PI;
                 } else {
                     state.OrbitAngles[k] = 0.0f;
                     state.OrbitSpeedRand[k] = 0.0f;
@@ -524,7 +524,7 @@ private:
             const auto& orb = orbitComp->OrbitsData[k];
 
             if (advanceAngles) {
-                state.OrbitAngles[k] += (orb.RotateSpeed + state.OrbitSpeedRand[k]) * dt;
+                state.OrbitAngles[k] += (orb.RotateSpeed * XM_2PI + state.OrbitSpeedRand[k]) * dt;
             }
 
             float radius = orb.Radius;
@@ -552,8 +552,8 @@ private:
             float tx = -sinA;
             float ty = cosA * orb.SqueezeScale;
 
-            float cosS = std::cos(orb.SqueezeAngle);
-            float sinS = std::sin(orb.SqueezeAngle);
+            float cosS = std::cos(orb.SqueezeAngle * XM_2PI);
+            float sinS = std::sin(orb.SqueezeAngle * XM_2PI);
 
             float px = lx * cosS - ly * sinS;
             float py = lx * sinS + ly * cosS;
@@ -1542,15 +1542,15 @@ private:
 
             XMStoreFloat3(&target->Velocity, dirVec * speed);
 
-            // 2D Rotation & 3D Orientation setup from CPSCUpdateNormal
+            // 2D Rotation & 3D Orientation setup from CPSCUpdateNormal (FableWin angles are in TURNS: 0..1 = 0..2*PI!)
             if (updateComp) {
                 target->Angle = updateComp->UseRandomInitialRotation
                     ? RandFloat(0.0f, XM_2PI)
-                    : updateComp->InitialRotationX;
+                    : (updateComp->InitialRotationX * XM_2PI);
 
                 float minRot = (std::min)(updateComp->RotationMinAngleSpeed, updateComp->RotationMaxAngleSpeed);
                 float maxRot = (std::max)(updateComp->RotationMinAngleSpeed, updateComp->RotationMaxAngleSpeed);
-                target->AngleSpeed = RandFloat(minRot, maxRot);
+                target->AngleSpeed = RandFloat(minRot, maxRot) * XM_2PI;
 
                 float angleChangeRad = target->AngleSpeed * (1.0f / 30.0f);
                 target->AngleChange = (int8_t)std::clamp((int)(angleChangeRad * 63.5f), -128, 127);
@@ -1570,12 +1570,20 @@ private:
                 XMVECTOR dq = XMQuaternionRotationAxis(axisVec, angleChangeRad);
                 XMStoreFloat4(&target->OrientationChange, dq);
 
-                float rx = updateComp->UseRandomInitialRotation ? RandFloat(0.0f, XM_2PI) : updateComp->InitialRotationX;
-                float ry = updateComp->UseRandomInitialRotation ? RandFloat(0.0f, XM_2PI) : updateComp->InitialRotationY;
-                float rz = updateComp->UseRandomInitialRotation ? RandFloat(0.0f, XM_2PI) : updateComp->InitialRotationZ;
-                XMMATRIX rotMat = XMMatrixRotationX(rx) * XMMatrixRotationY(ry) * XMMatrixRotationZ(rz);
-                XMVECTOR initQ = XMQuaternionRotationMatrix(rotMat);
-                XMStoreFloat4(&target->Orientation, initQ);
+                if (updateComp->UseRandomInitialRotation) {
+                    XMFLOAT3 randAxis = RandUnitVector3();
+                    XMVECTOR initQ = XMQuaternionRotationAxis(XMLoadFloat3(&randAxis), target->Angle);
+                    XMStoreFloat4(&target->Orientation, initQ);
+                } else {
+                    float rx = updateComp->InitialRotationX * XM_2PI;
+                    float ry = updateComp->InitialRotationY * XM_2PI;
+                    float rz = updateComp->InitialRotationZ * XM_2PI;
+                    XMVECTOR qx = XMQuaternionRotationAxis(XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f), rx);
+                    XMVECTOR qy = XMQuaternionRotationAxis(XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f), ry);
+                    XMVECTOR qz = XMQuaternionRotationAxis(XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), rz);
+                    XMVECTOR initQ = XMQuaternionMultiply(XMQuaternionMultiply(qx, qy), qz);
+                    XMStoreFloat4(&target->Orientation, initQ);
+                }
             } else {
                 target->Angle = 0.0f;
                 target->AngleSpeed = 0.0f;

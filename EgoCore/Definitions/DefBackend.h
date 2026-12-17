@@ -158,6 +158,19 @@ static std::string CreateCommentMaskedString(const std::string& input) {
 
 inline void ScanSoundBanks() {
     g_AvailableSoundBanks.clear();
+
+    auto addUniqueBank = [&](const std::string& val) {
+        if (val.empty()) return;
+        std::string valLower = val;
+        std::transform(valLower.begin(), valLower.end(), valLower.begin(), ::tolower);
+        for (const auto& s : g_AvailableSoundBanks) {
+            std::string sLower = s;
+            std::transform(sLower.begin(), sLower.end(), sLower.begin(), ::tolower);
+            if (sLower == valLower) return;
+        }
+        g_AvailableSoundBanks.push_back(val);
+    };
+
     if (g_DefWorkspace.CategorizedDefs.count("SOUND_SETUP")) {
         const auto& entries = g_DefWorkspace.CategorizedDefs["SOUND_SETUP"];
         for (const auto& entry : entries) {
@@ -175,20 +188,42 @@ inline void ScanSoundBanks() {
                     auto end = std::sregex_iterator();
 
                     for (std::sregex_iterator i = begin; i != end; ++i) {
-                        std::smatch match = *i;
-                        std::string val = match[1].str();
-                        bool exists = false;
-                        for (const auto& s : g_AvailableSoundBanks) if (s == val) exists = true;
-                        if (!exists) g_AvailableSoundBanks.push_back(val);
+                        addUniqueBank((*i)[1].str());
                     }
                 }
                 break;
             }
         }
     }
+
+    // Also discover any .lut speech banks present on disk under Data\Lang\<Lang>\
+    // so all installed dialogue banks (including dialogue2.lut and scriptdialogue2.lut) are always available.
+    std::string root = !g_DefWorkspace.RootPath.empty() ? g_DefWorkspace.RootPath : g_AppConfig.GameRootPath;
+    if (!root.empty()) {
+        const char* langs[] = { "English", "French", "Italian", "Chinese", "German", "Korean", "Japanese", "Spanish" };
+        for (const char* l : langs) {
+            std::string langDir = root + "\\Data\\Lang\\" + std::string(l);
+            if (!fs::exists(langDir)) continue;
+            try {
+                for (const auto& f : fs::directory_iterator(langDir)) {
+                    if (!f.is_regular_file()) continue;
+                    std::string ext = f.path().extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                    if (ext == ".lut") {
+                        addUniqueBank(f.path().filename().string());
+                    }
+                }
+            }
+            catch (...) {}
+            break;
+        }
+    }
+
     if (g_AvailableSoundBanks.empty()) {
         g_AvailableSoundBanks.push_back("dialogue.lut");
+        g_AvailableSoundBanks.push_back("dialogue2.lut");
         g_AvailableSoundBanks.push_back("scriptdialogue.lut");
+        g_AvailableSoundBanks.push_back("scriptdialogue2.lut");
     }
 }
 
@@ -693,13 +728,6 @@ inline bool ReplaceAndSaveEnum(const std::string& enumName, const std::string& n
 
     EnumEntry& entry = g_DefWorkspace.AllEnums[idx];
 
-    // Ensure .tmp backup exists before modifying
-    std::string tmpPath = entry.FilePath + ".tmp";
-    if (!fs::exists(tmpPath)) {
-        std::error_code ec;
-        fs::copy_file(entry.FilePath, tmpPath, ec);
-    }
-
     std::string newContent = "enum " + enumName + "\n{\n" + newBody + "};";
 
     std::ifstream inFile(entry.FilePath, std::ios::binary);
@@ -707,31 +735,106 @@ inline bool ReplaceAndSaveEnum(const std::string& enumName, const std::string& n
     std::string fileContent((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
     inFile.close();
 
-    if (fileContent.size() < entry.EndOffset) return false;
+    size_t startOff = entry.StartOffset;
+    size_t endOff = entry.EndOffset;
+    if (fileContent.size() < endOff || startOff >= endOff) {
+        std::string masked = CreateCommentMaskedString(fileContent);
+        std::regex re("enum\\s+" + entry.Name + "\\s*\\{[\\s\\S]*?\\};");
+        std::smatch m;
+        if (!std::regex_search(masked, m, re)) return false;
+        startOff = (size_t)m.position(0);
+        endOff = startOff + (size_t)m.length(0);
+        entry.StartOffset = startOff;
+        entry.EndOffset = endOff;
+    }
 
-    std::string pre = fileContent.substr(0, entry.StartOffset);
-    std::string post = fileContent.substr(entry.EndOffset);
+    std::string pre = fileContent.substr(0, startOff);
+    std::string post = fileContent.substr(endOff);
     std::string finalContent = pre + newContent + post;
 
-    std::ofstream outFile(entry.FilePath, std::ios::binary);
+    std::ofstream outFile(entry.FilePath, std::ios::binary | std::ios::trunc);
     if (!outFile.is_open()) return false;
     outFile << finalContent;
     outFile.close();
 
-    long long sizeDiff = (long long)newContent.size() - (long long)(entry.EndOffset - entry.StartOffset);
+    long long sizeDiff = (long long)newContent.size() - (long long)(endOff - startOff);
 
     for (auto& other : g_DefWorkspace.AllEnums) {
-        if (other.FilePath == entry.FilePath && other.StartOffset > entry.StartOffset) {
+        if (other.FilePath == entry.FilePath && other.StartOffset > startOff) {
             other.StartOffset += sizeDiff;
             other.EndOffset += sizeDiff;
         }
     }
-    entry.EndOffset += sizeDiff;
+    entry.EndOffset = startOff + newContent.size();
     entry.FullContent = newContent;
 
     if (g_DefWorkspace.ShowDefsMode == false && g_DefWorkspace.SelectedEnumIndex == idx) {
         g_DefWorkspace.Editor.SetText(newContent);
         g_DefWorkspace.OriginalContent = newContent;
+        g_DefWorkspace.SavedUndoIndex = g_DefWorkspace.Editor.GetUndoIndex();
+    }
+    return true;
+}
+
+inline bool SaveEnumEntryToDisk(int idx) {
+    if (idx < 0 || idx >= (int)g_DefWorkspace.AllEnums.size()) return false;
+    EnumEntry& entry = g_DefWorkspace.AllEnums[idx];
+
+    std::ifstream inFile(entry.FilePath, std::ios::binary);
+    if (!inFile.is_open()) {
+        std::ofstream outFile(entry.FilePath, std::ios::binary | std::ios::trunc);
+        if (!outFile.is_open()) return false;
+        outFile << entry.FullContent;
+        outFile.close();
+        entry.StartOffset = 0;
+        entry.EndOffset = entry.FullContent.size();
+        return true;
+    }
+    std::string fileContent((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
+    inFile.close();
+
+    size_t startOff = entry.StartOffset;
+    size_t endOff = entry.EndOffset;
+    if (fileContent.size() < endOff || startOff >= endOff) {
+        std::string masked = CreateCommentMaskedString(fileContent);
+        std::regex re("enum\\s+" + entry.Name + "\\s*\\{[\\s\\S]*?\\};");
+        std::smatch m;
+        if (!std::regex_search(masked, m, re)) {
+            std::ofstream outFile(entry.FilePath, std::ios::binary | std::ios::trunc);
+            if (!outFile.is_open()) return false;
+            outFile << entry.FullContent;
+            outFile.close();
+            entry.StartOffset = 0;
+            entry.EndOffset = entry.FullContent.size();
+            return true;
+        }
+        startOff = (size_t)m.position(0);
+        endOff = startOff + (size_t)m.length(0);
+        entry.StartOffset = startOff;
+        entry.EndOffset = endOff;
+    }
+
+    std::string pre = fileContent.substr(0, startOff);
+    std::string post = fileContent.substr(endOff);
+    std::string finalContent = pre + entry.FullContent + post;
+
+    std::ofstream outFile(entry.FilePath, std::ios::binary | std::ios::trunc);
+    if (!outFile.is_open()) return false;
+    outFile << finalContent;
+    outFile.close();
+
+    long long sizeDiff = (long long)entry.FullContent.size() - (long long)(endOff - startOff);
+    for (auto& other : g_DefWorkspace.AllEnums) {
+        if (other.FilePath == entry.FilePath && other.StartOffset > startOff) {
+            other.StartOffset += sizeDiff;
+            other.EndOffset += sizeDiff;
+        }
+    }
+    entry.EndOffset = startOff + entry.FullContent.size();
+
+    if (g_DefWorkspace.ShowDefsMode == false && g_DefWorkspace.SelectedEnumIndex == idx) {
+        g_DefWorkspace.Editor.SetText(entry.FullContent);
+        g_DefWorkspace.OriginalContent = entry.FullContent;
         g_DefWorkspace.SavedUndoIndex = g_DefWorkspace.Editor.GetUndoIndex();
     }
     return true;

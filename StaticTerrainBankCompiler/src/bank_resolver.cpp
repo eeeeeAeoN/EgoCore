@@ -39,7 +39,9 @@ static bool parseBigBankEntries(const std::string& path,
                                 std::unordered_map<uint32_t, MeshBounds>* outBoundsById = nullptr,
                                 std::unordered_map<std::string, MeshBounds>* outBoundsByName = nullptr,
                                 std::unordered_map<uint32_t, TextureBankEntry>* outTexById = nullptr,
-                                std::unordered_map<std::string, TextureBankEntry>* outTexByName = nullptr) {
+                                std::unordered_map<std::string, TextureBankEntry>* outTexByName = nullptr,
+                                std::unordered_map<uint32_t, MeshBankEntry>* outMeshById = nullptr,
+                                std::unordered_map<std::string, MeshBankEntry>* outMeshByName = nullptr) {
     std::ifstream file(path, std::ios::binary);
     if (!file.is_open()) return false;
 
@@ -115,19 +117,60 @@ static bool parseBigBankEntries(const std::string& path,
         uint32_t infoSize = 0;
         file.read(reinterpret_cast<char*>(&infoSize), 4);
         if (outBoundsById && infoSize >= 44) {
-            int32_t phys = 0;
+            std::vector<uint8_t> infoData(infoSize);
+            file.read(reinterpret_cast<char*>(infoData.data()), infoSize);
+
             MeshBounds mb;
-            file.read(reinterpret_cast<char*>(&phys), 4);
-            file.read(reinterpret_cast<char*>(mb.sphereCenter), 12);
-            file.read(reinterpret_cast<char*>(&mb.sphereRadius), 4);
-            file.read(reinterpret_cast<char*>(mb.boxMin), 12);
-            file.read(reinterpret_cast<char*>(mb.boxMax), 12);
+            std::memcpy(mb.sphereCenter, infoData.data() + 4, 12);
+            std::memcpy(&mb.sphereRadius, infoData.data() + 16, 4);
+            std::memcpy(mb.boxMin, infoData.data() + 20, 12);
+            std::memcpy(mb.boxMax, infoData.data() + 32, 12);
             (*outBoundsById)[id] = mb;
             if (outBoundsByName && !name.empty()) {
                 (*outBoundsByName)[name] = mb;
             }
-            if (infoSize > 44) {
-                file.seekg(infoSize - 44, std::ios::cur);
+
+            if (outMeshById) {
+                MeshBankEntry me;
+                me.id = id;
+                me.type = type;
+                me.offset = offset;
+                me.size = size;
+
+                size_t cur = 44;
+                if (cur + 4 <= infoData.size()) {
+                    uint32_t lodCount = 0;
+                    std::memcpy(&lodCount, infoData.data() + cur, 4);
+                    cur += 4;
+                    if (lodCount > 0 && lodCount <= 8 && cur + lodCount * 4 <= infoData.size()) {
+                        me.lodSizes.resize(lodCount);
+                        std::memcpy(me.lodSizes.data(), infoData.data() + cur, lodCount * 4);
+                        cur += lodCount * 4;
+                        if (cur + 4 <= infoData.size()) cur += 4; // SafeBoundingRadius
+                        if (lodCount > 1 && cur + (lodCount - 1) * 4 <= infoData.size()) {
+                            me.lodErrors.resize(lodCount - 1);
+                            std::memcpy(me.lodErrors.data(), infoData.data() + cur, (lodCount - 1) * 4);
+                        }
+                    }
+                }
+
+                (*outMeshById)[id] = me;
+                if (outMeshByName && !name.empty()) {
+                    (*outMeshByName)[name] = me;
+                }
+            }
+        } else if (outMeshById) {
+            MeshBankEntry me;
+            me.id = id;
+            me.type = type;
+            me.offset = offset;
+            me.size = size;
+            (*outMeshById)[id] = me;
+            if (outMeshByName && !name.empty()) {
+                (*outMeshByName)[name] = me;
+            }
+            if (infoSize > 0) {
+                file.seekg(infoSize, std::ios::cur);
             }
         } else if (outTexById && infoSize >= 28) {
             std::vector<uint8_t> infoData(infoSize);
@@ -135,13 +178,21 @@ static bool parseBigBankEntries(const std::string& path,
             uint16_t w = 0, h = 0;
             std::memcpy(&w, infoData.data(), 2);
             std::memcpy(&h, infoData.data() + 2, 2);
-            uint16_t frameW = 0, frameH = 0;
+            uint16_t frameW = 0, frameH = 0, frameCount = 1;
             std::memcpy(&frameW, infoData.data() + 6, 2);
             std::memcpy(&frameH, infoData.data() + 8, 2);
+            std::memcpy(&frameCount, infoData.data() + 10, 2);
+            if (frameCount == 0) frameCount = 1;
             if (w == 0) w = frameW;
             if (h == 0) h = frameH;
+            if (frameW == 0) frameW = w;
+            if (frameH == 0) frameH = h;
 
             uint8_t transparencyType = infoData[16];
+            uint8_t flags = infoData[18];
+            uint32_t frameDataSize = 0;
+            std::memcpy(&frameDataSize, infoData.data() + 20, 4);
+            uint8_t pfiType = (infoSize >= 34) ? infoData[28] : 0;
             uint8_t colourDepth = (infoSize >= 34) ? infoData[29] : 0;
             bool isBump = (type == 0x2 || type == 0x3);
 
@@ -149,11 +200,17 @@ static bool parseBigBankEntries(const std::string& path,
             if (colourDepth == 32) {
                 fmt = TextureFormat::ARGB8888;
             } else if (isBump) {
-                if (transparencyType == 0 || transparencyType == 2) {
-                    fmt = TextureFormat::NormalMap_DXT1;
-                } else {
+                if (pfiType == 2 || pfiType == 5 || (transparencyType != 0 && transparencyType != 2)) {
                     fmt = TextureFormat::NormalMap_DXT5;
+                } else {
+                    fmt = TextureFormat::NormalMap_DXT1;
                 }
+            } else if (pfiType == 2) {
+                fmt = TextureFormat::DXT3;
+            } else if (pfiType == 5) {
+                fmt = TextureFormat::DXT5;
+            } else if (pfiType == 3) {
+                fmt = TextureFormat::DXT1;
             } else {
                 switch (transparencyType) {
                 case 0: fmt = TextureFormat::DXT1; break;
@@ -172,7 +229,13 @@ static bool parseBigBankEntries(const std::string& path,
             te.size = size;
             te.width = w;
             te.height = h;
+            te.frameWidth = frameW;
+            te.frameHeight = frameH;
+            te.frameCount = frameCount;
+            te.flags = flags;
+            te.frameDataSize = frameDataSize;
             te.format = static_cast<uint32_t>(fmt);
+            std::memcpy(&te.mipSize0, infoData.data() + 24, 4);
             te.transparencyType = transparencyType;
             te.colourDepth = colourDepth;
 
@@ -208,12 +271,115 @@ bool BankResolver::loadTextureBank(const std::string& path) {
 
 
 bool BankResolver::loadMeshBank(const std::string& path) {
+    m_meshBankPath = path;
+    if (m_meshBankFile.is_open()) m_meshBankFile.close();
+    m_meshBankFile.open(m_meshBankPath, std::ios::binary);
     std::vector<std::string> subBanks = {"MBANK_ALLMESHES"};
-    bool ok = parseBigBankEntries(path, subBanks, m_meshIds, &m_meshBounds, &m_meshBoundsByName);
+    bool ok = parseBigBankEntries(path, subBanks, m_meshIds, &m_meshBounds, &m_meshBoundsByName, nullptr, nullptr, &m_meshBankEntries, &m_meshBankEntriesByName);
     if (ok) {
         std::cout << "Loaded " << m_meshIds.size() << " meshes (" << m_meshBounds.size() << " bounds) from: " << path << "\n";
     }
     return ok;
+}
+
+bool BankResolver::getRawMeshDataLOD(uint32_t id, uint32_t lodIndex, std::vector<uint8_t>& outRaw, uint32_t& outType) const {
+    if (id == 0) return false;
+    std::unique_lock<std::shared_mutex> writeLock(m_decodeMutex);
+
+    auto eit = m_meshBankEntries.find(id);
+    if (eit == m_meshBankEntries.end()) return false;
+    const auto& entry = eit->second;
+    if (entry.size == 0) return false;
+
+    uint32_t readOff = entry.offset;
+    uint32_t readSz = entry.size;
+    if (!entry.lodSizes.empty()) {
+        if (lodIndex >= entry.lodSizes.size()) return false;
+        uint64_t subOff = 0;
+        for (uint32_t k = 0; k < lodIndex; ++k) subOff += entry.lodSizes[k];
+        uint32_t subSz = entry.lodSizes[lodIndex];
+        if (subSz == 0 || subOff + subSz > entry.size) {
+            if (lodIndex > 0) return false;
+        } else {
+            readOff = entry.offset + static_cast<uint32_t>(subOff);
+            readSz = subSz;
+        }
+    } else if (lodIndex > 0) {
+        return false;
+    }
+
+    if (!m_meshBankFile.is_open()) {
+        if (!m_meshBankPath.empty()) {
+            m_meshBankFile.open(m_meshBankPath, std::ios::binary);
+        }
+        if (!m_meshBankFile.is_open()) return false;
+    }
+
+    m_meshBankFile.seekg(readOff, std::ios::beg);
+    outRaw.resize(readSz);
+    m_meshBankFile.read(reinterpret_cast<char*>(outRaw.data()), readSz);
+    if (!m_meshBankFile) {
+        m_meshBankFile.clear();
+        outRaw.clear();
+        return false;
+    }
+    outType = entry.type;
+    return true;
+}
+
+bool BankResolver::getRawMeshDataLOD(const std::string& name, uint32_t lodIndex, std::vector<uint8_t>& outRaw, uint32_t& outType) const {
+    if (name.empty()) return false;
+    auto nit = m_meshBankEntriesByName.find(name);
+    if (nit != m_meshBankEntriesByName.end()) {
+        return getRawMeshDataLOD(nit->second.id, lodIndex, outRaw, outType);
+    }
+    uint32_t id = getMeshId(name);
+    if (id != 0) {
+        return getRawMeshDataLOD(id, lodIndex, outRaw, outType);
+    }
+    return false;
+}
+
+bool BankResolver::getRawMeshData(uint32_t id, std::vector<uint8_t>& outRaw, uint32_t& outType) const {
+    return getRawMeshDataLOD(id, 0, outRaw, outType);
+}
+
+bool BankResolver::getRawMeshData(const std::string& name, std::vector<uint8_t>& outRaw, uint32_t& outType) const {
+    return getRawMeshDataLOD(name, 0, outRaw, outType);
+}
+
+uint32_t BankResolver::getMeshLODCount(uint32_t id) const {
+    auto eit = m_meshBankEntries.find(id);
+    if (eit == m_meshBankEntries.end()) return 0;
+    return eit->second.lodSizes.empty() ? 1u : static_cast<uint32_t>(eit->second.lodSizes.size());
+}
+
+uint32_t BankResolver::getMeshLODCount(const std::string& name) const {
+    if (name.empty()) return 0;
+    auto nit = m_meshBankEntriesByName.find(name);
+    if (nit != m_meshBankEntriesByName.end()) {
+        return nit->second.lodSizes.empty() ? 1u : static_cast<uint32_t>(nit->second.lodSizes.size());
+    }
+    uint32_t id = getMeshId(name);
+    return id != 0 ? getMeshLODCount(id) : 0;
+}
+
+bool BankResolver::getMeshLODErrors(uint32_t id, std::vector<float>& outErrors) const {
+    auto eit = m_meshBankEntries.find(id);
+    if (eit == m_meshBankEntries.end()) return false;
+    outErrors = eit->second.lodErrors;
+    return true;
+}
+
+bool BankResolver::getMeshLODErrors(const std::string& name, std::vector<float>& outErrors) const {
+    if (name.empty()) return false;
+    auto nit = m_meshBankEntriesByName.find(name);
+    if (nit != m_meshBankEntriesByName.end()) {
+        outErrors = nit->second.lodErrors;
+        return true;
+    }
+    uint32_t id = getMeshId(name);
+    return id != 0 ? getMeshLODErrors(id, outErrors) : false;
 }
 
 static bool parseEnumHeader(const std::string& path, std::unordered_map<std::string, uint32_t>& outMap) {
@@ -298,6 +464,151 @@ void BankResolver::setTextureId(const std::string& name, uint32_t id) {
 
 void BankResolver::setMeshId(const std::string& name, uint32_t id) {
     m_meshIds[name] = id;
+}
+
+bool BankResolver::getTextureEntryInfo(uint32_t id, TextureBankEntry& outEntry) const {
+    auto it = m_textureBankEntries.find(id);
+    if (it == m_textureBankEntries.end()) return false;
+    outEntry = it->second;
+    return true;
+}
+
+bool BankResolver::getRawTextureFullBlob(uint32_t id, std::vector<uint8_t>& outRaw) const {
+    if (id == 0) return false;
+    std::unique_lock<std::shared_mutex> writeLock(m_decodeMutex);
+    auto it = m_textureBankEntries.find(id);
+    if (it == m_textureBankEntries.end() || it->second.size == 0) return false;
+    if (!m_textureBankFile.is_open()) {
+        if (!m_textureBankPath.empty()) m_textureBankFile.open(m_textureBankPath, std::ios::binary);
+        if (!m_textureBankFile.is_open()) return false;
+    }
+    m_textureBankFile.seekg(it->second.offset, std::ios::beg);
+    outRaw.resize(it->second.size);
+    m_textureBankFile.read(reinterpret_cast<char*>(outRaw.data()), it->second.size);
+    if (!m_textureBankFile) {
+        m_textureBankFile.clear();
+        outRaw.clear();
+        return false;
+    }
+    return true;
+}
+
+bool BankResolver::getRawTextureData(uint32_t id, uint16_t& outW, uint16_t& outH, TextureFormat& outFmt, std::vector<uint8_t>& outRaw) const {
+    if (id == 0) return false;
+    std::unique_lock<std::shared_mutex> writeLock(m_decodeMutex);
+
+    auto eit = m_textureBankEntries.find(id);
+    if (eit == m_textureBankEntries.end()) return false;
+    const auto& entry = eit->second;
+    if (entry.size == 0) return false;
+
+    if (!m_textureBankFile.is_open()) {
+        if (!m_textureBankPath.empty()) {
+            m_textureBankFile.open(m_textureBankPath, std::ios::binary);
+        }
+        if (!m_textureBankFile.is_open()) return false;
+    }
+
+    m_textureBankFile.seekg(entry.offset, std::ios::beg);
+    std::vector<uint8_t> payload(entry.size);
+    m_textureBankFile.read(reinterpret_cast<char*>(payload.data()), entry.size);
+
+    uint16_t w = entry.width > 0 ? entry.width : 512;
+    uint16_t h = entry.height > 0 ? entry.height : 512;
+    TextureFormat fmt = static_cast<TextureFormat>(entry.format);
+    size_t expectedLen = 0;
+    if (fmt == TextureFormat::ARGB8888) {
+        expectedLen = static_cast<size_t>(w) * h * 4;
+    } else if (fmt == TextureFormat::DXT3 || fmt == TextureFormat::DXT5 || fmt == TextureFormat::NormalMap_DXT5) {
+        size_t blocksX = (w + 3) / 4;
+        size_t blocksY = (h + 3) / 4;
+        expectedLen = blocksX * blocksY * 16;
+    } else {
+        size_t blocksX = (w + 3) / 4;
+        size_t blocksY = (h + 3) / 4;
+        expectedLen = blocksX * blocksY * 8;
+    }
+    if (expectedLen == 0) return false;
+
+    bool dataReady = false;
+
+    if (entry.mipSize0 == 0) {
+        if (payload.size() >= expectedLen) {
+            outRaw.resize(expectedLen);
+            std::memcpy(outRaw.data(), payload.data(), expectedLen);
+            dataReady = true;
+        }
+    } else {
+        outRaw.assign(expectedLen + 65536, 0);
+        size_t cursor = 0;
+        size_t bytesDecompressed = 0;
+        size_t lzoTarget = (expectedLen > 3) ? (expectedLen - 3) : 0;
+
+        while (bytesDecompressed < lzoTarget && cursor + 2 <= payload.size()) {
+            uint16_t comp16 = 0;
+            std::memcpy(&comp16, payload.data() + cursor, 2);
+            cursor += 2;
+
+            uint32_t compSize = comp16;
+            if (compSize == 0xFFFF) {
+                if (cursor + 4 > payload.size()) break;
+                std::memcpy(&compSize, payload.data() + cursor, 4);
+                cursor += 4;
+            }
+
+            if (compSize == 0) {
+                size_t remaining = lzoTarget - bytesDecompressed;
+                size_t toCopy = (std::min)(remaining, payload.size() - cursor);
+                if (toCopy == 0) break;
+                std::memcpy(outRaw.data() + bytesDecompressed, payload.data() + cursor, toCopy);
+                cursor += toCopy;
+                bytesDecompressed += toCopy;
+            } else {
+                if (cursor + compSize > payload.size()) break;
+                size_t outLen = outRaw.size() - bytesDecompressed;
+                auto st = albion::lzo1x::decompress(
+                    payload.data() + cursor, compSize,
+                    outRaw.data() + bytesDecompressed, &outLen);
+                cursor += compSize;
+                bytesDecompressed += outLen;
+                if ((st != albion::lzo1x::Status::Ok && st != albion::lzo1x::Status::InputNotConsumed) || outLen == 0) {
+                    break;
+                }
+            }
+        }
+
+        if (cursor + 3 <= payload.size() && expectedLen >= 3) {
+            std::memcpy(outRaw.data() + expectedLen - 3, payload.data() + cursor, 3);
+        }
+
+        if (bytesDecompressed > 0 || expectedLen <= 3) {
+            outRaw.resize(expectedLen);
+            dataReady = true;
+        }
+    }
+
+    if (!dataReady) {
+        outRaw.clear();
+        return false;
+    }
+
+    outW = w;
+    outH = h;
+    outFmt = fmt;
+    return true;
+}
+
+bool BankResolver::getRawTextureData(const std::string& name, uint16_t& outW, uint16_t& outH, TextureFormat& outFmt, std::vector<uint8_t>& outRaw) const {
+    if (name.empty()) return false;
+    auto nit = m_textureBankEntriesByName.find(name);
+    if (nit != m_textureBankEntriesByName.end()) {
+        return getRawTextureData(nit->second.id, outW, outH, outFmt, outRaw);
+    }
+    uint32_t id = getTextureId(name);
+    if (id != 0) {
+        return getRawTextureData(id, outW, outH, outFmt, outRaw);
+    }
+    return false;
 }
 
 const DecodedTexture* BankResolver::getDecodedTexture(uint32_t id) const {
@@ -539,8 +850,12 @@ void BankResolver::clear() {
     m_textureBankPath.clear();
     m_textureBankEntries.clear();
     m_textureBankEntriesByName.clear();
+    m_meshBankPath.clear();
+    m_meshBankEntries.clear();
+    m_meshBankEntriesByName.clear();
     m_decodedTextures.clear();
     if (m_textureBankFile.is_open()) m_textureBankFile.close();
+    if (m_meshBankFile.is_open()) m_meshBankFile.close();
 }
 
 

@@ -1101,6 +1101,176 @@ static bool s_ShowModPackagePopup = false;
 static std::string s_ModPackagePopupMsg = "";
 static std::string s_LastExportedModPath = "";
 
+inline void StagePackageEntryUnique(
+    uint32_t id, const std::string& name, int32_t type, EBankType bType,
+    const std::string& bName, const std::string& sbName, const std::string& fullPath)
+{
+    for (const auto& existing : g_ModPackageEntries) {
+        if (existing.Category == EModAssetCategory::BankEntry &&
+            existing.EntryID == id && existing.BankName == bName && existing.SubBankName == sbName) {
+            return;
+        }
+    }
+    StagedModPackageEntry staged;
+    staged.Category = EModAssetCategory::BankEntry;
+    staged.EntryID = id;
+    staged.EntryName = name;
+    staged.EntryType = type;
+    staged.BankType = bType;
+    staged.BankName = bName;
+    staged.SubBankName = sbName;
+    staged.SourceFullPath = fullPath;
+    staged.TypeName = GetEntryTypeName(bType, type, bName);
+    g_ModPackageEntries.push_back(staged);
+}
+
+// Unified Text -> Audio (.lut) -> LipSync (dialogue.big) cascade helper used by
+// Drag-and-Drop, Auto-Add Changed, and Auto-Add Marked.
+inline void StageLinkedMediaCascadeForTextEntry(const StagedModPackageEntry& textEntry) {
+    if (textEntry.Category != EModAssetCategory::BankEntry || textEntry.BankType != EBankType::Text || textEntry.EntryType != 0) {
+        return;
+    }
+
+    if (g_DefWorkspace.AllEnums.empty() && !g_AppConfig.GameRootPath.empty()) {
+        LoadHeadersFromDir(g_AppConfig.GameRootPath);
+    }
+
+    // Locate text.big in g_OpenBanks (load if missing) and extract SpeechBank + Identifier
+    auto loadMissingLangBank = [&](const std::string& bNameLower) {
+        for (auto& b : g_OpenBanks) {
+            std::string lowerB = b.FileName;
+            std::transform(lowerB.begin(), lowerB.end(), lowerB.begin(), ::tolower);
+            if (lowerB == bNameLower) return;
+        }
+        const char* langs[] = { "English", "French", "Italian", "Chinese", "German", "Korean", "Japanese", "Spanish" };
+        for (const char* l : langs) {
+            std::string p = g_AppConfig.GameRootPath + "\\Data\\Lang\\" + std::string(l) + "\\" + bNameLower;
+            if (fs::exists(p)) { LoadBank(p); return; }
+        }
+    };
+
+    loadMissingLangBank("text.big");
+
+    std::string speechBank;
+    std::string identifier = textEntry.EntryName;
+
+    for (auto& tb : g_OpenBanks) {
+        if (tb.Type != EBankType::Text) continue;
+        int eIdx = -1;
+        for (int i = 0; i < (int)tb.Entries.size(); ++i) {
+            if (tb.Entries[i].ID == textEntry.EntryID || tb.Entries[i].Name == textEntry.EntryName) {
+                eIdx = i;
+                if (tb.Entries[i].ID == textEntry.EntryID) break;
+            }
+        }
+        if (eIdx != -1) {
+            if (tb.StagedEntries.count(eIdx) && tb.StagedEntries[eIdx].Text) {
+                speechBank = tb.StagedEntries[eIdx].Text->SpeechBank;
+                if (!tb.StagedEntries[eIdx].Text->Identifier.empty()) identifier = tb.StagedEntries[eIdx].Text->Identifier;
+            }
+            else if (tb.ModifiedEntryData.count(eIdx)) {
+                CTextParser p;
+                if (p.Parse(tb.ModifiedEntryData[eIdx], 0)) {
+                    speechBank = p.TextData.SpeechBank;
+                    if (!p.TextData.Identifier.empty()) identifier = p.TextData.Identifier;
+                }
+            }
+            else if (tb.Stream && tb.Stream->is_open() && tb.Entries[eIdx].Size > 0) {
+                tb.Stream->clear();
+                tb.Stream->seekg(tb.Entries[eIdx].Offset, std::ios::beg);
+                std::vector<uint8_t> buf(tb.Entries[eIdx].Size);
+                tb.Stream->read((char*)buf.data(), tb.Entries[eIdx].Size);
+                CTextParser p;
+                if (p.Parse(buf, 0)) {
+                    speechBank = p.TextData.SpeechBank;
+                    if (!p.TextData.Identifier.empty()) identifier = p.TextData.Identifier;
+                }
+            }
+        }
+        break;
+    }
+
+    if (speechBank.empty() || identifier.empty()) return;
+
+    std::string sbStem = speechBank;
+    size_t dotPos = sbStem.find_last_of('.');
+    if (dotPos != std::string::npos) sbStem = sbStem.substr(0, dotPos);
+    std::transform(sbStem.begin(), sbStem.end(), sbStem.begin(), ::tolower);
+
+    std::string targetHeader;
+    std::string targetLutName;
+    std::string targetSubBankSuffix;
+    if (sbStem == "dialogue")             { targetHeader = "dialoguesnds.h";       targetLutName = "dialogue.lut";       targetSubBankSuffix = "_MAIN"; }
+    else if (sbStem == "dialogue2")       { targetHeader = "dialoguesnds2.h";      targetLutName = "dialogue2.lut";      targetSubBankSuffix = "_MAIN_2"; }
+    else if (sbStem == "scriptdialogue")  { targetHeader = "scriptdialoguesnds.h"; targetLutName = "scriptdialogue.lut"; targetSubBankSuffix = "_SCRIPT"; }
+    else if (sbStem == "scriptdialogue2") { targetHeader = "scriptdialoguesnds2.h";targetLutName = "scriptdialogue2.lut";targetSubBankSuffix = "_SCRIPT_2"; }
+    if (targetHeader.empty()) return;
+
+    int hIdx = FindHeaderIndex(targetHeader);
+    if (hIdx == -1) return;
+
+    uint32_t targetAudioID = 0;
+    std::string matchedSymbol;
+    {
+        std::string patternStr = "\\b((?:SND_|TEXT_SND_)" + EscapeRegexLiteral(identifier) + ")\\s*=\\s*(\\d+)";
+        std::regex idRegex(patternStr, std::regex::icase);
+        std::smatch match;
+        if (std::regex_search(g_DefWorkspace.AllEnums[hIdx].FullContent, match, idRegex) && match.size() >= 3) {
+            matchedSymbol = match[1].str();
+            std::transform(matchedSymbol.begin(), matchedSymbol.end(), matchedSymbol.begin(), ::toupper);
+            try { targetAudioID = (uint32_t)std::stoul(match[2].str()); } catch (...) { targetAudioID = 0; }
+        }
+    }
+    if (targetAudioID == 0) return;
+
+    loadMissingLangBank(targetLutName);
+    loadMissingLangBank("dialogue.big");
+
+    for (auto& openBank : g_OpenBanks) {
+        if (openBank.Type == EBankType::Audio) {
+            std::string lowerB = openBank.FileName;
+            std::transform(lowerB.begin(), lowerB.end(), lowerB.begin(), ::tolower);
+            if (lowerB == targetLutName) {
+                for (auto& depEntry : openBank.Entries) {
+                    if (depEntry.ID == targetAudioID) {
+                        std::string lutStageName = matchedSymbol;
+                        if (lutStageName.empty() && !depEntry.FriendlyName.empty() && depEntry.FriendlyName.rfind("Sound ID ", 0) != 0) {
+                            lutStageName = depEntry.FriendlyName;
+                        }
+                        StagePackageEntryUnique(depEntry.ID, lutStageName, depEntry.Type, openBank.Type, openBank.FileName, "N/A", openBank.FullPath);
+                        break;
+                    }
+                }
+            }
+        }
+        else if (openBank.Type == EBankType::Dialogue) {
+            int targetSbIdx = -1;
+            for (int s = 0; s < (int)openBank.SubBanks.size(); ++s) {
+                std::string upperSub = openBank.SubBanks[s].Name;
+                std::transform(upperSub.begin(), upperSub.end(), upperSub.begin(), ::toupper);
+                if (upperSub.size() >= targetSubBankSuffix.size() &&
+                    upperSub.compare(upperSub.size() - targetSubBankSuffix.size(), targetSubBankSuffix.size(), targetSubBankSuffix) == 0) {
+                    targetSbIdx = s;
+                    break;
+                }
+            }
+
+            if (targetSbIdx != -1) {
+                if (openBank.ActiveSubBankIndex != targetSbIdx) {
+                    LoadSubBankEntries(&openBank, targetSbIdx);
+                }
+                std::string depSubBank = openBank.SubBanks[openBank.ActiveSubBankIndex].Name;
+                for (auto& depEntry : openBank.Entries) {
+                    if (depEntry.ID == targetAudioID) {
+                        StagePackageEntryUnique(depEntry.ID, depEntry.Name, depEntry.Type, openBank.Type, openBank.FileName, depSubBank, openBank.FullPath);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 inline void DrawModPackageWindow() {
     if (!g_ShowModPackageWindow) return;
 
@@ -1165,39 +1335,40 @@ inline void DrawModPackageWindow() {
         float btnW = (ImGui::GetContentRegionAvail().x - 10.0f) * 0.5f;
 
         if (ImGui::Button(changedLabel, ImVec2(btnW, 28))) {
+            std::vector<StagedModPackageEntry> addedTextEntries;
             for (const auto& bank : g_OpenBanks) {
                 for (int i = 0; i < (int)bank.Entries.size(); ++i) {
                     if (bank.StagedEntries.count(i) || bank.ModifiedEntryData.count(i)) {
-
                         std::string currentSubBank = (bank.ActiveSubBankIndex >= 0 && bank.ActiveSubBankIndex < bank.SubBanks.size()) ? bank.SubBanks[bank.ActiveSubBankIndex].Name : std::string("N/A");
-
-                        bool exists = false;
-                        for (const auto& existing : g_ModPackageEntries) {
-                            if (existing.EntryID == bank.Entries[i].ID && existing.BankName == bank.FileName && existing.SubBankName == currentSubBank) {
-                                exists = true; break;
-                            }
+                        std::string primaryName = bank.Entries[i].Name;
+                        if (bank.Type == EBankType::Audio && !bank.Entries[i].FriendlyName.empty() && bank.Entries[i].FriendlyName.rfind("Sound ID ", 0) != 0) {
+                            primaryName = bank.Entries[i].FriendlyName;
                         }
-                        if (!exists) {
-                            StagedModPackageEntry staged;
-                            staged.Category = EModAssetCategory::BankEntry;
-                            staged.EntryID = bank.Entries[i].ID;
-                            staged.EntryName = bank.Entries[i].Name;
-                            staged.EntryType = bank.Entries[i].Type;
-                            staged.TypeName = GetEntryTypeName(bank.Type, bank.Entries[i].Type, bank.FileName);
-                            staged.BankName = bank.FileName;
-                            staged.SourceFullPath = bank.FullPath;
-                            staged.SubBankName = (bank.ActiveSubBankIndex >= 0 && bank.ActiveSubBankIndex < bank.SubBanks.size()) ? bank.SubBanks[bank.ActiveSubBankIndex].Name : std::string("N/A");
-
-                            g_ModPackageEntries.push_back(staged);
+                        StagePackageEntryUnique(bank.Entries[i].ID, primaryName, bank.Entries[i].Type, bank.Type, bank.FileName, currentSubBank, bank.FullPath);
+                        if (bank.Type == EBankType::Text && bank.Entries[i].Type == 0) {
+                            StagedModPackageEntry te;
+                            te.Category = EModAssetCategory::BankEntry;
+                            te.EntryID = bank.Entries[i].ID;
+                            te.EntryName = bank.Entries[i].Name;
+                            te.EntryType = bank.Entries[i].Type;
+                            te.BankType = bank.Type;
+                            te.BankName = bank.FileName;
+                            te.SubBankName = currentSubBank;
+                            te.SourceFullPath = bank.FullPath;
+                            addedTextEntries.push_back(te);
                         }
                     }
                 }
+            }
+            for (const auto& te : addedTextEntries) {
+                StageLinkedMediaCascadeForTextEntry(te);
             }
         }
 
         ImGui::SameLine(0, 10.0f);
 
         if (ImGui::Button(markedLabel, ImVec2(btnW, 28))) {
+            std::vector<StagedModPackageEntry> addedTextEntries;
             for (const auto& tracked : ModPackageTracker::g_MarkedEntries) {
                 bool exists = false;
                 for (const auto& existing : g_ModPackageEntries) {
@@ -1206,6 +1377,12 @@ inline void DrawModPackageWindow() {
                     }
                 }
                 if (!exists) g_ModPackageEntries.push_back(tracked);
+                if (tracked.Category == EModAssetCategory::BankEntry && tracked.BankType == EBankType::Text && tracked.EntryType == 0) {
+                    addedTextEntries.push_back(tracked);
+                }
+            }
+            for (const auto& te : addedTextEntries) {
+                StageLinkedMediaCascadeForTextEntry(te);
             }
         }
 
@@ -1319,159 +1496,38 @@ inline void DrawModPackageWindow() {
                             goto EndOfBankDropLogic;
                         }
 
-                        // Helper lambda to add entries to avoid duplicate code
-                        auto addEntryToPackage = [&](uint32_t id, const std::string& name, int32_t type, EBankType bType, const std::string& bName, const std::string& sbName, const std::string& fullPath) {
-                            bool exists = false;
-                            for (const auto& existing : g_ModPackageEntries) {
-                                if (existing.EntryID == id && existing.BankName == bName && existing.SubBankName == sbName) {
-                                    exists = true; break;
-                                }
-                            }
-                            if (!exists) {
-                                StagedModPackageEntry staged;
-                                staged.Category = EModAssetCategory::BankEntry; // Ensure it tracks as a binary asset
-                                staged.EntryID = id; staged.EntryName = name; staged.EntryType = type;
-                                staged.BankType = bType; staged.BankName = bName; staged.SubBankName = sbName;
-                                staged.SourceFullPath = fullPath;
-                                staged.TypeName = GetEntryTypeName(bType, type, bName);
-                                g_ModPackageEntries.push_back(staged);
-                            }
-                        };
-
-                        // Add the primary dragged entry (for .lut audio entries, prefer the SND_ FriendlyName over "Sound ID N")
+                        // Snapshot primary entry info by value before any cascade LoadBank() can reallocate g_OpenBanks
+                        uint32_t primaryID = entry.ID;
                         std::string primaryEntryName = entry.Name;
-                        if (bank.Type == EBankType::Audio && !entry.FriendlyName.empty() && entry.FriendlyName.rfind("Sound ID ", 0) != 0) {
+                        int32_t primaryType = entry.Type;
+                        EBankType primaryBankType = bank.Type;
+                        std::string primaryBankFileName = bank.FileName;
+                        std::string primaryBankFullPath = bank.FullPath;
+                        if (primaryBankType == EBankType::Audio && !entry.FriendlyName.empty() && entry.FriendlyName.rfind("Sound ID ", 0) != 0) {
                             primaryEntryName = entry.FriendlyName;
                         }
-                        addEntryToPackage(entry.ID, primaryEntryName, entry.Type, bank.Type, bank.FileName, currentSubBank, bank.FullPath);
+                        StagePackageEntryUnique(primaryID, primaryEntryName, primaryType, primaryBankType, primaryBankFileName, currentSubBank, primaryBankFullPath);
 
-                        // 2. THE AUDIO CASCADE: Auto-Pull Linked Audio using Text Entry's SpeechBank
-                        if (bank.Type == EBankType::Text && entry.Type == 0) {
-                            std::string expectedSND = "SND_" + entry.Name;
-                            std::transform(expectedSND.begin(), expectedSND.end(), expectedSND.begin(), ::toupper);
-
-                            // --- Fetch the SpeechBank directly from the Text Entry Data ---
-                            std::string speechBank = "";
-                            if (bank.ModifiedEntryData.count(eIdx)) {
-                                CTextParser p; p.Parse(bank.ModifiedEntryData[eIdx], 0);
-                                if (p.IsParsed) speechBank = p.TextData.SpeechBank;
-                            }
-                            else {
-                                bank.Stream->clear();
-                                bank.Stream->seekg(entry.Offset, std::ios::beg);
-                                std::vector<uint8_t> buf(entry.Size);
-                                bank.Stream->read((char*)buf.data(), entry.Size);
-                                CTextParser p; p.Parse(buf, 0);
-                                if (p.IsParsed) speechBank = p.TextData.SpeechBank;
-                            }
-
-                            std::transform(speechBank.begin(), speechBank.end(), speechBank.begin(), ::tolower);
-
-                            if (!speechBank.empty()) {
-                                std::string targetHeader = "";
-                                std::string targetLutName = "";
-                                std::string targetSubBankKeyword = "";
-
-                                // Map the specific .lug declaration to the true engine files
-                                if (speechBank == "dialogue.lug") { targetHeader = "dialoguesnds.h"; targetLutName = "dialogue.lut"; targetSubBankKeyword = "_main"; }
-                                else if (speechBank == "dialogue2.lug") { targetHeader = "dialoguesnds2.h"; targetLutName = "dialogue2.lut"; targetSubBankKeyword = "_main_2"; }
-                                else if (speechBank == "scriptdialogue.lug") { targetHeader = "scriptdialoguesnds.h"; targetLutName = "scriptdialogue.lut"; targetSubBankKeyword = "_script"; }
-                                else if (speechBank == "scriptdialogue2.lug") { targetHeader = "scriptdialoguesnds2.h"; targetLutName = "scriptdialogue2.lut"; targetSubBankKeyword = "_script_2"; }
-
-                                if (!targetHeader.empty()) {
-                                    uint32_t targetAudioID = 0;
-                                    std::regex idRegex(expectedSND + R"(\s*=\s*(\d+))");
-
-                                    // Fast targeted scan - we only look inside the specific header now
-                                    for (const auto& enumEntry : g_DefWorkspace.AllEnums) {
-                                        if (fs::path(enumEntry.FilePath).filename().string() == targetHeader) {
-                                            std::smatch match;
-                                            if (std::regex_search(enumEntry.FullContent, match, idRegex)) {
-                                                targetAudioID = std::stoul(match[1].str());
-                                            }
-                                            break;
-                                        }
-                                    }
-
-                                    if (targetAudioID > 0) {
-                                        auto loadMissingMediaBank = [&](const std::string& bName) {
-                                            bool found = false;
-                                            for (auto& b : g_OpenBanks) {
-                                                std::string lowerB = b.FileName;
-                                                std::transform(lowerB.begin(), lowerB.end(), lowerB.begin(), ::tolower);
-                                                if (lowerB == bName) { found = true; break; }
-                                            }
-                                            if (!found) {
-                                                const char* langs[] = { "English", "French", "Italian", "Chinese", "German", "Korean", "Japanese", "Spanish" };
-                                                for (const char* l : langs) {
-                                                    std::string p = g_AppConfig.GameRootPath + "\\Data\\Lang\\" + std::string(l) + "\\" + bName;
-                                                    if (fs::exists(p)) { LoadBank(p); break; }
-                                                }
-                                            }
-                                        };
-
-                                        loadMissingMediaBank(targetLutName);
-                                        loadMissingMediaBank("dialogue.big");
-
-                                        for (auto& openBank : g_OpenBanks) {
-                                            // Stage the .lut Audio Entry
-                                            if (openBank.Type == EBankType::Audio && openBank.FileName.find(".lut") != std::string::npos) {
-                                                std::string lowerB = openBank.FileName;
-                                                std::transform(lowerB.begin(), lowerB.end(), lowerB.begin(), ::tolower);
-                                                if (lowerB == targetLutName) {
-                                                    for (auto& depEntry : openBank.Entries) {
-                                                        if (depEntry.ID == targetAudioID) {
-                                                            std::string lutStageName = expectedSND;
-                                                            if (!depEntry.FriendlyName.empty() && depEntry.FriendlyName.rfind("Sound ID ", 0) != 0) {
-                                                                lutStageName = depEntry.FriendlyName;
-                                                            }
-                                                            addEntryToPackage(depEntry.ID, lutStageName, depEntry.Type, openBank.Type, openBank.FileName, "N/A", openBank.FullPath);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            // Stage the dialogue.big LipSync Entry
-                                            else if (openBank.Type == EBankType::Dialogue) {
-                                                int targetSbIdx = -1;
-                                                for (int s = 0; s < openBank.SubBanks.size(); s++) {
-                                                    std::string lowerSub = openBank.SubBanks[s].Name;
-                                                    std::transform(lowerSub.begin(), lowerSub.end(), lowerSub.begin(), ::tolower);
-
-                                                    // Ensure strict matching so _MAIN doesn't accidentally trigger _MAIN_2
-                                                    if (targetSubBankKeyword == "_main" && lowerSub.find("_main_2") != std::string::npos) continue;
-                                                    if (targetSubBankKeyword == "_script" && lowerSub.find("_script_2") != std::string::npos) continue;
-
-                                                    if (lowerSub.find(targetSubBankKeyword) != std::string::npos) {
-                                                        targetSbIdx = s; break;
-                                                    }
-                                                }
-
-                                                if (targetSbIdx != -1) {
-                                                    // CRITICAL: Force load the correct sub-bank into RAM before we scan it for packaging
-                                                    if (openBank.ActiveSubBankIndex != targetSbIdx) {
-                                                        LoadSubBankEntries(&openBank, targetSbIdx);
-                                                    }
-
-                                                    std::string depSubBank = openBank.SubBanks[openBank.ActiveSubBankIndex].Name;
-                                                    for (auto& depEntry : openBank.Entries) {
-                                                        if (depEntry.ID == targetAudioID) {
-                                                            addEntryToPackage(depEntry.ID, depEntry.Name, depEntry.Type, openBank.Type, openBank.FileName, depSubBank, openBank.FullPath);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        // 2. THE AUDIO CASCADE: Auto-Pull Linked Audio & LipSync using Text Entry's SpeechBank
+                        if (primaryBankType == EBankType::Text && primaryType == 0) {
+                            StagedModPackageEntry textStaged;
+                            textStaged.Category = EModAssetCategory::BankEntry;
+                            textStaged.EntryID = primaryID;
+                            textStaged.EntryName = primaryEntryName;
+                            textStaged.EntryType = primaryType;
+                            textStaged.BankType = primaryBankType;
+                            textStaged.BankName = primaryBankFileName;
+                            textStaged.SubBankName = currentSubBank;
+                            textStaged.SourceFullPath = primaryBankFullPath;
+                            StageLinkedMediaCascadeForTextEntry(textStaged);
                         }
 
                         // 3. THE FONT CASCADE: Auto-Pull GlyphData for Streaming Fonts
-                        if (bank.Type == EBankType::Fonts && lowerSubBank.find("streaming") != std::string::npos && entry.Type != 2) {
-                            // Find the matching GlyphData (Type 2) in this exact subbank
-                            for (auto& depEntry : bank.Entries) {
+                        if (primaryBankType == EBankType::Fonts && lowerSubBank.find("streaming") != std::string::npos && primaryType != 2) {
+                            auto& fontBank = g_OpenBanks[bIdx];
+                            for (auto& depEntry : fontBank.Entries) {
                                 if (depEntry.Type == 2) {
-                                    addEntryToPackage(depEntry.ID, depEntry.Name, depEntry.Type, bank.Type, bank.FileName, currentSubBank, bank.FullPath);
+                                    StagePackageEntryUnique(depEntry.ID, depEntry.Name, depEntry.Type, fontBank.Type, fontBank.FileName, currentSubBank, fontBank.FullPath);
                                 }
                             }
                         }

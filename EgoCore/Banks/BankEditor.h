@@ -298,10 +298,15 @@ inline std::string GetSubBankNameForSpeechBank(const std::string& speechBank) {
     else if (s == "guilddialogue") targetSuffix = "_GUILD";
     else if (s == "creaturedialogue") targetSuffix = "_CREATURE";
 
-    // Dynamically match the loaded bank's language (e.g. LIPSYNC_SPANISH_MAIN)
+    // Dynamically match the loaded bank's language (e.g. LIPSYNC_SPANISH_MAIN) using exact suffix
     if (!targetSuffix.empty() && !g_LipSyncState.SubBanks.empty()) {
         for (const auto& sb : g_LipSyncState.SubBanks) {
-            if (sb.Name.find(targetSuffix) != std::string::npos) return sb.Name;
+            std::string sbUpper = sb.Name;
+            std::transform(sbUpper.begin(), sbUpper.end(), sbUpper.begin(), ::toupper);
+            if (sbUpper.size() >= targetSuffix.size() &&
+                sbUpper.compare(sbUpper.size() - targetSuffix.size(), targetSuffix.size(), targetSuffix) == 0) {
+                return sb.Name;
+            }
         }
     }
     return "LIPSYNC_ENGLISH" + targetSuffix; // Safe fallback
@@ -318,8 +323,8 @@ inline void ResetAudioPlayers() {
     }
 }
 
-inline bool LoadDialogueBankInBackground() {
-    if (!g_LipSyncState.SubBanks.empty()) return true;
+inline bool LoadDialogueBankInBackground(bool forceRefresh) {
+    if (!forceRefresh && !g_LipSyncState.SubBanks.empty()) return true;
 
     std::string path = "";
     const char* langs[] = { "English", "French", "Italian", "Chinese", "German", "Korean", "Japanese", "Spanish" };
@@ -331,15 +336,17 @@ inline bool LoadDialogueBankInBackground() {
 
     if (path.empty()) return false;
 
-    for (const auto& bank : g_OpenBanks) {
-        if (bank.Type == EBankType::Dialogue && bank.FullPath == path) {
-            g_LipSyncState.SubBanks = bank.SubBanks;
-            g_LipSyncState.SubBankMap.clear();
-            for (int i = 0; i < (int)bank.SubBanks.size(); i++) {
-                g_LipSyncState.SubBankMap[bank.SubBanks[i].Name] = i;
+    if (!forceRefresh) {
+        for (const auto& bank : g_OpenBanks) {
+            if (bank.Type == EBankType::Dialogue && bank.FullPath == path) {
+                g_LipSyncState.SubBanks = bank.SubBanks;
+                g_LipSyncState.SubBankMap.clear();
+                for (int i = 0; i < (int)bank.SubBanks.size(); i++) {
+                    g_LipSyncState.SubBankMap[bank.SubBanks[i].Name] = i;
+                }
+                g_LipSyncState.FilePath = path;
+                return true;
             }
-            g_LipSyncState.FilePath = path;
-            return true;
         }
     }
 
@@ -357,7 +364,7 @@ inline bool LoadDialogueBankInBackground() {
     return true;
 }
 
-inline void SaveAudioBank(LoadedBank* bank) {
+inline void SaveAudioBank(LoadedBank* bank, bool silent) {
     if (!bank || bank->Type != EBankType::Audio) return;
 
     if (bank->LugParserPtr) {
@@ -384,7 +391,7 @@ inline void SaveAudioBank(LoadedBank* bank) {
             }
 
             g_BankStatus = "Script Bank and Metadata Recompiled.";
-            g_ShowSuccessPopup = true;
+            if (!silent) g_ShowSuccessPopup = true;
             ReloadBankInPlace(bank);
         }
         else {
@@ -402,8 +409,10 @@ inline void SaveAudioBank(LoadedBank* bank) {
         if (bank->AudioParser->SaveBank(bank->FullPath)) {
             g_BankStatus = "Audio Bank (.LUT) Recompiled.";
             ReloadBankInPlace(bank);
-            g_ShowSuccessPopup = true;
-            g_SuccessMessage = "Audio Bank Compiled Successfully!";
+            if (!silent) {
+                g_ShowSuccessPopup = true;
+                g_SuccessMessage = "Audio Bank Compiled Successfully!";
+            }
         }
         else {
             g_BankStatus = "Error: Failed to save .LUT bank.";
@@ -1130,11 +1139,14 @@ inline void DeleteBankEntry(LoadedBank* bank, int index) {
     bank->Entries.erase(bank->Entries.begin() + index);
     if (bank->ModifiedEntryData.count(index)) bank->ModifiedEntryData.erase(index);
     if (bank->SubheaderCache.count(index)) bank->SubheaderCache.erase(index);
+    if (bank->StagedEntries.count(index)) bank->StagedEntries.erase(index);
 
     std::map<int, std::vector<uint8_t>> newCache; for (auto& [k, v] : bank->ModifiedEntryData) if (k < index) newCache[k] = v; else if (k > index) newCache[k - 1] = v;
     bank->ModifiedEntryData = newCache;
     std::map<int, std::vector<uint8_t>> newMeta; for (auto& [k, v] : bank->SubheaderCache) if (k < index) newMeta[k] = v; else if (k > index) newMeta[k - 1] = v;
     bank->SubheaderCache = newMeta;
+    std::map<int, StagedEntry> newStaged; for (auto& [k, v] : bank->StagedEntries) if (k < index) newStaged[k] = v; else if (k > index) newStaged[k - 1] = v;
+    bank->StagedEntries = newStaged;
 
     bank->IsDirty = true;
     bank->SelectedEntryIndex = -1; UpdateFilter(*bank);
@@ -1368,10 +1380,11 @@ inline void SaveBigBank(LoadedBank* bank) {
             g_BankStatus = "Text Bank Recompiled.";
             ReloadBankInPlace(bank);
 
-            bool mediaModified = false;
-            if (!g_LipSyncState.PendingAdds.empty() || !g_LipSyncState.PendingDeletes.empty()) {
-                mediaModified = true;
-            }
+            bool hasLipSyncEdits = !g_LipSyncState.PendingAdds.empty() || !g_LipSyncState.PendingDeletes.empty();
+            bool hasRenameCascade = g_TextRenameCascadePending;
+            g_TextRenameCascadePending = false;
+            bool mediaModified = hasLipSyncEdits || hasRenameCascade;
+            std::vector<int> closedAudioTabsForSave;
             for (auto& [key, parser] : g_BackgroundAudioBanks) {
                 if (parser->IsLoaded && (parser->IsDirty || !parser->ModifiedCache.empty())) {
                     // Ensure no secondary handle to the same .lut blocks SaveBank's remove/rename
@@ -1381,19 +1394,28 @@ inline void SaveBigBank(LoadedBank* bank) {
                         g_CachedLinkedAudioBank.reset();
                         g_LinkedMediaCacheDirty = true;
                     }
-                    for (auto& b : g_OpenBanks) {
+                    for (int i = 0; i < (int)g_OpenBanks.size(); ++i) {
+                        auto& b = g_OpenBanks[i];
                         if (b.Type == EBankType::Audio && b.AudioParser && b.AudioParser.get() != parser.get()) {
                             std::string bLower = b.FileName;
                             std::transform(bLower.begin(), bLower.end(), bLower.begin(), ::tolower);
                             if (bLower == key && b.AudioParser->Stream.is_open()) {
                                 b.AudioParser->Player.Reset();
                                 b.AudioParser->Stream.close();
+                                closedAudioTabsForSave.push_back(i);
                             }
                         }
                     }
                     parser->SaveBank(parser->FileName);
                     parser->ModifiedCache.clear();
                     parser->IsDirty = false;
+                }
+            }
+            if (!mediaModified) {
+                for (int idx : closedAudioTabsForSave) {
+                    if (idx < (int)g_OpenBanks.size()) {
+                        ReloadBankInPlace(&g_OpenBanks[idx]);
+                    }
                 }
             }
 
@@ -1429,13 +1451,11 @@ inline void SaveBigBank(LoadedBank* bank) {
                     g_LipSyncState.Stream->close();
                 }
 
-                for (auto& en : g_DefWorkspace.AllEnums) {
-                    if (en.FilePath.find("snds.h") != std::string::npos) {
-                        std::ofstream out(en.FilePath, std::ios::binary);
-                        if (out.is_open()) {
-                            out << en.FullContent;
-                            out.close();
-                        }
+                for (int i = 0; i < (int)g_DefWorkspace.AllEnums.size(); ++i) {
+                    std::string fpLower = g_DefWorkspace.AllEnums[i].FilePath;
+                    std::transform(fpLower.begin(), fpLower.end(), fpLower.begin(), ::tolower);
+                    if (fpLower.find("dialoguesnds") != std::string::npos || fpLower.find("scriptdialoguesnds") != std::string::npos) {
+                        SaveEnumEntryToDisk(i);
                     }
                 }
 
@@ -1450,7 +1470,7 @@ inline void SaveBigBank(LoadedBank* bank) {
                 std::string defsPath = g_AppConfig.GameRootPath + "\\Data\\Defs";
                 BinaryParser::CompileSoundBinaries(defsPath, log);
 
-                if (LoadDialogueBankInBackground()) {
+                if (LoadDialogueBankInBackground(true)) {
                     LoadedBank* dialogueTab = nullptr;
                     for (auto& b : g_OpenBanks) {
                         if (b.Type == EBankType::Dialogue && b.FullPath == g_LipSyncState.FilePath) {
@@ -1459,41 +1479,64 @@ inline void SaveBigBank(LoadedBank* bank) {
                         }
                     }
 
-                    if (!g_LipSyncState.Stream) {
-                        g_LipSyncState.Stream = std::make_unique<std::fstream>();
-                    }
+                    if (hasLipSyncEdits) {
+                        if (!g_LipSyncState.Stream) {
+                            g_LipSyncState.Stream = std::make_unique<std::fstream>();
+                        }
 
-                    if (g_LipSyncState.Stream->is_open()) {
-                        g_LipSyncState.Stream->close();
-                    }
-
-                    g_LipSyncState.Stream->open(
-                        g_LipSyncState.FilePath,
-                        std::ios::binary | std::ios::in | std::ios::out
-                    );
-
-                    if (g_LipSyncState.Stream->is_open()) {
-                        if (LipSyncCompiler::CompileLipSyncFromState(g_LipSyncState)) {
-                            g_LipSyncState.PendingAdds.clear();
-                            g_LipSyncState.PendingDeletes.clear();
-                            g_LipSyncState.CachedSubBankIndex = -1;
-
+                        if (g_LipSyncState.Stream->is_open()) {
                             g_LipSyncState.Stream->close();
+                        }
 
-                            if (dialogueTab) {
-                                ReloadBankInPlace(dialogueTab);
-                                SyncBankEnums(dialogueTab);
+                        g_LipSyncState.Stream->open(
+                            g_LipSyncState.FilePath,
+                            std::ios::binary | std::ios::in | std::ios::out
+                        );
+
+                        if (g_LipSyncState.Stream->is_open()) {
+                            if (LipSyncCompiler::CompileLipSyncFromState(g_LipSyncState)) {
+                                g_LipSyncState.PendingAdds.clear();
+                                g_LipSyncState.PendingDeletes.clear();
+                                g_LipSyncState.CachedSubBankIndex = -1;
+
+                                g_LipSyncState.Stream->close();
+
+                                if (dialogueTab) {
+                                    ReloadBankInPlace(dialogueTab);
+                                    SyncBankEnums(dialogueTab);
+                                }
+                                else {
+                                    auto tempDlg = CreateBankFromDisk(g_LipSyncState.FilePath);
+                                    if (tempDlg) {
+                                        SyncBankEnums(tempDlg.get());
+                                        if (tempDlg->Stream && tempDlg->Stream->is_open()) tempDlg->Stream->close();
+                                    }
+                                }
+                                g_BankStatus = "Dialogue Bank Compiled Successfully (Cascade)!";
                             }
-                            g_BankStatus = "Dialogue Bank Compiled Successfully (Cascade)!";
+                            else {
+                                g_BankStatus = "Error: Failed to recompile dialogue.big.";
+                                g_LipSyncState.Stream->close();
+                                if (dialogueTab) ReloadBankInPlace(dialogueTab);
+                            }
                         }
                         else {
-                            g_BankStatus = "Error: Failed to recompile dialogue.big.";
-                            g_LipSyncState.Stream->close();
-                            if (dialogueTab) ReloadBankInPlace(dialogueTab);
+                            g_BankStatus = "Error: Could not open dialogue.big for writing!";
                         }
                     }
                     else {
-                        g_BankStatus = "Error: Could not open dialogue.big for writing!";
+                        // Rename-only cascade: reload dialogue.big and sync enums so FriendlyNames & headers refresh
+                        if (dialogueTab) {
+                            ReloadBankInPlace(dialogueTab);
+                            SyncBankEnums(dialogueTab);
+                        }
+                        else {
+                            auto tempDlg = CreateBankFromDisk(g_LipSyncState.FilePath);
+                            if (tempDlg) {
+                                SyncBankEnums(tempDlg.get());
+                                if (tempDlg->Stream && tempDlg->Stream->is_open()) tempDlg->Stream->close();
+                            }
+                        }
                     }
                 }
 
@@ -1510,6 +1553,7 @@ inline void SaveBigBank(LoadedBank* bank) {
                     }
                 }
 
+                g_LinkedMediaCacheDirty = true;
                 g_BankStatus = "Chain Complete!";
             }
 
@@ -1526,7 +1570,7 @@ inline void SaveBigBank(LoadedBank* bank) {
 
         g_LipSyncState.FilePath = bank->FullPath;
 
-        if (LoadDialogueBankInBackground()) {
+        if (LoadDialogueBankInBackground(true)) {
             if (!g_LipSyncState.Stream) {
                 g_LipSyncState.Stream = std::make_unique<std::fstream>();
             }
@@ -1684,10 +1728,30 @@ inline void SaveEntryChanges(LoadedBank* bank) {
             staged.NarratorList = std::make_shared<std::vector<std::string>>(g_TextParser.NarratorStrings);
         }
         else {
+            std::string prevIdentifier = g_OriginalIdentifier;
             g_TextParser.TextData.SpeechBank = EnforceLugExtension(g_TextParser.TextData.SpeechBank);
+            if (!prevIdentifier.empty() &&
+                prevIdentifier != g_TextParser.TextData.Identifier &&
+                !g_TextParser.TextData.SpeechBank.empty()) {
+                int32_t oldSoundID = ResolveAudioID(g_TextParser.TextData.SpeechBank, prevIdentifier);
+                if (oldSoundID > 0) {
+                    UpdateHeaderDefinition(g_TextParser.TextData.SpeechBank, prevIdentifier, g_TextParser.TextData.Identifier);
+                    std::string binLog;
+                    BinaryParser::CompileSoundBinaries(g_AppConfig.GameRootPath + "\\Data\\Defs", binLog);
+                    g_TextRenameCascadePending = true;
+                    g_LinkedMediaCacheDirty = true;
+                }
+            }
             if (!g_TextParser.TextData.SpeechBank.empty()) SaveAssociatedHeader(g_TextParser.TextData.SpeechBank);
-            e.Name = g_TextParser.TextData.Identifier;
-            e.FriendlyName = e.Name;
+
+            // Preserve existing vanilla TOC entry names when Identifier was empty or differed from e.Name
+            // (so editing/linking media on an unvoiced vanilla entry never renames its EGameText enum symbol).
+            if (!g_TextParser.TextData.Identifier.empty() &&
+                (e.Name.empty() || e.Name.rfind("NEW_ENTRY_", 0) == 0 || e.Name == prevIdentifier)) {
+                e.Name = g_TextParser.TextData.Identifier;
+                e.FriendlyName = e.Name;
+            }
+            g_OriginalIdentifier = g_TextParser.TextData.Identifier;
 
             staged.Text = std::make_shared<CTextEntry>(g_TextParser.TextData);
         }
@@ -1733,14 +1797,69 @@ inline void SaveEntryChanges(LoadedBank* bank) {
     UpdateFilter(*bank);
 }
 
-inline void DeleteLinkedMedia(const std::string& speechBankName, const std::string& identifier) {
+inline bool ResolveTextEntryLinkedMedia(
+    LoadedBank* bank, int entryIdx,
+    std::string& outSpeechBank, std::string& outIdentifier, int32_t& outSoundID)
+{
+    outSpeechBank.clear();
+    outIdentifier.clear();
+    outSoundID = -1;
+    if (!bank || bank->Type != EBankType::Text || entryIdx < 0 || entryIdx >= (int)bank->Entries.size()) return false;
+    if (bank->Entries[entryIdx].Type != 0) return false;
+
+    if (bank->StagedEntries.count(entryIdx) && bank->StagedEntries[entryIdx].Text) {
+        outSpeechBank = bank->StagedEntries[entryIdx].Text->SpeechBank;
+        outIdentifier = bank->StagedEntries[entryIdx].Text->Identifier;
+    }
+    else if (bank->ModifiedEntryData.count(entryIdx)) {
+        CTextParser p;
+        if (p.Parse(bank->ModifiedEntryData[entryIdx], 0)) {
+            outSpeechBank = p.TextData.SpeechBank;
+            outIdentifier = p.TextData.Identifier;
+        }
+    }
+    else if (bank->Stream && bank->Stream->is_open() && bank->Entries[entryIdx].Size > 0) {
+        bank->Stream->clear();
+        bank->Stream->seekg(bank->Entries[entryIdx].Offset, std::ios::beg);
+        std::vector<uint8_t> buf(bank->Entries[entryIdx].Size);
+        bank->Stream->read((char*)buf.data(), bank->Entries[entryIdx].Size);
+        CTextParser p;
+        if (p.Parse(buf, 0)) {
+            outSpeechBank = p.TextData.SpeechBank;
+            outIdentifier = p.TextData.Identifier;
+        }
+    }
+
+    if (outIdentifier.empty()) outIdentifier = bank->Entries[entryIdx].Name;
+    if (outSpeechBank.empty() || outIdentifier.empty()) return false;
+
+    if (g_DefWorkspace.AllEnums.empty() && !g_AppConfig.GameRootPath.empty()) {
+        LoadHeadersFromDir(g_AppConfig.GameRootPath);
+    }
+    outSoundID = ResolveAudioID(outSpeechBank, outIdentifier);
+    return outSoundID > 0;
+}
+
+inline void DeleteLinkedMedia(const std::string& speechBankName, const std::string& identifier, bool forceDeleteVanilla) {
     int32_t soundID = ResolveAudioID(speechBankName, identifier);
     if (soundID == -1) {
         g_BankStatus = "Error: Could not resolve Sound ID for deletion.";
         return;
     }
 
+    // When unlinking from the Text Properties '-' button (forceDeleteVanilla == false), preserve vanilla
+    // sound/lipsync entries so mod packages stay safe; when deleting a text entry and user explicitly chooses
+    // to delete linked media (forceDeleteVanilla == true), remove from *snds.h/.bin, .lut, and dialogue.big.
+    if (!forceDeleteVanilla && IsVanillaDialogueSoundID(speechBankName, (uint32_t)soundID)) {
+        g_BankStatus = "Unlinked vanilla media from text entry (Sound Bank cleared).";
+        return;
+    }
+
     RemoveHeaderDefinition(speechBankName, identifier);
+    {
+        std::string binLog;
+        BinaryParser::CompileSoundBinaries(g_AppConfig.GameRootPath + "\\Data\\Defs", binLog);
+    }
 
     auto audioParser = GetOrLoadAudioBank(speechBankName);
 
@@ -1768,7 +1887,7 @@ inline void DeleteLinkedMedia(const std::string& speechBankName, const std::stri
         }
     }
 
-    if (LoadDialogueBankInBackground()) {
+    if (LoadDialogueBankInBackground(true)) {
         std::string subName = GetSubBankNameForSpeechBank(speechBankName);
         if (!subName.empty() && g_LipSyncState.SubBankMap.count(subName)) {
             int sbIdx = g_LipSyncState.SubBankMap[subName];

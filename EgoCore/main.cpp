@@ -22,6 +22,7 @@ ID3D11Device* g_pd3dDevice = nullptr;
 ID3D11DeviceContext* g_pd3dDeviceContext = nullptr;
 IDXGISwapChain* g_pSwapChain = nullptr;
 ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
+int g_VSyncInterval = 1; // 0 = Off, 1 = 1x VSync, 2 = 2x VSync (half), 3 = 3x VSync (third)
 ImFont* g_EditorFont = nullptr;
 ImFont* g_CodeFont = nullptr;
 
@@ -31,6 +32,7 @@ ImTextureID g_MusicOffTexture = 0;
 ImTextureID g_SearchTexture = 0;
 ImTextureID g_SaveTexture = 0;
 ImTextureID g_DeleteTexture = 0;
+ImTextureID g_CopyTexture = 0;
 ImTextureID g_PlayTexture = 0;
 ImTextureID g_PauseTexture = 0;
 ImTextureID g_StopTexture = 0;
@@ -44,6 +46,17 @@ ImTextureID g_ZoomOutTexture = 0;
 ImTextureID g_ChangeTexture = 0;
 ImTextureID g_SettingsTexture = 0;
 ImTextureID g_CompileTexture = 0;
+ImTextureID g_WorldModeTexture = 0;
+ImTextureID g_HeightModeTexture = 0;
+ImTextureID g_WaterModeTexture = 0;
+ImTextureID g_EngineThemeModeTexture = 0;
+ImTextureID g_SurveyModeTexture = 0;
+ImTextureID g_ThingModeTexture = 0;
+ImTextureID g_LightingModeTexture = 0;
+ImTextureID g_LoadTexture = 0;
+ImTextureID g_UnloadTexture = 0;
+ImTextureID g_UndoTexture = 0;
+ImTextureID g_RedoTexture = 0;
 
 bool CreateDeviceD3D(HWND hWnd);
 void CleanupDeviceD3D();
@@ -188,9 +201,11 @@ int main(int, char**) {
     }
 
     int iconWidth = 0, iconHeight = 0;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvMusicOn, srvMusicOff, srvSearch, srvSave, srvDelete;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvMusicOn, srvMusicOff, srvSearch, srvSave, srvDelete, srvCopy;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvPlay, srvPause, srvStop, srvLoop, srvImport;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvExport, srvAdd, srvResize, srvZoomIn, srvZoomOut, srvChange, srvSettings, srvCompile;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvWorldMode, srvHeightMode, srvWaterMode, srvEngineThemeMode, srvSurveyMode, srvThingMode, srvLightingMode;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvLoad, srvUnload, srvUndo, srvRedo;
 
     auto LoadIcon = [&](const char* path, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& srv, ImTextureID& targetTex) {
         if (std::filesystem::exists(path)) {
@@ -205,6 +220,7 @@ int main(int, char**) {
     LoadIcon("Assets/Search.png", srvSearch, g_SearchTexture);
     LoadIcon("Assets/Save.png", srvSave, g_SaveTexture);
     LoadIcon("Assets/Delete.png", srvDelete, g_DeleteTexture);
+    LoadIcon("Assets/Copy.png", srvCopy, g_CopyTexture);
     LoadIcon("Assets/Play.png", srvPlay, g_PlayTexture);
     LoadIcon("Assets/Pause.png", srvPause, g_PauseTexture);
     LoadIcon("Assets/Stop.png", srvStop, g_StopTexture);
@@ -218,6 +234,17 @@ int main(int, char**) {
     LoadIcon("Assets/Change.png", srvChange, g_ChangeTexture);
     LoadIcon("Assets/Settings.png", srvSettings, g_SettingsTexture);
     LoadIcon("Assets/Compile.png", srvCompile, g_CompileTexture);
+    LoadIcon("Assets/WorldMode.png", srvWorldMode, g_WorldModeTexture);
+    LoadIcon("Assets/HeightMode.png", srvHeightMode, g_HeightModeTexture);
+    LoadIcon("Assets/WaterMode.png", srvWaterMode, g_WaterModeTexture);
+    LoadIcon("Assets/EngineThemeMode.png", srvEngineThemeMode, g_EngineThemeModeTexture);
+    LoadIcon("Assets/SurveyMode.png", srvSurveyMode, g_SurveyModeTexture);
+    LoadIcon("Assets/ThingMode.png", srvThingMode, g_ThingModeTexture);
+    LoadIcon("Assets/LightingMode.png", srvLightingMode, g_LightingModeTexture);
+    LoadIcon("Assets/Load.png", srvLoad, g_LoadTexture);
+    LoadIcon("Assets/Unload.png", srvUnload, g_UnloadTexture);
+    LoadIcon("Assets/Undo.png", srvUndo, g_UndoTexture);
+    LoadIcon("Assets/Redo.png", srvRedo, g_RedoTexture);
 
     bool done = false;
     while (!done) {
@@ -250,13 +277,54 @@ int main(int, char**) {
         g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
         g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_color);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        g_pSwapChain->Present(1, 0);
+        int syncInt = (g_VSyncInterval < 0) ? 0 : (g_VSyncInterval > 4 ? 4 : g_VSyncInterval);
+        // Accurate frame pacing: 0=Off, 1=1x VSync (full refresh, e.g. 90), 2=60 fps (or 2/3), 3=45 fps (1/2), 4=30 fps (1/3)
+        static LARGE_INTEGER qpcFreq = {};
+        static LARGE_INTEGER lastPresentTick = {};
+        static double monitorHz = 60.0;
+        if (qpcFreq.QuadPart == 0) {
+            QueryPerformanceFrequency(&qpcFreq);
+            QueryPerformanceCounter(&lastPresentTick);
+            DEVMODEW dm = {};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 24) {
+                monitorHz = static_cast<double>(dm.dmDisplayFrequency);
+            }
+        }
+        // Only use hardware Present(1) for 1x VSync; for 2x/3x/4x use Present(0) + exact QPC pacing so 90Hz -> 60/45/30 cleanly
+        g_pSwapChain->Present(syncInt == 1 ? 1u : 0u, 0);
+        if (syncInt >= 2 && qpcFreq.QuadPart > 0) {
+            double targetFps = monitorHz;
+            if (syncInt == 2)      targetFps = (monitorHz > 65.0) ? (monitorHz * (2.0 / 3.0)) : (monitorHz * 0.5);
+            else if (syncInt == 3) targetFps = monitorHz * 0.5;
+            else if (syncInt == 4) targetFps = monitorHz / 3.0;
+            if (targetFps < 15.0) targetFps = 15.0;
+            double targetSec = 1.0 / targetFps;
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            double elapsed = static_cast<double>(now.QuadPart - lastPresentTick.QuadPart) / static_cast<double>(qpcFreq.QuadPart);
+            if (elapsed < targetSec) {
+                double remMs = (targetSec - elapsed) * 1000.0;
+                if (remMs > 2.0) ::Sleep(static_cast<DWORD>(remMs - 1.5));
+                do {
+                    QueryPerformanceCounter(&now);
+                    elapsed = static_cast<double>(now.QuadPart - lastPresentTick.QuadPart) / static_cast<double>(qpcFreq.QuadPart);
+                } while (elapsed < targetSec);
+            }
+            lastPresentTick = now;
+        }
+        else {
+            QueryPerformanceCounter(&lastPresentTick);
+        }
     }
 
-    srvMusicOn.Reset(); srvMusicOff.Reset(); srvSearch.Reset(); srvSave.Reset(); srvDelete.Reset();
+    srvMusicOn.Reset(); srvMusicOff.Reset(); srvSearch.Reset(); srvSave.Reset(); srvDelete.Reset(); srvCopy.Reset();
     srvPlay.Reset(); srvPause.Reset(); srvStop.Reset(); srvLoop.Reset(); srvImport.Reset();
     srvExport.Reset(); srvAdd.Reset(); srvResize.Reset(); srvZoomIn.Reset(); srvZoomOut.Reset();
-    srvChange.Reset(); srvSettings.Reset();
+    srvChange.Reset(); srvSettings.Reset(); srvCompile.Reset();
+    srvWorldMode.Reset(); srvHeightMode.Reset(); srvWaterMode.Reset();
+    srvEngineThemeMode.Reset(); srvSurveyMode.Reset(); srvThingMode.Reset();
+    srvLoad.Reset(); srvUnload.Reset(); srvUndo.Reset(); srvRedo.Reset();
 
     if (g_BackgroundTexture) { g_BackgroundTexture->Release(); g_BackgroundTexture = nullptr; }
     if (g_ModManagerBgTexture) { g_ModManagerBgTexture->Release(); g_ModManagerBgTexture = nullptr; }
@@ -286,6 +354,14 @@ bool CreateDeviceD3D(HWND hWnd) {
     UINT createDeviceFlags = 0; D3D_FEATURE_LEVEL featureLevel;
     const D3D_FEATURE_LEVEL featureLevelArray[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0, };
     if (D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, createDeviceFlags, featureLevelArray, 2, D3D11_SDK_VERSION, &sd, &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext) != S_OK) return false;
+    // Eliminate multi-frame GPU driver input lag at lower VSync intervals (#14)
+    {
+        IDXGIDevice1* dxgiDev1 = nullptr;
+        if (SUCCEEDED(g_pd3dDevice->QueryInterface(__uuidof(IDXGIDevice1), reinterpret_cast<void**>(&dxgiDev1))) && dxgiDev1) {
+            dxgiDev1->SetMaximumFrameLatency(1);
+            dxgiDev1->Release();
+        }
+    }
     CreateRenderTarget(); return true;
 }
 void CleanupDeviceD3D() { CleanupRenderTarget(); if (g_pSwapChain) { g_pSwapChain->Release(); g_pSwapChain = nullptr; } if (g_pd3dDeviceContext) { g_pd3dDeviceContext->Release(); g_pd3dDeviceContext = nullptr; } if (g_pd3dDevice) { g_pd3dDevice->Release(); g_pd3dDevice = nullptr; } }

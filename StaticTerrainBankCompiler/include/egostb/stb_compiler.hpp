@@ -30,6 +30,8 @@ struct CompilerConfig {
     int maxLodBand = 7;                 // Max LOD band to generate (1..7, default 7).
     bool enableRangeCompression = true; // If false, write uncompressed raw streams (0x00) for VB/IB.
     bool respectModsIni = true;         // Inspect <fableRoot>\Mods.ini and raise fgDistanceThreshold/lodDistanceScale for active fade-extender DLL mods.
+    bool incrementalPatch = false;      // Reuse unchanged maps from existing _RT.stb/_RT.ism and only recompile dirtyMapNames (+ border neighbors)
+    std::vector<std::string> dirtyMapNames; // Map canonical names / stems modified since last compile
 };
 
 struct CompileResult {
@@ -38,6 +40,8 @@ struct CompileResult {
     std::string outputPath;
     size_t fileSize = 0;
     int mapsCompiled = 0;
+    int mapsReused = 0;
+    bool usedIncremental = false;
     int totalNodes = 0;
     int totalPatches = 0;
     double durationSeconds = 0.0;

@@ -21,6 +21,7 @@ inline bool g_IsTextDirty = false;
 inline int g_LastEntryID = -1;
 inline void* g_LastBankPtr = nullptr;
 inline std::string g_OriginalIdentifier = "";
+inline bool g_TextRenameCascadePending = false;
 inline std::map<std::string, std::shared_ptr<AudioBankParser>> g_BackgroundAudioBanks;
 inline std::shared_ptr<AudioBankParser> g_CachedLinkedAudioBank;
 inline bool g_LinkedMediaCacheDirty = true;
@@ -59,6 +60,16 @@ inline void ReleaseLinkedMediaAudioCache(const std::string& bankKeyLower = "") {
         g_BackgroundAudioBanks.erase(bankKeyLower);
         g_LinkedMediaCacheDirty = true;
     }
+}
+
+inline void ResetTextParserState() {
+    g_TextParser = CTextParser();
+    g_IsTextDirty = false;
+    g_LastEntryID = -1;
+    g_LastBankPtr = nullptr;
+    g_OriginalIdentifier.clear();
+    g_TextRenameCascadePending = false;
+    g_LinkedMediaCacheDirty = true;
 }
 
 inline std::string WStringToString(const std::wstring& wstr) {
@@ -148,6 +159,20 @@ inline int FindHeaderIndex(const std::string& headerName) {
     return -1;
 }
 
+inline bool IsVanillaDialogueSoundID(const std::string& speechBank, uint32_t soundID) {
+    if (soundID == 0) return false;
+    std::string stem = speechBank;
+    size_t dot = stem.find_last_of('.');
+    if (dot != std::string::npos) stem = stem.substr(0, dot);
+    std::transform(stem.begin(), stem.end(), stem.begin(), ::tolower);
+
+    if (stem == "dialogue")        return soundID <= 12134;
+    if (stem == "dialogue2")       return soundID <= 1;
+    if (stem == "scriptdialogue")  return soundID <= 5310;
+    if (stem == "scriptdialogue2") return soundID <= 3060;
+    return false;
+}
+
 inline int32_t ResolveAudioID(const std::string& speechBank, const std::string& identifier) {
     if (speechBank.empty() || identifier.empty()) return -1;
     std::string headerName = GetHeaderName(speechBank);
@@ -168,12 +193,22 @@ inline int32_t ResolveAudioID(const std::string& speechBank, const std::string& 
     return -1;
 }
 
+inline std::string EscapeRegexLiteral(const std::string& input) {
+    std::string out;
+    out.reserve(input.size() * 2);
+    for (char ch : input) {
+        if (std::string(".^$|()[]{}*+?\\").find(ch) != std::string::npos) out.push_back('\\');
+        out.push_back(ch);
+    }
+    return out;
+}
+
 inline std::string ResolveNameFromID(const std::string& headerName, uint32_t id) {
     int enumIdx = FindHeaderIndex(headerName);
     if (enumIdx == -1) return "";
 
     const std::string& content = g_DefWorkspace.AllEnums[enumIdx].FullContent;
-    std::string patternStr = "([A-Z0-9_]+)\\s*=\\s*" + std::to_string(id) + "[,\\s]";
+    std::string patternStr = "([A-Za-z0-9_]+)\\s*=\\s*" + std::to_string(id) + "(?:[,\\s}]|$)";
     std::regex re(patternStr);
     std::smatch match;
 
@@ -185,10 +220,10 @@ inline std::string ResolveNameFromID(const std::string& headerName, uint32_t id)
     return "";
 }
 
-inline uint32_t GetNextIDFromHeader(const std::string& speechBank) {
+inline uint32_t GetMaxIDInHeader(const std::string& speechBank) {
     std::string headerName = GetHeaderName(speechBank);
     int idx = FindHeaderIndex(headerName);
-    if (idx == -1) return 20000;
+    if (idx == -1) return 0;
 
     const std::string& content = g_DefWorkspace.AllEnums[idx].FullContent;
     std::regex re("=\\s*(\\d+)");
@@ -205,7 +240,129 @@ inline uint32_t GetNextIDFromHeader(const std::string& speechBank) {
         catch (...) {}
         next++;
     }
+    return maxID;
+}
+
+inline uint32_t GetNextIDFromHeader(const std::string& speechBank) {
+    uint32_t maxID = GetMaxIDInHeader(speechBank);
     return (maxID > 0) ? maxID + 1 : 20000;
+}
+
+inline uint32_t GetMaxIDInDialogueSubBank(const std::string& speechBank) {
+    std::string stem = speechBank;
+    size_t ld = stem.find_last_of('.');
+    if (ld != std::string::npos) stem = stem.substr(0, ld);
+    std::transform(stem.begin(), stem.end(), stem.begin(), ::tolower);
+
+    std::string targetSuffix;
+    if (stem == "dialogue") targetSuffix = "_MAIN";
+    else if (stem == "dialogue2") targetSuffix = "_MAIN_2";
+    else if (stem == "scriptdialogue") targetSuffix = "_SCRIPT";
+    else if (stem == "scriptdialogue2") targetSuffix = "_SCRIPT_2";
+    else if (stem == "guilddialogue") targetSuffix = "_GUILD";
+    else if (stem == "creaturedialogue") targetSuffix = "_CREATURE";
+    if (targetSuffix.empty()) return 0;
+
+    auto matchesSuffix = [&](const std::string& name) -> bool {
+        std::string up = name;
+        std::transform(up.begin(), up.end(), up.begin(), ::toupper);
+        return up.size() >= targetSuffix.size() &&
+            up.compare(up.size() - targetSuffix.size(), targetSuffix.size(), targetSuffix) == 0;
+    };
+
+    uint32_t maxID = 0;
+
+    // 1. Check pending in-memory adds in g_LipSyncState
+    for (int s = 0; s < (int)g_LipSyncState.SubBanks.size(); ++s) {
+        if (matchesSuffix(g_LipSyncState.SubBanks[s].Name)) {
+            if (g_LipSyncState.PendingAdds.count(s)) {
+                for (const auto& [id, _] : g_LipSyncState.PendingAdds[s]) {
+                    if (id > maxID && id < 999999) maxID = id;
+                }
+            }
+            break;
+        }
+    }
+
+    // 2. Read the live on-disk dialogue.big subbank TOC directly (read-only, does not disturb g_OpenBanks)
+    std::string dlgPath;
+    for (const auto& b : g_OpenBanks) {
+        if (b.Type == EBankType::Dialogue && !b.FullPath.empty() && std::filesystem::exists(b.FullPath)) {
+            dlgPath = b.FullPath;
+            break;
+        }
+    }
+    if (dlgPath.empty()) {
+        const char* langs[] = { "English", "French", "Italian", "Chinese", "German", "Korean", "Japanese", "Spanish" };
+        for (const char* l : langs) {
+            std::string p = g_AppConfig.GameRootPath + "\\Data\\Lang\\" + std::string(l) + "\\dialogue.big";
+            if (std::filesystem::exists(p)) { dlgPath = p; break; }
+        }
+    }
+    if (dlgPath.empty()) return maxID;
+
+    std::ifstream in(dlgPath, std::ios::binary);
+    if (!in.is_open()) return maxID;
+
+    struct DlgHdr { char m[4]; uint32_t v; uint32_t fOff; uint32_t fSz; } hdr{};
+    in.read((char*)&hdr, sizeof(hdr));
+    if (!in.good() || strncmp(hdr.m, "BIGB", 4) != 0) return maxID;
+
+    in.seekg(hdr.fOff, std::ios::beg);
+    uint32_t bankCount = 0;
+    in.read((char*)&bankCount, 4);
+    if (!in.good() || bankCount > 256) return maxID;
+
+    for (uint32_t i = 0; i < bankCount; ++i) {
+        std::string sbName;
+        std::getline(in, sbName, '\0');
+        uint32_t ver = 0, eCount = 0, off = 0, sz = 0, align = 0;
+        in.read((char*)&ver, 4);
+        in.read((char*)&eCount, 4);
+        in.read((char*)&off, 4);
+        in.read((char*)&sz, 4);
+        in.read((char*)&align, 4);
+        if (!in.good()) break;
+
+        if (matchesSuffix(sbName)) {
+            in.seekg(off, std::ios::beg);
+            uint32_t numTypes = 0;
+            in.read((char*)&numTypes, 4);
+            if (numTypes == 42) in.seekg(-4, std::ios::cur);
+            else if (numTypes < 1000) in.seekg((std::streamoff)numTypes * 8, std::ios::cur);
+            else in.seekg(-4, std::ios::cur);
+
+            for (uint32_t e = 0; e < eCount && in.good(); ++e) {
+                uint32_t magic = 0, id = 0, type = 0, eSz = 0, eOff = 0, crc = 0;
+                in.read((char*)&magic, 4);
+                in.read((char*)&id, 4);
+                in.read((char*)&type, 4);
+                in.read((char*)&eSz, 4);
+                in.read((char*)&eOff, 4);
+                in.read((char*)&crc, 4);
+                if (!in.good()) break;
+                if (id > maxID && id < 999999) maxID = id;
+
+                uint32_t nameLen = 0;
+                in.read((char*)&nameLen, 4);
+                if (nameLen > 0 && nameLen < 4096) in.seekg(nameLen, std::ios::cur);
+                in.seekg(4, std::ios::cur); // timestamp
+                uint32_t depCount = 0;
+                in.read((char*)&depCount, 4);
+                if (!in.good() || depCount > 64) break;
+                for (uint32_t d = 0; d < depCount && in.good(); ++d) {
+                    uint32_t dLen = 0;
+                    in.read((char*)&dLen, 4);
+                    if (dLen > 0 && dLen < 4096) in.seekg(dLen, std::ios::cur);
+                }
+                uint32_t infoSize = 0;
+                in.read((char*)&infoSize, 4);
+                if (infoSize > 0 && infoSize < 1048576) in.seekg(infoSize, std::ios::cur);
+            }
+            break;
+        }
+    }
+    return maxID;
 }
 
 inline std::shared_ptr<AudioBankParser> GetOrLoadAudioBank(const std::string& bankName) {
@@ -245,15 +402,43 @@ inline std::shared_ptr<AudioBankParser> GetOrLoadAudioBank(const std::string& ba
 
 inline uint32_t GetMaxIDInAudioBank(std::shared_ptr<AudioBankParser> bank) {
     uint32_t maxID = 0;
+    if (!bank) return 0;
     for (const auto& e : bank->Entries) {
         if (e.SoundID > maxID) maxID = e.SoundID;
     }
     return maxID;
 }
 
+// 3-way synchronized SoundID allocator: guarantees the allocated ID is strictly free
+// across *snds.h, the .lut audio bank, and the matching dialogue.big lipsync subbank.
+inline uint32_t GetNextSyncedSoundID(const std::string& speechBank, std::shared_ptr<AudioBankParser> audioBank = nullptr) {
+    uint32_t maxID = GetMaxIDInHeader(speechBank);
+    if (!audioBank) audioBank = GetOrLoadAudioBank(speechBank);
+    if (audioBank) {
+        uint32_t lutMax = GetMaxIDInAudioBank(audioBank);
+        if (lutMax > maxID) maxID = lutMax;
+    }
+    uint32_t dlgMax = GetMaxIDInDialogueSubBank(speechBank);
+    if (dlgMax > maxID) maxID = dlgMax;
+    return (maxID > 0) ? (maxID + 1) : 20000;
+}
+
 inline void InjectHeaderDefinition(int enumIdx, const std::string& entryName, uint32_t id) {
-    if (enumIdx < 0 || enumIdx >= g_DefWorkspace.AllEnums.size()) return;
+    if (enumIdx < 0 || enumIdx >= (int)g_DefWorkspace.AllEnums.size()) return;
     auto& entry = g_DefWorkspace.AllEnums[enumIdx];
+
+    // If the symbol already exists (case-insensitively), update its ID in place instead of creating a duplicate
+    std::string symEsc = EscapeRegexLiteral(entryName);
+    std::regex existingRe("\\b" + symEsc + "\\s*=\\s*\\d+", std::regex::icase);
+    if (std::regex_search(entry.FullContent, existingRe)) {
+        entry.FullContent = std::regex_replace(entry.FullContent, existingRe, entryName + " = " + std::to_string(id));
+        if (!g_DefWorkspace.ShowDefsMode && g_DefWorkspace.SelectedEnumIndex == enumIdx) {
+            g_DefWorkspace.Editor.SetText(entry.FullContent);
+            g_DefWorkspace.OriginalContent = entry.FullContent;
+        }
+        return;
+    }
+
     size_t closing = entry.FullContent.rfind("};");
     if (closing != std::string::npos) {
         std::string indent = "\t";
@@ -291,17 +476,17 @@ inline void UpdateHeaderDefinition(const std::string& speechBank, const std::str
 
     auto& entry = g_DefWorkspace.AllEnums[idx];
 
-    std::string patternStr = "(SND_|TEXT_SND_)" + oldID + "(\\s*=\\s*\\d+)";
-    std::regex re(patternStr);
-    std::string replacement = "$1" + newID + "$2";
+    std::string newUpper = newID;
+    std::transform(newUpper.begin(), newUpper.end(), newUpper.begin(), ::toupper);
+
+    std::string patternStr = "\\b(SND_|TEXT_SND_)" + EscapeRegexLiteral(oldID) + "(\\s*=\\s*\\d+)";
+    std::regex re(patternStr, std::regex::icase);
+    std::string replacement = "$1" + newUpper + "$2";
     std::string newContent = std::regex_replace(entry.FullContent, re, replacement);
 
     if (newContent != entry.FullContent) {
         entry.FullContent = newContent;
-        if (!g_DefWorkspace.ShowDefsMode && g_DefWorkspace.SelectedEnumIndex == idx) {
-            g_DefWorkspace.Editor.SetText(entry.FullContent);
-            g_DefWorkspace.OriginalContent = entry.FullContent;
-        }
+        SaveEnumEntryToDisk(idx);
     }
 }
 
@@ -309,12 +494,7 @@ inline void SaveAssociatedHeader(const std::string& speechBank) {
     std::string hName = GetHeaderName(speechBank);
     int hIdx = FindHeaderIndex(hName);
     if (hIdx != -1) {
-        auto& entry = g_DefWorkspace.AllEnums[hIdx];
-        std::ofstream outFile(entry.FilePath, std::ios::binary);
-        if (outFile.is_open()) {
-            outFile << entry.FullContent;
-            outFile.close();
-        }
+        SaveEnumEntryToDisk(hIdx);
     }
 }
 
@@ -327,17 +507,13 @@ inline void RemoveHeaderDefinition(const std::string& speechBank, const std::str
 
     auto& entry = g_DefWorkspace.AllEnums[idx];
 
-    std::string patternStr = "\\s*(SND_|TEXT_SND_)" + identifier + "\\s*=\\s*\\d+,?";
-    std::regex re(patternStr);
+    std::string patternStr = "[ \\t]*\\b(SND_|TEXT_SND_)" + EscapeRegexLiteral(identifier) + "\\s*=\\s*\\d+,?\\r?\\n?";
+    std::regex re(patternStr, std::regex::icase);
 
     std::string newContent = std::regex_replace(entry.FullContent, re, "");
 
     if (newContent != entry.FullContent) {
         entry.FullContent = newContent;
-        std::ofstream outFile(entry.FilePath, std::ios::binary);
-        if (outFile.is_open()) {
-            outFile << entry.FullContent;
-            outFile.close();
-        }
+        SaveEnumEntryToDisk(idx);
     }
 }

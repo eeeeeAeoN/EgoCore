@@ -37,6 +37,18 @@ inline std::atomic<bool> g_IsEditorLoading = false;
 inline std::atomic<bool> g_EditorLoadRequested = false;
 inline std::mutex g_EditorLoadStatusMutex;
 inline std::string g_EditorLoadStatus = "Loading Editor...";
+inline std::atomic<bool> g_IsWorldEditorLoading = false;
+inline std::atomic<bool> g_WorldEditorLoadRequested = false;
+inline std::string g_WorldEditorLoadStatus = "Loading World Editor...";
+
+inline void SetWorldEditorLoadStatus(const std::string& status) {
+    std::lock_guard<std::mutex> lock(g_EditorLoadStatusMutex);
+    g_WorldEditorLoadStatus = status;
+}
+inline std::string GetWorldEditorLoadStatus() {
+    std::lock_guard<std::mutex> lock(g_EditorLoadStatusMutex);
+    return g_WorldEditorLoadStatus;
+}
 
 inline void SetEditorLoadStatus(const std::string& status) {
     std::lock_guard<std::mutex> lock(g_EditorLoadStatusMutex);
@@ -128,7 +140,8 @@ enum class EAppState {
     Setup,
     Frontend,
     ModCreator,
-    ModsManager
+    ModsManager,
+    WorldEditor
 };
 
 inline void DrawGoldModalHeader(const char* title, float headerHeight = 58.0f) {
@@ -175,6 +188,7 @@ inline void DrawGoldModalHeader(const char* title, float headerHeight = 58.0f) {
 // --- This must be included here to avoid compiler errors. This is what happens when you make a project out of all headers. 
 #include "ModManagerUI.h"
 #include "../Definitions/DefDecompilerUI.h"
+#include "../WorldEditor/WorldEditorUI.h"
 
 inline EAppState g_CurrentAppState = EAppState::Setup;
 
@@ -223,6 +237,10 @@ inline void ApplyModEnvironmentFix(const std::string& gameRoot) {
 
     g_AppConfig.ModEnvironmentSetup = true;
     SaveConfig();
+
+    // Reload defs, headers, sound banks, and binaries now that Resources\Data has been deployed
+    LoadDefsFromFolder(gameRoot, true);
+    LoadSystemBinaries(gameRoot);
 }
 
 inline void ApplyFSEInstallation(const std::string& gameRoot, bool useLuaScripts = true) {
@@ -674,6 +692,9 @@ static void DrawLaunchPopup() {
                 if (g_PendingModInstallComplete) {
                     g_PendingModInstallComplete = false;
                     g_TriggerModsInstalledPopup = true;
+                    if (g_CurrentAppState == EAppState::ModCreator && g_OpenBanks.empty()) {
+                        PerformAutoLoad();
+                    }
                 }
                 ImGui::CloseCurrentPopup();
             }
@@ -1222,7 +1243,7 @@ static void DrawFrontendHub() {
         ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 0.90f), "AlbionSecrets");
         if (g_TitleFont) ImGui::PopFont();
 
-        const char* verStr = "04.12.26";
+        const char* verStr = "16.12.26";
         float verWidth = ImGui::CalcTextSize(verStr).x;
         float winWidth = ImGui::GetWindowWidth();
 
@@ -1232,13 +1253,21 @@ static void DrawFrontendHub() {
     ImGui::End();
     ImGui::PopStyleVar();
 
+    if (g_WorldEditorLoadRequested && !g_IsWorldEditorLoading) {
+        g_WorldEditorLoadRequested = false;
+        g_CurrentAppState = EAppState::WorldEditor;
+        return;
+    }
+
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.09f, 0.12f, 0.80f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
 
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(390, 445));
+    ImGui::SetNextWindowSize(ImVec2(390, 515));
 
-    if (ImGui::Begin("EgoCore Hub", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+    ImGuiWindowFlags hubFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
+    if (g_IsWorldEditorLoading) hubFlags |= ImGuiWindowFlags_NoInputs;
+    if (ImGui::Begin("EgoCore Hub", nullptr, hubFlags)) {
 
         ImGui::Dummy(ImVec2(0, 4));
 
@@ -1283,7 +1312,7 @@ static void DrawFrontendHub() {
         ImGui::Dummy(ImVec2(0, 6));
 
         if (!g_IsEditorLoading) {
-            if (DrawCardButton("##BtnEditor", "Editor", "Decompile banks, edit defs & assets", fullCardSize, IM_COL32(32, 178, 170, 255))) {
+            if (DrawCardButton("##BtnEditor", "Bank Editor", "Decompile banks, edit defs & assets", fullCardSize, IM_COL32(32, 178, 170, 255))) {
                 if (!g_MenuAudio.isMuted) {
                     g_MenuAudio.Toggle();
                 }
@@ -1299,7 +1328,31 @@ static void DrawFrontendHub() {
         }
         else {
             ImGui::BeginDisabled();
-            DrawCardButton("##BtnEditor", "Editor", "Loading...", fullCardSize, IM_COL32(32, 178, 170, 255));
+            DrawCardButton("##BtnEditor", "Bank Editor", "Loading...", fullCardSize, IM_COL32(32, 178, 170, 255));
+            ImGui::EndDisabled();
+        }
+        ImGui::Dummy(ImVec2(0, 6));
+
+        if (!g_IsWorldEditorLoading) {
+            if (DrawCardButton("##BtnWorldEditor", "World Editor", "2D & 3D Fable world, terrain & level editor", fullCardSize, IM_COL32(72, 168, 96, 255))) {
+                if (!g_MenuAudio.isMuted) {
+                    g_MenuAudio.Toggle();
+                }
+                SetWorldEditorLoadStatus("Loading terrain themes, banks & object definitions...");
+                g_WorldEditorLoadRequested = true;
+                g_IsWorldEditorLoading = true;
+
+                std::thread([]() {
+                    WorldEditor::PreloadWorldEditorAssets([](const std::string& s) {
+                        SetWorldEditorLoadStatus(s);
+                    });
+                    g_IsWorldEditorLoading = false;
+                }).detach();
+            }
+        }
+        else {
+            ImGui::BeginDisabled();
+            DrawCardButton("##BtnWorldEditor", "World Editor", "Loading...", fullCardSize, IM_COL32(72, 168, 96, 255));
             ImGui::EndDisabled();
         }
 
@@ -1397,6 +1450,57 @@ static void DrawFrontendHub() {
     if (g_EditorLoadRequested && !g_IsEditorLoading) {
         g_EditorLoadRequested = false;
         g_CurrentAppState = EAppState::ModCreator;
+    }
+
+    if (g_IsWorldEditorLoading) {
+        // Render strictly on the foreground draw list so it NEVER drops behind EgoCore Hub or flickers as a grey box
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImDrawList* fg = ImGui::GetForegroundDrawList();
+        ImVec2 vpMin = vp->Pos;
+        ImVec2 vpMax = ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y);
+        fg->AddRectFilled(vpMin, vpMax, IM_COL32(0, 0, 0, 190));
+
+        ImVec2 cardSz(480.0f, 180.0f);
+        ImVec2 center = vp->GetCenter();
+        ImVec2 winPos(center.x - cardSz.x * 0.5f, center.y - cardSz.y * 0.5f);
+        ImVec2 winMax(center.x + cardSz.x * 0.5f, center.y + cardSz.y * 0.5f);
+
+        for (int i = 3; i >= 1; i--) {
+            float expand = (float)i * 1.8f;
+            float glowAlpha = (1.0f - (float)i / 4.0f) * 0.25f;
+            ImU32 glowCol = IM_COL32(72, 168, 96, (uint32_t)(glowAlpha * 255.0f));
+            fg->AddRect(
+                ImVec2(winPos.x - expand, winPos.y - expand),
+                ImVec2(winMax.x + expand, winMax.y + expand),
+                glowCol, 10.0f + expand, 0, 1.2f
+            );
+        }
+        fg->AddRectFilled(winPos, winMax, IM_COL32(18, 20, 28, 248), 10.0f);
+        fg->AddRect(winPos, winMax, IM_COL32(82, 178, 170, 110), 10.0f, 0, 1.2f);
+
+        ImVec2 headerMax(winMax.x, winPos.y + 58.0f);
+        fg->AddRectFilledMultiColor(
+            winPos, headerMax,
+            IM_COL32(72, 168, 96, 36), IM_COL32(110, 140, 175, 18),
+            IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0)
+        );
+
+        ImFont* titleFont = g_TitleFont ? g_TitleFont : ImGui::GetFont();
+        float titleSize = ImGui::GetFontSize() * 1.45f;
+        fg->AddText(titleFont, titleSize, ImVec2(winPos.x + 20.0f, winPos.y + 18.0f), IM_COL32(115, 217, 140, 255), "Loading World Editor");
+
+        fg->AddLine(
+            ImVec2(winPos.x + 20.0f, winPos.y + 58.0f),
+            ImVec2(winMax.x - 20.0f, winPos.y + 58.0f),
+            IM_COL32(72, 168, 96, 110), 1.2f
+        );
+
+        std::string st = GetWorldEditorLoadStatus();
+        fg->AddText(ImVec2(winPos.x + 20.0f, winPos.y + 76.0f), IM_COL32(217, 224, 242, 255), st.c_str());
+
+        static int weDots = 0; if (ImGui::GetFrameCount() % 20 == 0) weDots = (weDots + 1) % 4;
+        std::string spinner = "Please wait"; for (int i = 0; i < weDots; i++) spinner += ".";
+        fg->AddText(ImVec2(winPos.x + 20.0f, winPos.y + 106.0f), IM_COL32(140, 148, 165, 220), spinner.c_str());
     }
 }
 
@@ -1728,7 +1832,7 @@ static void DrawBankExplorer() {
         if (g_TitleFont) ImGui::PopFont();
         ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 0.9f), "Asset Bank Editor and Mod Manager for Fable");
 
-        ImGui::TextDisabled("Version: 04.12.26");
+        ImGui::TextDisabled("Version: 16.12.26");
         ImGui::SameLine();
         ImGui::TextDisabled("|");
         ImGui::SameLine();
@@ -2210,6 +2314,13 @@ static void DrawBankExplorer() {
 
     if (g_CurrentAppState == EAppState::ModsManager) {
         DrawModManagerWindow();
+        return;
+    }
+
+    if (g_CurrentAppState == EAppState::WorldEditor) {
+        WorldEditor::DrawWorldEditorWindow([]() {
+            g_CurrentAppState = EAppState::Frontend;
+        });
         return;
     }
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.12f, 0.12f, 0.16f, 1.00f));

@@ -83,6 +83,14 @@ inline std::vector<DefHistoryNode> g_DefForwardHistory;
 
 inline bool g_IsNavigating = false;
 
+inline void ResetBankNavigationHistory() {
+    g_BankHistory.clear();
+    g_BankForwardHistory.clear();
+    g_DefHistory.clear();
+    g_DefForwardHistory.clear();
+    g_IsNavigating = false;
+}
+
 inline void PushBankHistory(int bankIdx, int subBankIdx, int entryIdx) {
     if (g_IsNavigating || bankIdx == -1) return;
     if (!g_BankHistory.empty() && g_BankHistory.back().BankIndex == bankIdx &&

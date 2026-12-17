@@ -55,6 +55,23 @@ struct LipSyncState {
 
 static LipSyncState g_LipSyncState;
 
+inline void ResetLipSyncState() {
+    if (g_LipSyncState.Stream) {
+        if (g_LipSyncState.Stream->is_open()) {
+            g_LipSyncState.Stream->close();
+        }
+        g_LipSyncState.Stream.reset();
+    }
+    g_LipSyncState.FilePath.clear();
+    g_LipSyncState.SubBanks.clear();
+    g_LipSyncState.SubBankMap.clear();
+    g_LipSyncState.CachedSubBankIndex = -1;
+    g_LipSyncState.CachedEntries.clear();
+    g_LipSyncState.PendingDeletes.clear();
+    g_LipSyncState.PendingAdds.clear();
+    g_LipSyncParser = CLipSyncParser();
+}
+
 inline std::string GetSubBankNameForSpeech(const std::string& speechBank) {
     std::string stem = speechBank;
     size_t ld = stem.find_last_of('.'); if (ld != std::string::npos) stem = stem.substr(0, ld);
@@ -68,7 +85,12 @@ inline std::string GetSubBankNameForSpeech(const std::string& speechBank) {
 
     if (!targetSuffix.empty() && !g_LipSyncState.SubBanks.empty()) {
         for (const auto& sb : g_LipSyncState.SubBanks) {
-            if (sb.Name.find(targetSuffix) != std::string::npos) return sb.Name;
+            std::string sbUpper = sb.Name;
+            std::transform(sbUpper.begin(), sbUpper.end(), sbUpper.begin(), ::toupper);
+            if (sbUpper.size() >= targetSuffix.size() &&
+                sbUpper.compare(sbUpper.size() - targetSuffix.size(), targetSuffix.size(), targetSuffix) == 0) {
+                return sb.Name;
+            }
         }
     }
     return "LIPSYNC_ENGLISH" + targetSuffix;
