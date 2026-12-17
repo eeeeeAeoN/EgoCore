@@ -249,7 +249,7 @@ struct CPSCEmitterGeneric : public CParticleComponent {
         CustomDirection.Y = (stream.ReadULONG() & 0xFF) / 255.0f * 2.0f - 1.0f;
         CustomDirection.Z = (stream.ReadULONG() & 0xFF) / 255.0f * 2.0f - 1.0f;
 
-        EmitterTimelineSecs = stream.ReadULONG() / 32767.0f * 30.0f;
+        EmitterTimelineSecs = stream.ReadULONG() / 32767.0f * 300.0f;
         UseRandom3DDirection = stream.ReadEBOOL();
 
         EmitterLifeSecs = stream.ReadULONG() / 32767.0f * 300.0f;

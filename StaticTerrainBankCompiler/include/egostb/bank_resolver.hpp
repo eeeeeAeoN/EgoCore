@@ -33,9 +33,24 @@ struct TextureBankEntry {
     uint32_t size = 0;
     uint16_t width = 0;
     uint16_t height = 0;
+    uint16_t frameWidth = 0;
+    uint16_t frameHeight = 0;
+    uint16_t frameCount = 1;
+    uint8_t flags = 0;
+    uint32_t frameDataSize = 0;
     uint32_t format = 0;
+    uint32_t mipSize0 = 0;
     uint8_t transparencyType = 0;
     uint8_t colourDepth = 0;
+};
+
+struct MeshBankEntry {
+    uint32_t id = 0;
+    uint32_t type = 0;
+    uint32_t offset = 0;
+    uint32_t size = 0;
+    std::vector<uint32_t> lodSizes;
+    std::vector<float> lodErrors;
 };
 
 struct DecodedTextureMip {
@@ -77,10 +92,35 @@ public:
     size_t textureCount() const { return m_textureIds.size(); }
     size_t meshCount() const { return m_meshIds.size(); }
 
+    std::vector<std::string> getAllTextureNames() const {
+        std::vector<std::string> out;
+        out.reserve(m_textureBankEntriesByName.size() + m_textureIds.size());
+        for (const auto& kv : m_textureBankEntriesByName) out.push_back(kv.first);
+        if (out.empty()) {
+            for (const auto& kv : m_textureIds) out.push_back(kv.first);
+        }
+        return out;
+    }
+
     const DecodedTexture* getDecodedTexture(uint32_t id) const;
     const DecodedTexture* getDecodedTexture(const std::string& name) const;
 
+    bool getRawTextureData(uint32_t id, uint16_t& outW, uint16_t& outH, TextureFormat& outFmt, std::vector<uint8_t>& outRaw) const;
+    bool getRawTextureData(const std::string& name, uint16_t& outW, uint16_t& outH, TextureFormat& outFmt, std::vector<uint8_t>& outRaw) const;
+    bool getTextureEntryInfo(uint32_t id, TextureBankEntry& outEntry) const;
+    bool getRawTextureFullBlob(uint32_t id, std::vector<uint8_t>& outRaw) const;
+
+    bool getRawMeshData(uint32_t id, std::vector<uint8_t>& outRaw, uint32_t& outType) const;
+    bool getRawMeshData(const std::string& name, std::vector<uint8_t>& outRaw, uint32_t& outType) const;
+    bool getRawMeshDataLOD(uint32_t id, uint32_t lodIndex, std::vector<uint8_t>& outRaw, uint32_t& outType) const;
+    bool getRawMeshDataLOD(const std::string& name, uint32_t lodIndex, std::vector<uint8_t>& outRaw, uint32_t& outType) const;
+    uint32_t getMeshLODCount(uint32_t id) const;
+    uint32_t getMeshLODCount(const std::string& name) const;
+    bool getMeshLODErrors(uint32_t id, std::vector<float>& outErrors) const;
+    bool getMeshLODErrors(const std::string& name, std::vector<float>& outErrors) const;
+
     const std::string& getTextureBankPath() const { return m_textureBankPath; }
+    const std::string& getMeshBankPath() const { return m_meshBankPath; }
 
     void clear();
 
@@ -93,8 +133,12 @@ private:
     std::string m_textureBankPath;
     std::unordered_map<uint32_t, TextureBankEntry> m_textureBankEntries;
     std::unordered_map<std::string, TextureBankEntry> m_textureBankEntriesByName;
+    std::string m_meshBankPath;
+    std::unordered_map<uint32_t, MeshBankEntry> m_meshBankEntries;
+    std::unordered_map<std::string, MeshBankEntry> m_meshBankEntriesByName;
     mutable std::shared_mutex m_decodeMutex;
     mutable std::ifstream m_textureBankFile;
+    mutable std::ifstream m_meshBankFile;
     mutable std::unordered_map<uint32_t, DecodedTexture> m_decodedTextures;
 };
 

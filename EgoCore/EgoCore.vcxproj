@@ -112,6 +112,16 @@
     <ClInclude Include="Utilities\stb_image_resize.h" />
     <ClInclude Include="Utilities\stb_image_write.h" />
     <ClInclude Include="Utilities\Utils.h" />
+    <ClInclude Include="WorldEditor\EnvironmentSystem.h" />
+    <ClInclude Include="WorldEditor\FloraRenderer.h" />
+    <ClInclude Include="WorldEditor\LandscapeRenderer.h" />
+    <ClInclude Include="WorldEditor\ObjectDefManager.h" />
+    <ClInclude Include="WorldEditor\ObjectRenderer.h" />
+    <ClInclude Include="WorldEditor\SkyRenderer.h" />
+    <ClInclude Include="WorldEditor\TerrainAssets.h" />
+    <ClInclude Include="WorldEditor\WaterRenderer.h" />
+    <ClInclude Include="WorldEditor\WldParser.h" />
+    <ClInclude Include="WorldEditor\WorldEditorUI.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp" />

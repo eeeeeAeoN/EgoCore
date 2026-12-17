@@ -21,6 +21,8 @@
 #include <chrono>
 #include <set>
 #include <map>
+#include <unordered_map>
+#include <unordered_set>
 #include <thread>
 #include <atomic>
 
@@ -292,6 +294,97 @@ static void appendMapSubheaderToCommonStream(
     // 5. HeaderEndPtr
     int32_t headerEndPtr = static_cast<int32_t>(stream.size());
     std::memcpy(stream.data() + subheaderStart + 88, &headerEndPtr, 4);
+}
+
+// Parses __STATIC_MAP_COMMON_HEADER__ from an existing retail _RT.stb so unchanged maps can be reused verbatim during incremental patching.
+static bool parseExistingCommonHeader(
+    const std::vector<uint8_t>& commonPayload,
+    std::unordered_map<std::string, RetailMapSubheaderConfig>& outByLowerName)
+{
+    outByLowerName.clear();
+    if (commonPayload.size() < 4) return false;
+
+    uint32_t numMaps = 0;
+    std::memcpy(&numMaps, commonPayload.data(), 4);
+    if (numMaps == 0 || numMaps > 4096) return false;
+
+    struct DirItem { std::string name; uint32_t subPtr = 0; };
+    std::vector<DirItem> dir;
+    dir.reserve(numMaps);
+
+    size_t pos = 4;
+    for (uint32_t i = 0; i < numMaps; ++i) {
+        size_t nul = pos;
+        while (nul < commonPayload.size() && commonPayload[nul] != 0) ++nul;
+        if (nul + 5 > commonPayload.size()) return false;
+        DirItem di;
+        di.name.assign(reinterpret_cast<const char*>(commonPayload.data() + pos), nul - pos);
+        pos = nul + 1;
+        std::memcpy(&di.subPtr, commonPayload.data() + pos, 4);
+        pos += 4;
+        dir.push_back(std::move(di));
+    }
+
+    for (const auto& di : dir) {
+        size_t off = di.subPtr;
+        if (off + 92 > commonPayload.size()) return false;
+        const uint8_t* info = commonPayload.data() + off;
+
+        RetailMapSubheaderConfig rc;
+        rc.canonicalName = di.name;
+        int32_t bankIdx = 0, mw = 0, mh = 0, wx = 0, wy = 0, landscapePtr = 0, ldPtr = 0;
+        std::memcpy(&bankIdx, info + 4, 4);
+        std::memcpy(&rc.edgeHeightFileSize, info + 8, 4);
+        std::memcpy(&mw, info + 12, 4);
+        std::memcpy(&mh, info + 16, 4);
+        std::memcpy(&wx, info + 20, 4);
+        std::memcpy(&wy, info + 24, 4);
+        std::memcpy(&landscapePtr, info + 32, 4);
+        std::memcpy(&ldPtr, info + 36, 4);
+        std::memcpy(&rc.shorePointArraySize, info + 44, 4);
+        std::memcpy(&rc.shorePointArrayStart, info + 48, 4);
+        std::memcpy(&rc.levelChecksum, info + 52, 4);
+        std::memcpy(&rc.checksumBlockFilePtr, info + 56, 4);
+        std::memcpy(&rc.checksumBlockFileSize, info + 60, 4);
+
+        float bounds[6] = {};
+        std::memcpy(bounds, info + 64, 24);
+        rc.bankFileIndex = static_cast<uint32_t>(bankIdx);
+        rc.mapWidth = mw;
+        rc.mapHeight = mh;
+        rc.worldX = wx;
+        rc.worldY = wy;
+        rc.minHeight = bounds[2];
+        rc.maxHeight = bounds[5];
+
+        if (landscapePtr > 0 && static_cast<size_t>(landscapePtr) + 20 <= commonPayload.size()) {
+            const uint8_t* mhPtr = commonPayload.data() + landscapePtr;
+            int32_t patchesPos = 0, ptPos = 0, ptSize = 0;
+            std::memcpy(&patchesPos, mhPtr + 8, 4);
+            std::memcpy(&ptPos, mhPtr + 12, 4);
+            std::memcpy(&ptSize, mhPtr + 16, 4);
+            rc.patchesPos = static_cast<uint32_t>(patchesPos);
+            rc.patchTreePos = static_cast<uint32_t>(ptPos);
+            rc.patchTreeSize = static_cast<uint32_t>(ptSize);
+        }
+
+        if (ldPtr > 0 && static_cast<size_t>(ldPtr) + 12 <= commonPayload.size()) {
+            const uint8_t* ldp = commonPayload.data() + ldPtr;
+            int32_t ldDataPos = 0, ldDataSize = 0, ldHasTree = 0;
+            std::memcpy(&ldDataPos, ldp + 0, 4);
+            std::memcpy(&ldDataSize, ldp + 4, 4);
+            std::memcpy(&ldHasTree, ldp + 8, 4);
+            if (ldHasTree != 0 && ldDataSize > 0 && ldDataPos >= 0 &&
+                static_cast<size_t>(ldDataPos) + static_cast<size_t>(ldDataSize) <= commonPayload.size()) {
+                rc.localDetailData.assign(
+                    commonPayload.begin() + ldDataPos,
+                    commonPayload.begin() + ldDataPos + ldDataSize);
+            }
+        }
+
+        outByLowerName[toLower(di.name)] = std::move(rc);
+    }
+    return !outByLowerName.empty();
 }
 
 static std::vector<uint8_t> buildSubheader(const SubheaderConfig& cfg) {
@@ -1533,6 +1626,93 @@ CompileResult StbCompiler::compileWorld(const CompilerConfig& inConfig) {
             }
         }
         secShore = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - shoreT0).count();
+
+        // 12b. Incremental Patch Setup: if requested & existing _RT.stb is readable, reuse unchanged maps verbatim!
+        bool useIncremental = false;
+        BBBArchive existingStbArchive;
+        BBBArchive existingIsmArchive;
+        std::unordered_map<std::string, size_t> existingStbByLowerName;
+        std::unordered_map<std::string, size_t> existingIsmByLowerName;
+        std::unordered_map<std::string, RetailMapSubheaderConfig> existingSubheaders;
+        std::unordered_set<int> dirtyMapIndices;
+
+        if (config.incrementalPatch && config.retailMode && !config.dirtyMapNames.empty() && fs::exists(outStbPath)) {
+            try {
+                reportProgress(0.20f, "Loading existing STB for incremental patch...");
+                existingStbArchive = BBBArchive::read(outStbPath);
+                const BBBEntry* commonHdrEntry = nullptr;
+                for (size_t ei = 0; ei < existingStbArchive.entries.size(); ++ei) {
+                    const auto& e = existingStbArchive.entries[ei];
+                    if (e.name == "__STATIC_MAP_COMMON_HEADER__") {
+                        commonHdrEntry = &e;
+                    } else if (!e.name.empty()) {
+                        existingStbByLowerName[toLower(e.name)] = ei;
+                    }
+                }
+                if (commonHdrEntry && parseExistingCommonHeader(commonHdrEntry->payload, existingSubheaders)) {
+                    fs::path existingIsmPath = fs::path(outStbPath).parent_path() / (wldStem + "_RT.ism");
+                    if (config.outputIsm && fs::exists(existingIsmPath)) {
+                        try {
+                            existingIsmArchive = BBBArchive::read(existingIsmPath);
+                            for (size_t ei = 0; ei < existingIsmArchive.entries.size(); ++ei) {
+                                if (!existingIsmArchive.entries[ei].name.empty()) {
+                                    existingIsmByLowerName[toLower(existingIsmArchive.entries[ei].name)] = ei;
+                                }
+                            }
+                        } catch (...) {
+                            existingIsmByLowerName.clear();
+                        }
+                    }
+
+                    // Match dirtyMapNames against canonicalName or file stem (case-insensitive)
+                    std::unordered_set<std::string> dirtyKeyLow;
+                    for (const auto& dn : config.dirtyMapNames) {
+                        std::string dl = toLower(normalizeSeparators(dn));
+                        if (!dl.empty()) {
+                            dirtyKeyLow.insert(dl);
+                            dirtyKeyLow.insert(toLower(fs::path(dn).stem().string()));
+                        }
+                    }
+
+                    for (int mIdx : finalMapOrder) {
+                        const auto& meta = mapMetas[mIdx - 1];
+                        std::string canonLow = toLower(meta.canonicalName);
+                        std::string stemLow = toLower(fs::path(meta.canonicalName).stem().string());
+                        if (dirtyKeyLow.count(canonLow) || dirtyKeyLow.count(stemLow)) {
+                            dirtyMapIndices.insert(mIdx);
+                        }
+                    }
+
+                    // Expand dirty set to immediate border neighbors (within 2m) so cross-map seams & water borders stay seamless
+                    std::vector<int> baseDirty(dirtyMapIndices.begin(), dirtyMapIndices.end());
+                    for (int dm : baseDirty) {
+                        const auto& dMeta = mapMetas[dm - 1];
+                        int dx0 = dMeta.mapX - 2, dx1 = dMeta.mapX + dMeta.width + 2;
+                        int dy0 = dMeta.mapY - 2, dy1 = dMeta.mapY + dMeta.height + 2;
+                        for (int mIdx : finalMapOrder) {
+                            if (dirtyMapIndices.count(mIdx)) continue;
+                            const auto& nMeta = mapMetas[mIdx - 1];
+                            bool overlapX = (nMeta.mapX <= dx1) && (nMeta.mapX + nMeta.width >= dx0);
+                            bool overlapY = (nMeta.mapY <= dy1) && (nMeta.mapY + nMeta.height >= dy0);
+                            if (overlapX && overlapY) {
+                                dirtyMapIndices.insert(mIdx);
+                            }
+                        }
+                    }
+
+                    useIncremental = !dirtyMapIndices.empty();
+                    result.usedIncremental = useIncremental;
+                    if (useIncremental) {
+                        log("Incremental STB patch active: recompiling " + std::to_string(dirtyMapIndices.size()) +
+                            " dirty/neighbor map(s), reusing unchanged maps from existing STB.");
+                    }
+                }
+            } catch (const std::exception& ex) {
+                log(std::string("Incremental STB read failed (falling back to full recompile): ") + ex.what());
+                useIncremental = false;
+            }
+        }
+
         // 13. Pass 1: Compile each map in optimal Morton build order
         for (size_t orderIdx = 0; orderIdx < finalMapOrder.size(); ++orderIdx) {
             checkCancel();
@@ -1545,6 +1725,49 @@ CompileResult StbCompiler::compileWorld(const CompilerConfig& inConfig) {
                 log("Warning: Map " + std::to_string(orderIdx + 1) + "/" + std::to_string(finalMapOrder.size()) +
                     " (" + meta.canonicalName + ") .lev not found on disk. Skipping.");
                 continue;
+            }
+
+            // Fast incremental reuse path for unchanged maps
+            if (useIncremental && !dirtyMapIndices.count(m)) {
+                std::string canonLow = toLower(meta.canonicalName);
+                auto itStb = existingStbByLowerName.find(canonLow);
+                auto itSub = existingSubheaders.find(canonLow);
+                if (itStb != existingStbByLowerName.end() && itSub != existingSubheaders.end()) {
+                    const auto& prevSub = itSub->second;
+                    if (prevSub.worldX == meta.mapX && prevSub.worldY == meta.mapY &&
+                        prevSub.mapWidth == meta.width && prevSub.mapHeight == meta.height) {
+                        BBBEntry outEntry = existingStbArchive.entries[itStb->second];
+                        outEntry.id = static_cast<uint32_t>(outArchive.entries.size() + 1);
+                        outEntry.extra = {};
+
+                        RetailMapSubheaderConfig rc = prevSub;
+                        rc.canonicalName = meta.canonicalName;
+                        rc.bankFileIndex = outEntry.id;
+
+                        // Reuse ISM entry if available (otherwise use freshly built ISM)
+                        BBBEntry ismEntry;
+                        auto itIsm = existingIsmByLowerName.find(canonLow);
+                        if (itIsm != existingIsmByLowerName.end()) {
+                            ismEntry = existingIsmArchive.entries[itIsm->second];
+                            ismEntry.id = static_cast<uint32_t>(ismArchive.entries.size() + 1);
+                        } else {
+                            ismEntry.id = static_cast<uint32_t>(ismArchive.entries.size() + 1);
+                            ismEntry.type = 0;
+                            ismEntry.devType = 1;
+                            ismEntry.name = meta.canonicalName;
+                            ismEntry.devName = meta.canonicalName;
+                            ismEntry.payload = std::move(meta.ismResult.entryPayload);
+                            rc.edgeHeightFileSize = meta.ismResult.edgeHeightFileSize;
+                            rc.shorePointArraySize = meta.ismResult.shorePointArraySize;
+                            rc.shorePointArrayStart = meta.ismResult.shorePointArrayStart;
+                        }
+                        ismArchive.entries.push_back(std::move(ismEntry));
+                        retailConfigs.push_back(std::move(rc));
+                        outArchive.entries.push_back(std::move(outEntry));
+                        result.mapsReused++;
+                        continue;
+                    }
+                }
             }
 
             float mapProgress = 0.22f + 0.70f * (static_cast<float>(orderIdx) / static_cast<float>(finalMapOrder.size()));

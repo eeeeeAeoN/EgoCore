@@ -158,6 +158,19 @@ static std::string CreateCommentMaskedString(const std::string& input) {
 
 inline void ScanSoundBanks() {
     g_AvailableSoundBanks.clear();
+
+    auto addUniqueBank = [&](const std::string& val) {
+        if (val.empty()) return;
+        std::string valLower = val;
+        std::transform(valLower.begin(), valLower.end(), valLower.begin(), ::tolower);
+        for (const auto& s : g_AvailableSoundBanks) {
+            std::string sLower = s;
+            std::transform(sLower.begin(), sLower.end(), sLower.begin(), ::tolower);
+            if (sLower == valLower) return;
+        }
+        g_AvailableSoundBanks.push_back(val);
+    };
+
     if (g_DefWorkspace.CategorizedDefs.count("SOUND_SETUP")) {
         const auto& entries = g_DefWorkspace.CategorizedDefs["SOUND_SETUP"];
         for (const auto& entry : entries) {
@@ -175,20 +188,42 @@ inline void ScanSoundBanks() {
                     auto end = std::sregex_iterator();
 
                     for (std::sregex_iterator i = begin; i != end; ++i) {
-                        std::smatch match = *i;
-                        std::string val = match[1].str();
-                        bool exists = false;
-                        for (const auto& s : g_AvailableSoundBanks) if (s == val) exists = true;
-                        if (!exists) g_AvailableSoundBanks.push_back(val);
+                        addUniqueBank((*i)[1].str());
                     }
                 }
                 break;
             }
         }
     }
+
+    // Also discover any .lut speech banks present on disk under Data\Lang\<Lang>\
+    // so all installed dialogue banks (including dialogue2.lut and scriptdialogue2.lut) are always available.
+    std::string root = !g_DefWorkspace.RootPath.empty() ? g_DefWorkspace.RootPath : g_AppConfig.GameRootPath;
+    if (!root.empty()) {
+        const char* langs[] = { "English", "French", "Italian", "Chinese", "German", "Korean", "Japanese", "Spanish" };
+        for (const char* l : langs) {
+            std::string langDir = root + "\\Data\\Lang\\" + std::string(l);
+            if (!fs::exists(langDir)) continue;
+            try {
+                for (const auto& f : fs::directory_iterator(langDir)) {
+                    if (!f.is_regular_file()) continue;
+                    std::string ext = f.path().extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                    if (ext == ".lut") {
+                        addUniqueBank(f.path().filename().string());
+                    }
+                }
+            }
+            catch (...) {}
+            break;
+        }
+    }
+
     if (g_AvailableSoundBanks.empty()) {
         g_AvailableSoundBanks.push_back("dialogue.lut");
+        g_AvailableSoundBanks.push_back("dialogue2.lut");
         g_AvailableSoundBanks.push_back("scriptdialogue.lut");
+        g_AvailableSoundBanks.push_back("scriptdialogue2.lut");
     }
 }
 
