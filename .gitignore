@@ -364,3 +364,5 @@ FodyWeavers.xsd
 # FableDefs compiler build output
 FableDefs/build/
 FableDefs/obj/
+/docs
+/EgoCore_World_Editor_Tutorial.pdf
