@@ -31,9 +31,11 @@ enum class EThingAttachMode : int {
     ParentChild = 4,           // ParentUID
     Village = 5,               // CTCVillageMember -> VillageUID
     ActivationReceptor = 6,    // CTCActivationTrigger -> ReceptorUID
-    RegionEntranceToExit = 7,  // CTCDRegionExit -> EntranceConnectedToUID
-    TrackNodeLink = 8,         // CTCPreCalculatedNavigationRoute -> LinkedToUID1 / LinkedToUID2
-    ScriptedHookToEntrance = 9 // CTCActionUseScriptedHook -> EntranceConnectedToUID
+    RegionEntranceToExit = 7,           // CTCDRegionExit -> EntranceConnectedToUID
+    TrackNodeLink = 8,                  // CTCPreCalculatedNavigationRoute -> LinkedToUID1 / LinkedToUID2
+    ScriptedHookToEntrance = 9,         // CTCActionUseScriptedHook -> EntranceConnectedToUID
+    ScriptedHookSpawnTeleportMarker = 10, // Click terrain -> spawn global REGION_ENTRANCE_POINT & link CTCActionUseScriptedHook
+    RegionExitSpawnEntrance = 11          // Click terrain -> spawn global REGION_ENTRANCE_POINT & link CTCDRegionExit
 };
 
 struct ViableAttachOption {
@@ -54,6 +56,8 @@ inline const char* ThingAttachModeName(EThingAttachMode m) {
     case EThingAttachMode::RegionEntranceToExit: return "Region Exit -> Entrance";
     case EThingAttachMode::TrackNodeLink:        return "Track Node Link (UID1/UID2)";
     case EThingAttachMode::ScriptedHookToEntrance: return "Scripted Hook -> Region Entrance";
+    case EThingAttachMode::ScriptedHookSpawnTeleportMarker: return "Spawn & Link Global Teleport Marker";
+    case EThingAttachMode::RegionExitSpawnEntrance: return "Spawn & Link Region Entrance";
     default:                                     return "?";
     }
 }
@@ -74,6 +78,11 @@ public:
     bool questsLoaded = false;
     std::string questsLoadedRoot;
     char questAddFilter[128] = "";
+
+    // On-screen helpers & tooltips (linked with WorldEditorUI's "Show On-Screen Tooltips & Helpers")
+    bool showOnScreenTooltips = true;
+    bool showSpotlightCones = true;
+    bool showRadiusHelpers = true;
 
     // Create / Place New Thing options (Shift+Click to place while in SelectAndPlace #19)
     std::string placeCategory = "ALL";
@@ -156,6 +165,7 @@ public:
     std::vector<WorldEntranceInfo> worldEntrances;
     std::string worldEntrancesLoadedWld;
     char hookEntranceFilter[128] = "";
+    char exitEntranceFilter[128] = "";
 
     void EnsureWorldEntrancesLoaded(const WldWorld& world) {
         if (!world.loaded || world.filePath.empty()) return;
@@ -1369,6 +1379,113 @@ public:
         return newIdx;
     }
 
+    int FindExactTngMapIndex(const LandscapeRenderer& renderer, const ObjectRenderer& objs, float wx, float wz) const {
+        const auto& tngFiles = objs.GetTngFiles();
+        if (tngFiles.empty()) return -1;
+        for (const auto& c : renderer.GetChunks()) {
+            float minX = c.baseX;
+            float maxX = c.baseX + (c.width - 1) * c.stepX;
+            float minZ = c.baseZ;
+            float maxZ = c.baseZ + (c.height - 1) * c.stepZ;
+            if (wx >= minX - 0.5f && wx <= maxX + 0.5f && wz >= minZ - 0.5f && wz <= maxZ + 0.5f) {
+                for (int mi = 0; mi < static_cast<int>(tngFiles.size()); ++mi) {
+                    if (std::fabs(tngFiles[mi].baseX - c.baseX) < 0.5f &&
+                        std::fabs(tngFiles[mi].baseZ - c.baseZ) < 0.5f) {
+                        return mi;
+                    }
+                }
+            }
+        }
+        return objs.FindMapIndexForWorldPos(wx, wz);
+    }
+
+    // Spawns a global REGION_ENTRANCE_POINT (IsLoadableGlobal TRUE) at worldPos on whichever loaded map
+    // contains it, and links sourceThingIdx's CTCActionUseScriptedHook or CTCDRegionExit to its UID.
+    int SpawnAndLinkGlobalMarkerAt(
+        LandscapeRenderer& renderer,
+        int sourceThingIdx,
+        const DirectX::XMFLOAT3& worldPos,
+        const ObjectDefManager& objDefs,
+        bool isScriptedHook)
+    {
+        auto& objs = renderer.GetObjects();
+        auto& recs = objs.GetTngRecords();
+        if (sourceThingIdx < 0 || sourceThingIdx >= static_cast<int>(recs.size()) || objs.GetTngFiles().empty()) {
+            statusMsg = "No loaded .tng file to spawn marker into.";
+            return -1;
+        }
+        int dstMapIdx = FindExactTngMapIndex(renderer, objs, worldPos.x, worldPos.z);
+        if (dstMapIdx < 0 || dstMapIdx >= static_cast<int>(objs.GetTngFiles().size())) {
+            statusMsg = "Clicked coordinate is outside loaded maps.";
+            return -1;
+        }
+
+        const std::string defName = objDefs.Find("REGION_ENTRANCE_POINT") ? "REGION_ENTRANCE_POINT" : "MARKER_GLOBAL";
+        const ObjectGraphicDef* def = objDefs.Find(defName);
+
+        PushSnapshotBeforeEdit(objs, isScriptedHook ? "Spawn & Link Teleport Marker" : "Spawn & Link Region Entrance");
+
+        const auto& fm = objs.GetTngFiles()[dstMapIdx];
+        float sx = (std::fabs(fm.stepX) > 1e-5f) ? fm.stepX : 1.0f;
+        float sz = (std::fabs(fm.stepZ) > 1e-5f) ? fm.stepZ : 1.0f;
+
+        TngThingRecord rec;
+        rec.mapIndex = dstMapIdx;
+        rec.sectionName = "NULL";
+        rec.category = (defName == "REGION_ENTRANCE_POINT") ? "Thing" : InferCategoryFromDef(def);
+        rec.player = 4;
+        rec.uid = objs.GenerateUniqueThingUID();
+        rec.defType = defName;
+        rec.scriptName = "NULL";
+        rec.scriptData = "\"NULL\"";
+        rec.thingGamePersistent = false;
+        rec.thingLevelPersistent = false;
+        rec.posFable = { (worldPos.x - fm.baseX) / sx, (worldPos.z - fm.baseZ) / sz, worldPos.y };
+        rec.fwdFable = { 0.0f, 1.0f, 0.0f };
+        rec.upFable  = { 0.0f, 0.0f, 1.0f };
+        rec.hasHealth = false;
+
+        PopulateDefaultCTCsForNewThing(rec, def);
+
+        int newIdx = objs.AddThingRecord(std::move(rec));
+        if (newIdx < 0) return -1;
+
+        auto& recsAfter = objs.GetTngRecords();
+        auto& src = recsAfter[sourceThingIdx];
+        const auto& dst = recsAfter[newIdx];
+        const auto& files = objs.GetTngFiles();
+
+        uint64_t targetUid = dst.uid;
+        if (src.mapIndex != dst.mapIndex && dst.mapIndex >= 0 && dst.mapIndex < static_cast<int>(files.size())) {
+            targetUid = CalcGlobalThingUID(files[dst.mapIndex].mapUID, dst.uid);
+        }
+        std::string uidStr = std::to_string(targetUid);
+
+        if (isScriptedHook) {
+            auto& blk = src.GetOrAddCtc("CTCActionUseScriptedHook");
+            if (blk.GetProp("Usable").empty()) blk.SetProp("Usable", "TRUE");
+            blk.SetProp("VersionNumber", "1");
+            blk.SetProp("TeleportToRegionEntrance", "TRUE");
+            blk.SetProp("EntranceConnectedToUID", uidStr);
+        }
+        else {
+            auto& blk = src.GetOrAddCtc("CTCDRegionExit");
+            if (blk.GetProp("Active").empty()) {
+                blk.SetProp("Active", "TRUE");
+                blk.SetProp("Radius", "3.0");
+                blk.SetProp("MessageRadius", "8.0");
+                blk.SetProp("ReversedOnMiniMap", "FALSE");
+                blk.SetProp("HiddenOnMiniMap", "FALSE");
+            }
+            blk.SetProp("EntranceConnectedToUID", uidStr);
+        }
+
+        objs.MarkThingMapDirty(sourceThingIdx);
+        objs.MarkThingMapDirty(newIdx);
+        statusMsg = "Spawned global " + defName + " (UID " + uidStr + ") and linked.";
+        return newIdx;
+    }
+
     // Spawns placeDefType evenly along objectSpline with automatic tangent rotation + offset + optional auto-tilt
     int PlaceObjectsAlongSpline(LandscapeRenderer& renderer, const ObjectDefManager& objDefs) {
         auto& objs = renderer.GetObjects();
@@ -1500,37 +1617,88 @@ public:
             else {
                 renderer.suppressRightDragLook = false;
                 gizmo.selectedThingIdx = attachSourceIdx;
-                int hoveredThing = isHovered ? pickThingUnderCursor() : -1;
-                const auto& srcTh = objs.GetThings()[attachSourceIdx];
-                ImVec2 s0;
-                if (renderer.ProjectWorldToScreen({ srcTh.worldPos.x, srcTh.worldPos.y + 0.8f, srcTh.worldPos.z },
-                        canvasPos.x, canvasPos.y, canvasSize.x, canvasSize.y, s0.x, s0.y)) {
-                    ImVec2 s1 = io.MousePos;
-                    ImU32 lineCol = IM_COL32(80, 175, 255, 240);
-                    if (hoveredThing >= 0 && hoveredThing != attachSourceIdx) {
-                        const auto& hTh = objs.GetThings()[hoveredThing];
-                        renderer.ProjectWorldToScreen({ hTh.worldPos.x, hTh.worldPos.y + 0.8f, hTh.worldPos.z },
-                            canvasPos.x, canvasPos.y, canvasSize.x, canvasSize.y, s1.x, s1.y);
-                        lineCol = IM_COL32(95, 245, 150, 255);
-                        dl->AddCircle(s1, 12.0f, lineCol, 20, 2.6f);
+                const bool isSpawnMarkerMode =
+                    (attachMode == EThingAttachMode::ScriptedHookSpawnTeleportMarker ||
+                     attachMode == EThingAttachMode::RegionExitSpawnEntrance);
+
+                if (isSpawnMarkerMode) {
+                    const auto& srcTh = objs.GetThings()[attachSourceIdx];
+                    DirectX::XMFLOAT3 hit = {};
+                    bool hasHit = isHovered && pickTerrain(hit);
+                    if (hasHit && constantHeight) hit.y = placeHeight;
+
+                    ImVec2 s0;
+                    bool hasS0 = renderer.ProjectWorldToScreen({ srcTh.worldPos.x, srcTh.worldPos.y + 0.8f, srcTh.worldPos.z },
+                        canvasPos.x, canvasPos.y, canvasSize.x, canvasSize.y, s0.x, s0.y);
+
+                    if (hasHit) {
+                        ImVec2 sHit;
+                        if (renderer.ProjectWorldToScreen(hit, canvasPos.x, canvasPos.y, canvasSize.x, canvasSize.y, sHit.x, sHit.y)) {
+                            if (hasS0) dl->AddLine(s0, sHit, IM_COL32(75, 235, 255, 235), 2.5f);
+                            dl->AddCircle(sHit, 11.0f, IM_COL32(75, 235, 255, 255), 24, 2.4f);
+                            dl->AddCircleFilled(sHit, 3.8f, IM_COL32(95, 250, 170, 255));
+                            char pbuf[160];
+                            snprintf(pbuf, sizeof(pbuf), "Click to Spawn & Link Global Marker (%.1f, %.1f, %.1f)",
+                                hit.x, hit.z, hit.y);
+                            dl->AddText(ImVec2(sHit.x + 13.0f, sHit.y - 16.0f), IM_COL32(15, 15, 18, 230), pbuf);
+                            dl->AddText(ImVec2(sHit.x + 12.0f, sHit.y - 17.0f), IM_COL32(115, 245, 255, 255), pbuf);
+                        }
                     }
-                    dl->AddLine(s0, s1, lineCol, 2.5f);
+
+                    char bbuf[240];
+                    snprintf(bbuf, sizeof(bbuf), "SPAWN & LINK: %s  |  Click terrain anywhere in loaded maps  (ESC to cancel)", attachBannerLabel.c_str());
+                    ImVec2 bsz = ImGui::CalcTextSize(bbuf);
+                    ImVec2 bMin(canvasPos.x + (canvasSize.x - bsz.x) * 0.5f - 10.0f, canvasPos.y + 42.0f);
+                    ImVec2 bMax(bMin.x + bsz.x + 20.0f, bMin.y + bsz.y + 10.0f);
+                    dl->AddRectFilled(bMin, bMax, IM_COL32(16, 48, 68, 230), 5.0f);
+                    dl->AddRect(bMin, bMax, IM_COL32(85, 225, 255, 230), 5.0f, 0, 1.5f);
+                    dl->AddText(ImVec2(bMin.x + 10.0f, bMin.y + 5.0f), IM_COL32(225, 248, 255, 255), bbuf);
+
+                    if (hasHit && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        bool isHook = (attachMode == EThingAttachMode::ScriptedHookSpawnTeleportMarker);
+                        int spawnedIdx = SpawnAndLinkGlobalMarkerAt(renderer, attachSourceIdx, hit, objDefs, isHook);
+                        if (spawnedIdx >= 0) {
+                            StopAttaching();
+                        }
+                    }
                 }
+                else {
+                    int hoveredThing = isHovered ? pickThingUnderCursor() : -1;
+                    const auto& srcTh = objs.GetThings()[attachSourceIdx];
+                    ImVec2 s0;
+                    if (renderer.ProjectWorldToScreen({ srcTh.worldPos.x, srcTh.worldPos.y + 0.8f, srcTh.worldPos.z },
+                            canvasPos.x, canvasPos.y, canvasSize.x, canvasSize.y, s0.x, s0.y)) {
+                        ImVec2 s1 = io.MousePos;
+                        ImU32 lineCol = IM_COL32(80, 175, 255, 240);
+                        if (hoveredThing >= 0 && hoveredThing != attachSourceIdx) {
+                            const auto& hTh = objs.GetThings()[hoveredThing];
+                            renderer.ProjectWorldToScreen({ hTh.worldPos.x, hTh.worldPos.y + 0.8f, hTh.worldPos.z },
+                                canvasPos.x, canvasPos.y, canvasSize.x, canvasSize.y, s1.x, s1.y);
+                            lineCol = IM_COL32(95, 245, 150, 255);
+                            dl->AddCircle(s1, 12.0f, lineCol, 20, 2.6f);
+                        }
+                        dl->AddLine(s0, s1, lineCol, 2.5f);
+                    }
 
-                // Prominent top banner showing active attach mode
-                char bbuf[220];
-                snprintf(bbuf, sizeof(bbuf), "LINKING: %s  |  Click target Things in 3D to toggle  (ESC to stop)", attachBannerLabel.c_str());
-                ImVec2 bsz = ImGui::CalcTextSize(bbuf);
-                ImVec2 bMin(canvasPos.x + (canvasSize.x - bsz.x) * 0.5f - 10.0f, canvasPos.y + 42.0f);
-                ImVec2 bMax(bMin.x + bsz.x + 20.0f, bMin.y + bsz.y + 10.0f);
-                dl->AddRectFilled(bMin, bMax, IM_COL32(20, 42, 72, 225), 5.0f);
-                dl->AddRect(bMin, bMax, IM_COL32(95, 185, 255, 220), 5.0f, 0, 1.5f);
-                dl->AddText(ImVec2(bMin.x + 10.0f, bMin.y + 5.0f), IM_COL32(225, 240, 255, 255), bbuf);
+                    // Prominent top banner showing active attach mode
+                    char bbuf[220];
+                    snprintf(bbuf, sizeof(bbuf), "LINKING: %s  |  Click target Things in 3D to toggle  (ESC to stop)", attachBannerLabel.c_str());
+                    ImVec2 bsz = ImGui::CalcTextSize(bbuf);
+                    ImVec2 bMin(canvasPos.x + (canvasSize.x - bsz.x) * 0.5f - 10.0f, canvasPos.y + 42.0f);
+                    ImVec2 bMax(bMin.x + bsz.x + 20.0f, bMin.y + bsz.y + 10.0f);
+                    dl->AddRectFilled(bMin, bMax, IM_COL32(20, 42, 72, 225), 5.0f);
+                    dl->AddRect(bMin, bMax, IM_COL32(95, 185, 255, 220), 5.0f, 0, 1.5f);
+                    dl->AddText(ImVec2(bMin.x + 10.0f, bMin.y + 5.0f), IM_COL32(225, 240, 255, 255), bbuf);
 
-                if (isHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && hoveredThing >= 0 && hoveredThing != attachSourceIdx) {
-                    int linkSrc = attachSourceIsContainer ? hoveredThing : attachSourceIdx;
-                    int linkDst = attachSourceIsContainer ? attachSourceIdx : hoveredThing;
-                    ToggleLinkBetweenThings(objs, linkSrc, linkDst, attachMode);
+                    if (isHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && hoveredThing >= 0 && hoveredThing != attachSourceIdx) {
+                        int linkSrc = attachSourceIsContainer ? hoveredThing : attachSourceIdx;
+                        int linkDst = attachSourceIsContainer ? attachSourceIdx : hoveredThing;
+                        ToggleLinkBetweenThings(objs, linkSrc, linkDst, attachMode);
+                        if (attachMode == EThingAttachMode::RegionEntranceToExit ||
+                            attachMode == EThingAttachMode::ScriptedHookToEntrance) {
+                            StopAttaching();
+                        }
+                    }
                 }
             }
         }
@@ -1656,6 +1824,330 @@ public:
 
         // --- DRAW 3D LINK LINES & TRACK SPLINES ---
         Draw3DLinksAndTracks(renderer, gizmo.selectedThingIdx, dl, canvasPos, canvasSize);
+    }
+
+    // Draws near-plane-clipped 3D spotlight cones & wireframe radius spheres (linked to showOnScreenTooltips)
+    void Draw3DHelpers(
+        const LandscapeRenderer& renderer,
+        int selectedIdx,
+        ImDrawList* dl,
+        const ImVec2& canvasPos,
+        const ImVec2& canvasSize) const
+    {
+        if (!showOnScreenTooltips || (!showSpotlightCones && !showRadiusHelpers)) return;
+        const auto& objs = renderer.GetObjects();
+        const auto& recs = objs.GetTngRecords();
+        const auto& ths = objs.GetThings();
+        if (recs.empty() || recs.size() != ths.size() || canvasSize.x < 16.0f || canvasSize.y < 16.0f) return;
+
+        DirectX::XMMATRIX vp = DirectX::XMMatrixMultiply(renderer.GetLastView(), renderer.GetLastProj());
+        constexpr float kNearW = 0.08f;
+
+        auto projectClippedPoint = [&](const DirectX::XMFLOAT4& clip, ImVec2& out) -> bool {
+            if (clip.w < kNearW) return false;
+            float invW = 1.0f / clip.w;
+            float ndcX = clip.x * invW;
+            float ndcY = clip.y * invW;
+            out.x = canvasPos.x + (ndcX * 0.5f + 0.5f) * canvasSize.x;
+            out.y = canvasPos.y + (0.5f - ndcY * 0.5f) * canvasSize.y;
+            return true;
+        };
+
+        auto toClip = [&](const DirectX::XMFLOAT3& p) -> DirectX::XMFLOAT4 {
+            DirectX::XMVECTOR c = DirectX::XMVector4Transform(DirectX::XMVectorSet(p.x, p.y, p.z, 1.0f), vp);
+            DirectX::XMFLOAT4 out;
+            DirectX::XMStoreFloat4(&out, c);
+            return out;
+        };
+
+        auto drawLine3D = [&](const DirectX::XMFLOAT3& a, const DirectX::XMFLOAT3& b, ImU32 col, float thick = 1.4f) {
+            DirectX::XMFLOAT4 ca = toClip(a);
+            DirectX::XMFLOAT4 cb = toClip(b);
+            if (ca.w < kNearW && cb.w < kNearW) return;
+            if (ca.w < kNearW) {
+                float t = (kNearW - ca.w) / (cb.w - ca.w);
+                ca = { ca.x + (cb.x - ca.x) * t, ca.y + (cb.y - ca.y) * t, ca.z + (cb.z - ca.z) * t, kNearW };
+            }
+            else if (cb.w < kNearW) {
+                float t = (kNearW - cb.w) / (ca.w - cb.w);
+                cb = { cb.x + (ca.x - cb.x) * t, cb.y + (ca.y - cb.y) * t, cb.z + (ca.z - cb.z) * t, kNearW };
+            }
+            ImVec2 sa, sb;
+            if (projectClippedPoint(ca, sa) && projectClippedPoint(cb, sb)) {
+                dl->AddLine(sa, sb, col, thick);
+            }
+        };
+
+        auto drawLabel3D = [&](const DirectX::XMFLOAT3& p, const char* text, ImU32 col) {
+            if (!text || !text[0]) return;
+            DirectX::XMFLOAT4 cp = toClip(p);
+            ImVec2 sp;
+            if (!projectClippedPoint(cp, sp)) return;
+            dl->AddText(ImVec2(sp.x + 6.0f, sp.y - 7.0f), IM_COL32(10, 12, 16, 225), text);
+            dl->AddText(ImVec2(sp.x + 5.0f, sp.y - 8.0f), col, text);
+        };
+
+        auto drawWireCircle3D = [&](const DirectX::XMFLOAT3& center, const DirectX::XMFLOAT3& axisU, const DirectX::XMFLOAT3& axisV, float r, ImU32 col, float thick, int segs) {
+            if (r < 0.02f || segs < 8) return;
+            const float step = 6.28318530718f / static_cast<float>(segs);
+            DirectX::XMFLOAT3 prev = { center.x + axisU.x * r, center.y + axisU.y * r, center.z + axisU.z * r };
+            for (int s = 1; s <= segs; ++s) {
+                float ang = step * static_cast<float>(s);
+                float ca = std::cos(ang), sa = std::sin(ang);
+                DirectX::XMFLOAT3 cur = {
+                    center.x + (axisU.x * ca + axisV.x * sa) * r,
+                    center.y + (axisU.y * ca + axisV.y * sa) * r,
+                    center.z + (axisU.z * ca + axisV.z * sa) * r
+                };
+                drawLine3D(prev, cur, col, thick);
+                prev = cur;
+            }
+        };
+
+        auto drawWireSphere3D = [&](const DirectX::XMFLOAT3& center, float radius, ImU32 col, const char* label, bool isSelected, bool compact = false) {
+            if (radius < 0.05f) return;
+            const int segs = isSelected ? 40 : (compact ? 24 : 32);
+            const float thick = isSelected ? 1.8f : 1.15f;
+            // XZ equator (horizontal), XY vertical, YZ vertical
+            drawWireCircle3D(center, { 1.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, radius, col, thick, segs);
+            if (!compact) {
+                ImU32 vertCol = (col & 0x00FFFFFF) | (static_cast<ImU32>(((col >> 24) & 0xFF) * 0.65f) << 24);
+                drawWireCircle3D(center, { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, radius, vertCol, thick * 0.85f, segs);
+                drawWireCircle3D(center, { 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f }, radius, vertCol, thick * 0.85f, segs);
+            }
+            if (label && label[0]) {
+                drawLabel3D({ center.x, center.y + (compact ? 0.4f : radius), center.z }, label, col);
+            }
+        };
+
+        auto drawSpotCone3D = [&](const ObjectRenderer::SceneThing& th, bool isSelected) {
+            const auto& L = th.light;
+            float height = L.outerRadius;
+            float radius = L.spotWidth * 0.5f;
+            if (height < 0.05f || radius < 0.05f) return;
+
+            DirectX::XMFLOAT3 dir = NormalizeVec3(ComputeFableSpotDirectionDX(th.fwd, L.spotAngle), { 0.0f, -1.0f, 0.0f });
+            // Orthonormal basis matching CTCSpotLight::EditorDrawPreparePrimitivesForRendering (tc_spot_light.cpp:114-130)
+            DirectX::XMFLOAT3 ref = (std::fabs(dir.y) > 0.94f) ? DirectX::XMFLOAT3{ 1.0f, 0.0f, 0.0f } : DirectX::XMFLOAT3{ 0.0f, 1.0f, 0.0f };
+            DirectX::XMFLOAT3 right = NormalizeVec3({
+                ref.y * dir.z - ref.z * dir.y,
+                ref.z * dir.x - ref.x * dir.z,
+                ref.x * dir.y - ref.y * dir.x
+            }, { 1.0f, 0.0f, 0.0f });
+            DirectX::XMFLOAT3 up = NormalizeVec3({
+                dir.y * right.z - dir.z * right.y,
+                dir.z * right.x - dir.x * right.z,
+                dir.x * right.y - dir.y * right.x
+            }, { 0.0f, 1.0f, 0.0f });
+
+            // Brighten dark light colours so the cone remains legible
+            float cr = std::clamp(L.color[0], 0.0f, 1.0f);
+            float cg = std::clamp(L.color[1], 0.0f, 1.0f);
+            float cb = std::clamp(L.color[2], 0.0f, 1.0f);
+            float maxC = (std::max)({ cr, cg, cb });
+            if (maxC < 0.35f) {
+                cr = 1.0f; cg = 0.88f; cb = 0.48f;
+            }
+            else if (maxC < 0.9f) {
+                float s = 0.9f / maxC;
+                cr = (std::min)(1.0f, cr * s);
+                cg = (std::min)(1.0f, cg * s);
+                cb = (std::min)(1.0f, cb * s);
+            }
+            int ri = static_cast<int>(cr * 255.0f);
+            int gi = static_cast<int>(cg * 255.0f);
+            int bi = static_cast<int>(cb * 255.0f);
+            ImU32 lineCol = IM_COL32(ri, gi, bi, isSelected ? 245 : 150);
+            ImU32 fillCol = IM_COL32(ri, gi, bi, isSelected ? 42 : 20);
+            ImU32 axisCol = IM_COL32(ri, gi, bi, isSelected ? 220 : 120);
+
+            const DirectX::XMFLOAT3& apex = th.worldPos;
+            constexpr int kSegs = 28;
+            const float intersectionScale = height / std::sqrt(radius * radius + height * height);
+            DirectX::XMFLOAT3 capPts[kSegs];
+            for (int i = 0; i < kSegs; ++i) {
+                float ang = (6.28318530718f * static_cast<float>(i)) / static_cast<float>(kSegs);
+                float ca = std::cos(ang), sa = std::sin(ang);
+                DirectX::XMFLOAT3 baseEdge = {
+                    dir.x * height + (right.x * ca + up.x * sa) * radius,
+                    dir.y * height + (right.y * ca + up.y * sa) * radius,
+                    dir.z * height + (right.z * ca + up.z * sa) * radius
+                };
+                capPts[i] = {
+                    apex.x + baseEdge.x * intersectionScale,
+                    apex.y + baseEdge.y * intersectionScale,
+                    apex.z + baseEdge.z * intersectionScale
+                };
+            }
+
+            // Translucent cone side triangles (only when all 3 verts are in front of near plane)
+            ImVec2 sApex;
+            if (projectClippedPoint(toClip(apex), sApex)) {
+                for (int i = 0; i < kSegs; ++i) {
+                    int n = (i + 1) % kSegs;
+                    ImVec2 s0, s1;
+                    if (projectClippedPoint(toClip(capPts[i]), s0) &&
+                        projectClippedPoint(toClip(capPts[n]), s1)) {
+                        dl->AddTriangleFilled(sApex, s0, s1, fillCol);
+                    }
+                }
+            }
+
+            // Wireframe base rim & cone ribs
+            const float thick = isSelected ? 1.85f : 1.15f;
+            for (int i = 0; i < kSegs; ++i) {
+                int n = (i + 1) % kSegs;
+                drawLine3D(capPts[i], capPts[n], lineCol, thick);
+                if (i % (isSelected ? 4 : 7) == 0) {
+                    drawLine3D(apex, capPts[i], lineCol, thick * 0.9f);
+                }
+            }
+
+            // Inner radius ring along cone when innerRadius is set
+            if (isSelected && L.innerRadius > 0.05f && L.innerRadius < height) {
+                float irScale = (L.innerRadius / height) * intersectionScale;
+                ImU32 inCol = IM_COL32(255, 245, 190, 185);
+                for (int i = 0; i < kSegs; ++i) {
+                    int n = (i + 1) % kSegs;
+                    DirectX::XMFLOAT3 p0 = {
+                        apex.x + (capPts[i].x - apex.x) * (irScale / intersectionScale),
+                        apex.y + (capPts[i].y - apex.y) * (irScale / intersectionScale),
+                        apex.z + (capPts[i].z - apex.z) * (irScale / intersectionScale)
+                    };
+                    DirectX::XMFLOAT3 p1 = {
+                        apex.x + (capPts[n].x - apex.x) * (irScale / intersectionScale),
+                        apex.y + (capPts[n].y - apex.y) * (irScale / intersectionScale),
+                        apex.z + (capPts[n].z - apex.z) * (irScale / intersectionScale)
+                    };
+                    drawLine3D(p0, p1, inCol, 1.1f);
+                }
+            }
+
+            // Center beam axis + exact terrain intersection ring so user sees where the spotlight ends up
+            DirectX::XMFLOAT3 endPt = { apex.x + dir.x * height, apex.y + dir.y * height, apex.z + dir.z * height };
+            float hitT = 0.0f;
+            if (renderer.RayIntersectTerrain(apex, dir, hitT) && hitT > 0.05f && hitT <= height) {
+                DirectX::XMFLOAT3 hitPt = { apex.x + dir.x * hitT, apex.y + dir.y * hitT, apex.z + dir.z * hitT };
+                drawLine3D(apex, hitPt, axisCol, isSelected ? 1.8f : 1.1f);
+                float hitR = radius * (hitT / height);
+                ImU32 hitCol = IM_COL32(ri, gi, bi, isSelected ? 255 : 175);
+                drawWireCircle3D(hitPt, { 1.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, (std::max)(0.25f, hitR), hitCol, isSelected ? 2.0f : 1.2f, 28);
+                // Small center crosshair on hit spot
+                drawLine3D({ hitPt.x - 0.35f, hitPt.y, hitPt.z }, { hitPt.x + 0.35f, hitPt.y, hitPt.z }, hitCol, 1.5f);
+                drawLine3D({ hitPt.x, hitPt.y, hitPt.z - 0.35f }, { hitPt.x, hitPt.y, hitPt.z + 0.35f }, hitCol, 1.5f);
+                if (isSelected) {
+                    char lbuf[64];
+                    snprintf(lbuf, sizeof(lbuf), "Spot %.1fm (hit %.1fm, W %.1fm)", height, hitT, L.spotWidth);
+                    drawLabel3D(hitPt, lbuf, hitCol);
+                }
+            }
+            else {
+                drawLine3D(apex, endPt, axisCol, isSelected ? 1.6f : 1.0f);
+                if (isSelected) {
+                    char lbuf[64];
+                    snprintf(lbuf, sizeof(lbuf), "Spot %.1fm (W %.1fm)", height, L.spotWidth);
+                    drawLabel3D(endPt, lbuf, lineCol);
+                }
+            }
+        };
+
+        auto drawThingRadiuses = [&](int idx, bool isSelected, bool compact) {
+            const auto& r = recs[idx];
+            const auto& th = ths[idx];
+            const DirectX::XMFLOAT3& pos = th.worldPos;
+            char lbl[64];
+            bool drewSpecific = false;
+
+            auto trySphere = [&](const CtcTemplateDef* /*unused*/, const TngCtcBlock& blk, const char* key, ImU32 col, const char* tag) {
+                std::string vs = blk.GetProp(key);
+                if (vs.empty()) return;
+                float rv = tng_detail::ParseFloatVal(vs, 0.0f);
+                if (rv < 0.05f || rv > 500.0f) return;
+                drewSpecific = true;
+                if (isSelected) snprintf(lbl, sizeof(lbl), "%s %.1fm", tag, rv);
+                else lbl[0] = '\0';
+                drawWireSphere3D(pos, rv, col, lbl, isSelected, compact);
+            };
+
+            if (const auto* re = r.FindCtc("CTCDRegionExit")) {
+                trySphere(nullptr, *re, "Radius", IM_COL32(220, 105, 255, isSelected ? 245 : 135), "Exit");
+                if (!compact) trySphere(nullptr, *re, "MessageRadius", IM_COL32(145, 165, 255, isSelected ? 200 : 95), "Msg");
+            }
+            if (!compact) {
+                if (th.light.hasLight && !th.light.isSpot && isSelected) {
+                    drewSpecific = true;
+                    snprintf(lbl, sizeof(lbl), "Inner %.1fm", th.light.innerRadius);
+                    drawWireSphere3D(pos, th.light.innerRadius, IM_COL32(255, 232, 130, 235), lbl, true, false);
+                    snprintf(lbl, sizeof(lbl), "Outer %.1fm", th.light.outerRadius);
+                    drawWireSphere3D(pos, th.light.outerRadius, IM_COL32(255, 180, 75, 180), lbl, true, false);
+                }
+                if (const auto* ex = r.FindCtc("CTCExplodingObject")) {
+                    trySphere(nullptr, *ex, "Radius", IM_COL32(255, 105, 55, 240), "Explosion");
+                    trySphere(nullptr, *ex, "ExplosionRadius", IM_COL32(255, 105, 55, 240), "Explosion");
+                    trySphere(nullptr, *ex, "TriggerRadius", IM_COL32(255, 220, 75, 215), "Trigger");
+                }
+                if (const auto* cg = r.FindCtc("CTCCreatureGenerator")) {
+                    trySphere(nullptr, *cg, "GenerationRadius", IM_COL32(85, 235, 120, 235), "Spawn");
+                    trySphere(nullptr, *cg, "SelfTriggerRadius", IM_COL32(130, 245, 210, 200), "Trigger");
+                }
+                if (const auto* si = r.FindCtc("CTCStealableItemLocation")) {
+                    trySphere(nullptr, *si, "RadiusToBeWithin", IM_COL32(85, 225, 255, 235), "Within");
+                    trySphere(nullptr, *si, "RadiusToTakeItemsBackTo", IM_COL32(95, 145, 255, 205), "Return");
+                }
+                if (const auto* hd = r.FindCtc("CTCHeroCentreDoorMarker")) {
+                    trySphere(nullptr, *hd, "Radius", IM_COL32(110, 215, 255, 235), "Door");
+                }
+                if (const auto* ba = r.FindCtc("CTCBoastingArea")) {
+                    trySphere(nullptr, *ba, "Radius", IM_COL32(248, 206, 85, 235), "Boast");
+                }
+                if (const auto* id = r.FindCtc("CTCInfoDisplay")) {
+                    trySphere(nullptr, *id, "Radius", IM_COL32(245, 235, 185, 230), "Info");
+                }
+                if (const auto* gd = r.FindCtc("CTCGuard")) {
+                    trySphere(nullptr, *gd, "GuardRadius", IM_COL32(120, 185, 255, 225), "Guard");
+                }
+                if (const auto* cp = r.FindCtc("CTCCameraPointGeneralCase")) {
+                    trySphere(nullptr, *cp, "CageRadius", IM_COL32(245, 195, 85, 215), "Cage");
+                }
+                // Generic fallback for any other *Radius property on the selected Thing
+                if (isSelected && !drewSpecific) {
+                    for (const auto& ctc : r.ctcs) {
+                        for (const auto& p : ctc.props) {
+                            if (p.key.find("Radius") == std::string::npos) continue;
+                            float rv = tng_detail::ParseFloatVal(p.value, 0.0f);
+                            if (rv < 0.05f || rv > 500.0f) continue;
+                            snprintf(lbl, sizeof(lbl), "%s %.1fm", p.key.c_str(), rv);
+                            drawWireSphere3D(pos, rv, IM_COL32(130, 225, 255, 220), lbl, true, false);
+                        }
+                    }
+                }
+            }
+        };
+
+        const auto& cam = renderer.camPos;
+        for (int i = 0; i < static_cast<int>(recs.size()); ++i) {
+            bool isSel = (i == selectedIdx);
+            const auto& th = ths[i];
+            float dx = th.worldPos.x - cam.x;
+            float dy = th.worldPos.y - cam.y;
+            float dz = th.worldPos.z - cam.z;
+            float distSq = dx * dx + dy * dy + dz * dz;
+
+            if (showSpotlightCones && th.light.hasLight && th.light.isSpot) {
+                if (isSel || distSq <= 150.0f * 150.0f) {
+                    drawSpotCone3D(th, isSel);
+                }
+            }
+
+            if (showRadiusHelpers) {
+                if (isSel) {
+                    drawThingRadiuses(i, true, false);
+                }
+                else if (distSq <= 85.0f * 85.0f && recs[i].FindCtc("CTCDRegionExit") != nullptr) {
+                    drawThingRadiuses(i, false, true);
+                }
+            }
+        }
     }
 
     float ComputeConnectedTrackLength(const ObjectRenderer& objs, int startNodeIdx, int& outNodeCount) const {

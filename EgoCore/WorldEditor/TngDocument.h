@@ -200,7 +200,7 @@ inline const std::vector<CtcTemplateDef>& GetKnownCtcTemplates() {
         { "CTCAIScratchpad", "AI scratchpad state", {} },
         { "CTCCreatureOpinionOfHero", "NPC opinion of Hero", { { "InteractedFlag", "FALSE" }, { "GreetedFlag", "FALSE" }, { "LastOpinionReactionFrame", "0" } } },
         { "CTCContainerRewardHero", "Hero reward container", {} },
-        { "CTCActionUseScriptedHook", "Scripted use hook", { { "VersionNumber", "1" }, { "Usable", "TRUE" }, { "ForceConfirmation", "FALSE" }, { "TeleportToRegionEntrance", "FALSE" }, { "ReversedOnMiniMap", "FALSE" }, { "HiddenOnMiniMap", "FALSE" } } },
+        { "CTCActionUseScriptedHook", "Scripted use hook", { { "Usable", "TRUE" }, { "ReversedOnMiniMap", "FALSE" }, { "HiddenOnMiniMap", "FALSE" }, { "VersionNumber", "1" }, { "ForceConfirmation", "FALSE" }, { "TeleportToRegionEntrance", "FALSE" }, { "SoundName", "\"\"" }, { "AnimationName", "\"\"" }, { "ReplacementObject", "0" } } },
         { "CTCTargeted", "Targetable lock-on", { { "Targetable", "TRUE" } } }
     };
     return kTemplates;
@@ -396,7 +396,13 @@ inline void WriteTngThingRecordToStream(std::ostream& out, const TngThingRecord&
     out << "UID " << r.uid << ";\n";
     out << "DefinitionType \"" << r.defType << "\";\n";
     out << "ScriptName " << (r.scriptName.empty() ? "NULL" : r.scriptName) << ";\n";
-    out << "ScriptData " << (r.scriptData.empty() ? "\"NULL\"" : r.scriptData) << ";\n";
+    {
+        // Retail Fable's CThing::ConstructFromLevelScript requires ScriptData to be double-quoted
+        // (parser.ReadAsSymbol() == "\""); unquoted values are silently ignored.
+        std::string sdInner = tng_detail::Unquote(r.scriptData);
+        if (sdInner.empty()) sdInner = "NULL";
+        out << "ScriptData \"" << sdInner << "\";\n";
+    }
     out << "ThingGamePersistent " << (r.thingGamePersistent ? "TRUE" : "FALSE") << ";\n";
     out << "ThingLevelPersistent " << (r.thingLevelPersistent ? "TRUE" : "FALSE") << ";\n";
 

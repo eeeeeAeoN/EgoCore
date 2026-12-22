@@ -323,6 +323,34 @@ public:
         return false;
     }
 
+    bool IsMapDirty(float baseX, float baseZ) const {
+        for (const auto& f : tngFiles_) {
+            if (f.dirty && std::fabs(f.baseX - baseX) < 0.5f && std::fabs(f.baseZ - baseZ) < 0.5f) return true;
+        }
+        return false;
+    }
+
+    struct PreservedTngData {
+        LoadedTngFile meta;
+        std::vector<TngThingRecord> records;
+    };
+
+    std::vector<PreservedTngData> ExtractDirtyTngSnapshots() const {
+        std::vector<PreservedTngData> out;
+        for (int mi = 0; mi < static_cast<int>(tngFiles_.size()); ++mi) {
+            if (!tngFiles_[mi].dirty) continue;
+            PreservedTngData pd;
+            pd.meta = tngFiles_[mi];
+            for (const auto& rec : tngRecords_) {
+                if (rec.mapIndex == mi) {
+                    pd.records.push_back(rec);
+                }
+            }
+            out.push_back(std::move(pd));
+        }
+        return out;
+    }
+
     void MarkThingMapDirty(int thingIdx) {
         if (thingIdx >= 0 && thingIdx < static_cast<int>(tngRecords_.size())) {
             int mi = tngRecords_[thingIdx].mapIndex;
@@ -1672,7 +1700,8 @@ public:
     bool BuildForMaps(
         const std::vector<ObjectMapInput>& maps,
         TerrainAssets* assets,
-        const ObjectDefManager* objDefs)
+        const ObjectDefManager* objDefs,
+        const std::vector<PreservedTngData>* preservedDirtyTngs = nullptr)
     {
         ClearInstances();
         if (!assets || !assets->meshesLoaded || !objDefs || !objDefs->loaded) return false;
@@ -1682,9 +1711,56 @@ public:
         lastAssets_ = assets;
         lastObjDefs_ = objDefs;
 
+        auto toLowerPath = [](std::string s) {
+            for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            return s;
+        };
+
         for (const auto& m : maps) {
             if (m.tngPath.empty()) continue;
             int mapIdx = static_cast<int>(tngFiles_.size());
+
+            const PreservedTngData* preservedMatch = nullptr;
+            if (preservedDirtyTngs && !preservedDirtyTngs->empty()) {
+                std::string mLow = toLowerPath(m.tngPath);
+                for (const auto& pd : *preservedDirtyTngs) {
+                    if (toLowerPath(pd.meta.tngPath) == mLow) {
+                        preservedMatch = &pd;
+                        break;
+                    }
+                }
+            }
+
+            if (preservedMatch) {
+                LoadedTngFile meta = preservedMatch->meta;
+                meta.tngPath = m.tngPath;
+                meta.mapUID = m.mapUID;
+                meta.baseX = m.baseX;
+                meta.baseZ = m.baseZ;
+                meta.stepX = m.stepX;
+                meta.stepZ = m.stepZ;
+                meta.dirty = true;
+                size_t before = tngRecords_.size();
+                tngFiles_.push_back(std::move(meta));
+                const auto& fm = tngFiles_.back();
+                for (auto rec : preservedMatch->records) {
+                    rec.mapIndex = mapIdx;
+                    tngRecords_.push_back(std::move(rec));
+                }
+                for (size_t ri = before; ri < tngRecords_.size(); ++ri) {
+                    parsedThingCount_++;
+                    SceneThing th;
+                    BuildSceneThingFromRecord(tngRecords_[ri], fm, *objDefs, th);
+                    if (th.sectionIndex >= 0 && th.sectionIndex < static_cast<int>(sections_.size())) {
+                        if (th.isMarker) sections_[th.sectionIndex].markerCount++;
+                        else if (th.isCreature) sections_[th.sectionIndex].creatureCount++;
+                        else sections_[th.sectionIndex].objectCount++;
+                    }
+                    things_.push_back(std::move(th));
+                }
+                continue;
+            }
+
             LoadedTngFile meta;
             meta.mapUID = m.mapUID;
             meta.baseX = m.baseX;

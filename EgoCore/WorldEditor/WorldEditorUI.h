@@ -687,8 +687,20 @@ inline void ExecuteLoadMapIn3D(int mapIdx, bool switchTo3D, bool addToSession = 
     if (mapIdx < 0 || mapIdx >= static_cast<int>(g_State.world.maps.size())) return;
     g_State.assets.EnsureGameAssetsLoaded(g_AppConfig.GameRootPath);
     if (!addToSession) {
-        g_State.loadedEditMapIndices.clear();
-        g_State.loadedEditMapSet.clear();
+        // Retain any maps with unsaved in-memory changes so they are never silently lost
+        std::vector<int> kept;
+        std::unordered_set<int> keptSet;
+        for (int idx : g_State.loadedEditMapIndices) {
+            if (idx >= 0 && idx < static_cast<int>(g_State.world.maps.size())) {
+                const auto& m = g_State.world.maps[idx];
+                if (g_State.renderer3D.IsMapDirty(m.mapX, m.mapY)) {
+                    kept.push_back(idx);
+                    keptSet.insert(idx);
+                }
+            }
+        }
+        g_State.loadedEditMapIndices = std::move(kept);
+        g_State.loadedEditMapSet = std::move(keptSet);
     }
     if (g_State.loadedEditMapSet.insert(mapIdx).second) {
         g_State.loadedEditMapIndices.push_back(mapIdx);
@@ -741,8 +753,20 @@ inline void ExecuteLoadRegionIn3D(int regIdx, bool switchTo3D, bool addToSession
     bool includeSees = !g_State.keepSeesMapsAsStb;
     auto indices = CollectRegionMapIndices(reg, includeSees);
     if (!addToSession) {
-        g_State.loadedEditMapIndices.clear();
-        g_State.loadedEditMapSet.clear();
+        // Retain any maps with unsaved in-memory changes so they are never silently lost
+        std::vector<int> kept;
+        std::unordered_set<int> keptSet;
+        for (int idx : g_State.loadedEditMapIndices) {
+            if (idx >= 0 && idx < static_cast<int>(g_State.world.maps.size())) {
+                const auto& m = g_State.world.maps[idx];
+                if (g_State.renderer3D.IsMapDirty(m.mapX, m.mapY)) {
+                    kept.push_back(idx);
+                    keptSet.insert(idx);
+                }
+            }
+        }
+        g_State.loadedEditMapIndices = std::move(kept);
+        g_State.loadedEditMapSet = std::move(keptSet);
     }
     for (int idx : indices) {
         if (g_State.loadedEditMapSet.insert(idx).second) {
@@ -893,9 +917,9 @@ inline bool WriteNewFlatLevAndTng(const std::string& levPath, int sizeX, int siz
     writeI32(0);  // NavigationDataOffset
     writeI32(0);  // NavigationSectionsOffset
 
-    // CFileFormatMapHeader (67618 bytes, offset 25..67642)
+    // CFileFormatMapHeader (67618 bytes, offset 25..67642) — SerialiseVersionNumber MUST be 9 (CFileFormatMapHeader)
     writeU32(67618);
-    writeU8(5);
+    writeU8(9);
     writeU64(1); // ThingUIDCount
     writeU32(static_cast<uint32_t>(sizeX));
     writeU32(static_cast<uint32_t>(sizeY));
@@ -935,11 +959,11 @@ inline bool WriteNewFlatLevAndTng(const std::string& levPath, int sizeX, int siz
         writeU8(0);    // navPreferred
     }
 
-    // GameMap cells: (sizeX / 4) * (sizeY / 4) cells of 11 bytes
+    // GameMap cells: (sizeX / 4) * (sizeY / 4) cells of 11 bytes — CBaseSerialise<CFileFormatGameMapCell, 1>
     size_t gmCount = static_cast<size_t>(sizeX / 4) * (sizeY / 4);
     for (size_t i = 0; i < gmCount; ++i) {
         writeU32(11);
-        writeU8(3);
+        writeU8(1);
         writeU8(0); writeU8(0); writeU8(0);
         writeU8(0); writeU8(0);
         writeI8(0);
@@ -2931,8 +2955,14 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
 
             ImGui::Separator();
             if (ImGui::BeginMenu("Display")) {
-                viewChanged |= ImGui::Checkbox("Show On-Screen Tooltips", &g_State.showOnScreenTooltips);
-                setHoverTip("Show contextual brush and tool hint banners inside the 3D viewport.");
+                viewChanged |= ImGui::Checkbox("Show On-Screen Tooltips & Helpers", &g_State.showOnScreenTooltips);
+                setHoverTip("Show contextual brush/tool hint banners, spotlight cones, and marker radius spheres inside the 3D viewport.");
+                ImGui::BeginDisabled(!g_State.showOnScreenTooltips);
+                ImGui::Checkbox("  Spotlight Cones", &g_State.thingEditor.showSpotlightCones);
+                setHoverTip("Show 3D spotlight cone guides and terrain hit rings for CTCSpotLight objects.");
+                ImGui::Checkbox("  Radius Spheres (Exits, Lights, Triggers)", &g_State.thingEditor.showRadiusHelpers);
+                setHoverTip("Show 3D wireframe radius spheres for selected Things (region exits, lights, explosions, generators, guards, etc.) and nearby region exits.");
+                ImGui::EndDisabled();
                 ImGui::Separator();
 
                 if (g_State.viewMode == EViewMode::World2D) {
@@ -4844,7 +4874,17 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         if (canvasSize.y < 16.0f) canvasSize.y = 16.0f;
         lastCanvasSize = canvasSize;
 
-        if (g_State.viewMode == EViewMode::World2D) {
+        if (g_State.stbCompiling.load()) {
+            // Suspend 2D/3D viewport rendering while STB recompiles so CPU/GPU are fully dedicated
+            // to the multithreaded compiler; automatically reopens as soon as compilation finishes.
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->PushClipRect(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y), true);
+            dl->AddRectFilled(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y), IM_COL32(15, 16, 21, 255), 4.0f);
+            dl->PopClipRect();
+            g_State.was3DViewportHovered = false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        else if (g_State.viewMode == EViewMode::World2D) {
             if (g_State.needsFit && g_State.world.loaded && !g_State.world.maps.empty()) {
                 FitCameraToBounds(g_State.world.minX, g_State.world.minY, g_State.world.maxX, g_State.world.maxY, canvasSize);
             }
@@ -5953,6 +5993,7 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 g_State.heightEditor.showOnScreenTooltips = g_State.showOnScreenTooltips;
                 g_State.themeEditor.showOnScreenTooltips = g_State.showOnScreenTooltips;
                 g_State.surveyEditor.showOnScreenTooltips = g_State.showOnScreenTooltips;
+                g_State.thingEditor.showOnScreenTooltips = g_State.showOnScreenTooltips;
 
                 if (g_State.measureToolActive) {
                     // 3D Measure Distance Tool (#7)
@@ -6057,6 +6098,11 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 }
                 else {
                     g_State.renderer3D.suppressRightDragLook = false;
+                }
+
+                // 3D Spotlight Cones & Radius Sphere Helpers (gated by Show On-Screen Tooltips & Helpers)
+                if (!inFloraPreview && g_State.showOnScreenTooltips) {
+                    g_State.thingEditor.Draw3DHelpers(activeRenderer, g_State.gizmo.selectedThingIdx, dl, canvasPos, canvasSize);
                 }
 
                 // Collect compiled STB map indices once for both ray-picking and uncompiled placeholder rendering (#3)
@@ -7343,19 +7389,67 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                         hookBool("Reversed On MiniMap##SH_RM", "ReversedOnMiniMap", false);
                                         hookBool("Hidden On MiniMap##SH_HM", "HiddenOnMiniMap", false);
 
-                                        // Teleport Destination (3D Link button + World .gtg Region/Entrance Picker)
+                                        // Readable / Display Text Tag (stored in parent Thing's quoted ScriptData, read by CTCActionUseScriptedHook::OnActionUse)
+                                        {
+                                            std::string curSd = tng_detail::Unquote(rec.scriptData);
+                                            if (curSd == "NULL") curSd.clear();
+                                            char sdBuf[256];
+                                            snprintf(sdBuf, sizeof(sdBuf), "%s", curSd.c_str());
+                                            ImGui::TextDisabled("Display Text Tag (ScriptData)");
+                                            ImGui::SetNextItemWidth(-1.0f);
+                                            if (ImGui::InputTextWithHint("##SH_ScriptData", "TEXT_... (text.big tag)", sdBuf, sizeof(sdBuf))) {
+                                                if (ImGui::IsItemActivated()) te.PushSnapshotBeforeEdit(objs, "Edit Readable Text Tag");
+                                                std::string trimmed = tng_detail::TrimLine(sdBuf);
+                                                rec.scriptData = trimmed.empty() ? "\"NULL\"" : ("\"" + trimmed + "\"");
+                                                objs.MarkThingMapDirty(selIdx);
+                                            }
+                                            if (ImGui::IsItemHovered()) {
+                                                ImGui::SetTooltip("Text tag from text.big shown as a subtitle (or Yes/No prompt if Force Confirmation is checked) when the Hero uses this object.");
+                                            }
+                                        }
+
+                                        // Warn if CTCTargeted exists with Targetable FALSE (prevents Hero from targeting/reading the object)
+                                        if (auto* tgtCtc = rec.FindCtc("CTCTargeted")) {
+                                            if (!tgtCtc->GetProp("Targetable").empty() && !tng_detail::ParseBoolVal(tgtCtc->GetProp("Targetable"))) {
+                                                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.28f, 1.0f), "Warning: CTCTargeted has Targetable=FALSE");
+                                                if (ImGui::SmallButton("Enable Targetable##SH_Tgt")) {
+                                                    te.PushSnapshotBeforeEdit(objs, "Enable Targetable");
+                                                    tgtCtc->SetProp("Targetable", "TRUE");
+                                                    objs.MarkThingMapDirty(selIdx);
+                                                }
+                                            }
+                                        }
+
+                                        // Teleport Destination (Spawn Global Marker, 3D Link, Loaded Maps & World .gtg Picker)
                                         if (tpEnabled || !ctc.GetProp("EntranceConnectedToUID").empty()) {
                                             ImGui::Separator();
                                             ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "Teleport Destination");
                                             te.EnsureWorldEntrancesLoaded(g_State.world);
 
+                                            const auto& tngFiles = objs.GetTngFiles();
+                                            auto resolveLoadedMapName = [&](int mi) -> std::string {
+                                                if (mi >= 0 && mi < static_cast<int>(tngFiles.size()) && !tngFiles[mi].tngPath.empty()) {
+                                                    return fs::path(tngFiles[mi].tngPath).stem().string();
+                                                }
+                                                return "Map #" + std::to_string(mi);
+                                            };
+
                                             uint64_t curEntUid = tng_detail::ParseUidVal(ctc.GetProp("EntranceConnectedToUID"));
                                             std::string curEntDesc = "(None)";
                                             if (curEntUid != 0) {
-                                                uint64_t decodedMapUid = (curEntUid >> 40);
-                                                curEntDesc = "UID " + std::to_string(curEntUid) + " (MapUID " + std::to_string(decodedMapUid) + ")";
-                                                for (const auto& we : te.worldEntrances) {
-                                                    if (we.uid == curEntUid) { curEntDesc = we.displayLabel; break; }
+                                                int loadedTargetIdx = objs.FindThingIndexByUID(curEntUid);
+                                                if (loadedTargetIdx >= 0 && loadedTargetIdx < static_cast<int>(recs.size())) {
+                                                    const auto& tr = recs[loadedTargetIdx];
+                                                    curEntDesc = "[Loaded] " + resolveLoadedMapName(tr.mapIndex) + " / " + tr.defType;
+                                                    if (!tr.scriptName.empty() && tr.scriptName != "NULL") curEntDesc += " [" + tr.scriptName + "]";
+                                                    curEntDesc += " (UID " + std::to_string(curEntUid) + ")";
+                                                }
+                                                else {
+                                                    uint64_t decodedMapUid = (curEntUid >> 40);
+                                                    curEntDesc = "UID " + std::to_string(curEntUid) + " (MapUID " + std::to_string(decodedMapUid) + ")";
+                                                    for (const auto& we : te.worldEntrances) {
+                                                        if (we.uid == curEntUid) { curEntDesc = we.displayLabel; break; }
+                                                    }
                                                 }
                                             }
                                             ImGui::TextWrapped("Target: %s", curEntDesc.c_str());
@@ -7377,16 +7471,26 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Enter any global Fable Thing UID ((MapUID << 40) + LocalUID) and press Enter");
                                             }
 
+                                            // Spawn & Link Global Teleport Marker by clicking any coordinate in loaded maps
+                                            bool spawningHookMarker = (te.isAttaching && te.attachSourceIdx == selIdx && te.attachMode == EThingAttachMode::ScriptedHookSpawnTeleportMarker);
+                                            if (spawningHookMarker) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.56f, 0.62f, 1.0f));
+                                            if (ImGui::Button(spawningHookMarker ? "Cancel Spawn Marker (ESC)" : "Spawn & Link Global Marker in 3D...", ImVec2(-1.0f, 0.0f))) {
+                                                if (spawningHookMarker) te.StopAttaching();
+                                                else te.StartAttaching(selIdx, EThingAttachMode::ScriptedHookSpawnTeleportMarker, false, "Click terrain in loaded maps to spawn REGION_ENTRANCE_POINT");
+                                            }
+                                            if (spawningHookMarker) ImGui::PopStyleColor();
+                                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click any coordinate across loaded maps to spawn a global REGION_ENTRANCE_POINT marker and link this hook to it");
+
                                             bool linkingHook = (te.isAttaching && te.attachSourceIdx == selIdx && te.attachMode == EThingAttachMode::ScriptedHookToEntrance);
                                             if (linkingHook) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.50f, 0.78f, 1.0f));
-                                            if (ImGui::Button(linkingHook ? "Stop Linking Entrance (ESC)" : "Link Entrance in 3D...", ImVec2(-1.0f, 0.0f))) {
+                                            if (ImGui::Button(linkingHook ? "Stop Linking Entrance (ESC)" : "Link Existing Entrance in 3D...", ImVec2(-1.0f, 0.0f))) {
                                                 if (linkingHook) te.StopAttaching();
                                                 else te.StartAttaching(selIdx, EThingAttachMode::ScriptedHookToEntrance, false, "Click a REGION_ENTRANCE_POINT in 3D");
                                             }
                                             if (linkingHook) ImGui::PopStyleColor();
 
                                             ImGui::SetNextItemWidth(-1.0f);
-                                            if (ImGui::BeginCombo("##SH_WorldEntPick", "Pick Region / Entrance (World)...")) {
+                                            if (ImGui::BeginCombo("##SH_WorldEntPick", "Pick Entrance (Loaded Maps / World)...")) {
                                                 ImGui::SetNextItemWidth(-1.0f);
                                                 ImGui::InputTextWithHint("##SH_EntFlt", "Filter region, map, script...", te.hookEntranceFilter, sizeof(te.hookEntranceFilter));
                                                 std::string efLow = detail::ToLowerCopy(te.hookEntranceFilter);
@@ -7395,6 +7499,45 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                                     ctc.SetProp("VersionNumber", "1");
                                                     ctc.SetProp("EntranceConnectedToUID", "0");
                                                     objs.MarkThingMapDirty(selIdx);
+                                                }
+
+                                                // 1. Loaded map entrance / global markers (including unsaved/newly spawned markers)
+                                                bool anyLoadedEnt = false;
+                                                for (int ri = 0; ri < static_cast<int>(recs.size()); ++ri) {
+                                                    if (ri == selIdx) continue;
+                                                    const auto& lr = recs[ri];
+                                                    bool isGlobalEnt = (lr.defType == "REGION_ENTRANCE_POINT" ||
+                                                                        lr.defType == "MARKER_GLOBAL" ||
+                                                                        lr.FindCtc("CTCDRegionEntrance") != nullptr);
+                                                    if (!isGlobalEnt) continue;
+                                                    uint64_t targetUid = lr.uid;
+                                                    if (lr.mapIndex != rec.mapIndex && lr.mapIndex >= 0 && lr.mapIndex < static_cast<int>(tngFiles.size())) {
+                                                        targetUid = CalcGlobalThingUID(tngFiles[lr.mapIndex].mapUID, lr.uid);
+                                                    }
+                                                    std::string lbl = "[Loaded] " + resolveLoadedMapName(lr.mapIndex) + " / " + lr.defType;
+                                                    if (!lr.scriptName.empty() && lr.scriptName != "NULL") lbl += " [" + lr.scriptName + "]";
+                                                    lbl += " (UID " + std::to_string(targetUid) + ")##SH_LE_" + std::to_string(ri);
+                                                    if (!efLow.empty() && detail::ToLowerCopy(lbl).find(efLow) == std::string::npos) continue;
+                                                    if (!anyLoadedEnt) {
+                                                        ImGui::Separator();
+                                                        ImGui::TextDisabled("Loaded Maps");
+                                                        anyLoadedEnt = true;
+                                                    }
+                                                    bool selEnt = (targetUid == curEntUid);
+                                                    if (ImGui::Selectable(lbl.c_str(), selEnt)) {
+                                                        te.PushSnapshotBeforeEdit(objs, "Set Teleport Entrance");
+                                                        ctc.SetProp("VersionNumber", "1");
+                                                        ctc.SetProp("TeleportToRegionEntrance", "TRUE");
+                                                        ctc.SetProp("EntranceConnectedToUID", std::to_string(targetUid));
+                                                        objs.MarkThingMapDirty(selIdx);
+                                                    }
+                                                    if (selEnt) ImGui::SetItemDefaultFocus();
+                                                }
+
+                                                // 2. World (.gtg) region entrances
+                                                if (!te.worldEntrances.empty()) {
+                                                    ImGui::Separator();
+                                                    ImGui::TextDisabled("World (.gtg) Entrances");
                                                 }
                                                 int shownEnt = 0;
                                                 for (const auto& we : te.worldEntrances) {
@@ -7684,6 +7827,17 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                             ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.30f, 1.0f),
                                                 "Region EnableSpotlightShadowMode is FALSE (spotlights only active in spotlight-enabled regions).");
                                         }
+                                        ImGui::BeginDisabled(!g_State.showOnScreenTooltips);
+                                        if (ctc.name == "CTCSpotLight") {
+                                            ImGui::Checkbox("Show Spotlight Cone Helper##SL_ConeHlp", &te.showSpotlightCones);
+                                        }
+                                        else {
+                                            ImGui::Checkbox("Show Radius Spheres Helper##LT_RadHlp", &te.showRadiusHelpers);
+                                        }
+                                        ImGui::EndDisabled();
+                                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                                            ImGui::SetTooltip("Controlled by View -> Display -> Show On-Screen Tooltips & Helpers.");
+                                        }
                                     }
 
                                     // Show ALL known template properties for this CTC (even if not yet explicitly set in .tng #8)
@@ -7725,6 +7879,183 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                         }
                                     }
 
+                                    // Dedicated CTCDRegionExit panel (Link with loaded entrance markers or world .gtg entrances)
+                                    bool isRegionExitCtc = (ctc.name == "CTCDRegionExit");
+                                    if (isRegionExitCtc) {
+                                        auto exitBool = [&](const char* lbl, const char* key, bool defVal) {
+                                            std::string cur = ctc.GetProp(key);
+                                            bool bv = cur.empty() ? defVal : tng_detail::ParseBoolVal(cur);
+                                            if (ImGui::Checkbox(lbl, &bv)) {
+                                                te.PushSnapshotBeforeEdit(objs, std::string("Toggle ") + key);
+                                                ctc.SetProp(key, bv ? "TRUE" : "FALSE");
+                                                objs.MarkThingMapDirty(selIdx);
+                                            }
+                                        };
+                                        auto exitFloat = [&](const char* lbl, const char* key, float defVal, float minV, float maxV) {
+                                            std::string cur = ctc.GetProp(key);
+                                            float fv = cur.empty() ? defVal : tng_detail::ParseFloatVal(cur, defVal);
+                                            ImGui::SetNextItemWidth(-1.0f);
+                                            if (ImGui::DragFloat(lbl, &fv, 0.25f, minV, maxV, "%.2f")) {
+                                                char fbuf[32];
+                                                snprintf(fbuf, sizeof(fbuf), "%.2f", fv);
+                                                ctc.SetProp(key, fbuf);
+                                                objs.MarkThingMapDirty(selIdx);
+                                            }
+                                        };
+
+                                        exitBool("Active##RE_Act", "Active", true);
+                                        ImGui::TextDisabled("Exit Radius");
+                                        exitFloat("##RE_Rad", "Radius", 3.0f, 0.01f, 22.0f);
+                                        ImGui::TextDisabled("Message Radius");
+                                        exitFloat("##RE_MRad", "MessageRadius", 8.0f, 0.0f, 30.0f);
+                                        exitBool("Reversed On MiniMap##RE_RM", "ReversedOnMiniMap", false);
+                                        exitBool("Hidden On MiniMap##RE_HM", "HiddenOnMiniMap", false);
+
+                                        ImGui::Separator();
+                                        ImGui::BeginDisabled(!g_State.showOnScreenTooltips);
+                                        ImGui::Checkbox("Show Radius Spheres##RE_RadHlp", &te.showRadiusHelpers);
+                                        ImGui::EndDisabled();
+                                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                                            ImGui::SetTooltip("Toggle 3D wireframe radius spheres (also requires View -> Display -> Show On-Screen Tooltips & Helpers).");
+                                        }
+                                        ImGui::Separator();
+                                        ImGui::TextColored(ImVec4(0.84f, 0.52f, 1.0f, 1.0f), "Connected Region Entrance");
+                                        te.EnsureWorldEntrancesLoaded(g_State.world);
+
+                                        const auto& tngFiles = objs.GetTngFiles();
+                                        auto resolveLoadedMapName = [&](int mi) -> std::string {
+                                            if (mi >= 0 && mi < static_cast<int>(tngFiles.size()) && !tngFiles[mi].tngPath.empty()) {
+                                                return fs::path(tngFiles[mi].tngPath).stem().string();
+                                            }
+                                            return "Map #" + std::to_string(mi);
+                                        };
+
+                                        uint64_t curEntUid = tng_detail::ParseUidVal(ctc.GetProp("EntranceConnectedToUID"));
+                                        std::string curEntDesc = "(None)";
+                                        if (curEntUid != 0) {
+                                            int loadedTargetIdx = objs.FindThingIndexByUID(curEntUid);
+                                            if (loadedTargetIdx >= 0 && loadedTargetIdx < static_cast<int>(recs.size())) {
+                                                const auto& tr = recs[loadedTargetIdx];
+                                                curEntDesc = "[Loaded] " + resolveLoadedMapName(tr.mapIndex) + " / " + tr.defType;
+                                                if (!tr.scriptName.empty() && tr.scriptName != "NULL") curEntDesc += " [" + tr.scriptName + "]";
+                                                curEntDesc += " (UID " + std::to_string(curEntUid) + ")";
+                                            }
+                                            else {
+                                                uint64_t decodedMapUid = (curEntUid >> 40);
+                                                curEntDesc = "UID " + std::to_string(curEntUid) + " (MapUID " + std::to_string(decodedMapUid) + ")";
+                                                for (const auto& we : te.worldEntrances) {
+                                                    if (we.uid == curEntUid) { curEntDesc = we.displayLabel; break; }
+                                                }
+                                            }
+                                        }
+                                        ImGui::TextWrapped("Target: %s", curEntDesc.c_str());
+
+                                        // Direct global UID input
+                                        {
+                                            char entUidBuf[32];
+                                            snprintf(entUidBuf, sizeof(entUidBuf), "%llu", static_cast<unsigned long long>(curEntUid));
+                                            ImGui::SetNextItemWidth(-1.0f);
+                                            if (ImGui::InputTextWithHint("##RE_RawUid", "Global Entrance UID...", entUidBuf, sizeof(entUidBuf),
+                                                    ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue)) {
+                                                uint64_t uVal = tng_detail::ParseUidVal(entUidBuf);
+                                                te.PushSnapshotBeforeEdit(objs, "Set Region Exit Entrance UID");
+                                                ctc.SetProp("EntranceConnectedToUID", std::to_string(uVal));
+                                                objs.MarkThingMapDirty(selIdx);
+                                            }
+                                        }
+
+                                        bool linkingExit = (te.isAttaching && te.attachSourceIdx == selIdx && te.attachMode == EThingAttachMode::RegionEntranceToExit);
+                                        if (linkingExit) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.48f, 0.24f, 0.78f, 1.0f));
+                                        if (ImGui::Button(linkingExit ? "Stop Linking Entrance (ESC)" : "Link Entrance in 3D...", ImVec2(-1.0f, 0.0f))) {
+                                            if (linkingExit) te.StopAttaching();
+                                            else te.StartAttaching(selIdx, EThingAttachMode::RegionEntranceToExit, false, "Click a REGION_ENTRANCE_POINT in 3D");
+                                        }
+                                        if (linkingExit) ImGui::PopStyleColor();
+
+                                        bool spawningExitEnt = (te.isAttaching && te.attachSourceIdx == selIdx && te.attachMode == EThingAttachMode::RegionExitSpawnEntrance);
+                                        if (spawningExitEnt) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.56f, 0.62f, 1.0f));
+                                        if (ImGui::Button(spawningExitEnt ? "Cancel Spawn Entrance (ESC)" : "Spawn & Link Entrance in 3D...", ImVec2(-1.0f, 0.0f))) {
+                                            if (spawningExitEnt) te.StopAttaching();
+                                            else te.StartAttaching(selIdx, EThingAttachMode::RegionExitSpawnEntrance, false, "Click terrain in loaded maps to spawn REGION_ENTRANCE_POINT");
+                                        }
+                                        if (spawningExitEnt) ImGui::PopStyleColor();
+
+                                        ImGui::SetNextItemWidth(-1.0f);
+                                        if (ImGui::BeginCombo("##RE_EntPick", "Pick Entrance (Loaded Maps / World)...")) {
+                                            ImGui::SetNextItemWidth(-1.0f);
+                                            ImGui::InputTextWithHint("##RE_EntFlt", "Filter map, region, script...", te.exitEntranceFilter, sizeof(te.exitEntranceFilter));
+                                            std::string efLow = detail::ToLowerCopy(te.exitEntranceFilter);
+                                            if (ImGui::Selectable("(None / Clear)", curEntUid == 0)) {
+                                                te.PushSnapshotBeforeEdit(objs, "Clear Region Exit Entrance");
+                                                ctc.SetProp("EntranceConnectedToUID", "0");
+                                                objs.MarkThingMapDirty(selIdx);
+                                            }
+
+                                            // 1. Entrances on currently loaded maps
+                                            bool anyLoadedEnt = false;
+                                            for (int ri = 0; ri < static_cast<int>(recs.size()); ++ri) {
+                                                if (ri == selIdx) continue;
+                                                const auto& lr = recs[ri];
+                                                bool isEnt = (lr.defType == "REGION_ENTRANCE_POINT" ||
+                                                              lr.FindCtc("CTCDRegionEntrance") != nullptr);
+                                                if (!isEnt) continue;
+                                                uint64_t targetUid = lr.uid;
+                                                if (lr.mapIndex != rec.mapIndex && lr.mapIndex >= 0 && lr.mapIndex < static_cast<int>(tngFiles.size())) {
+                                                    targetUid = CalcGlobalThingUID(tngFiles[lr.mapIndex].mapUID, lr.uid);
+                                                }
+                                                std::string lbl = "[Loaded] " + resolveLoadedMapName(lr.mapIndex) + " / " + lr.defType;
+                                                if (!lr.scriptName.empty() && lr.scriptName != "NULL") lbl += " [" + lr.scriptName + "]";
+                                                lbl += " (UID " + std::to_string(targetUid) + ")##RE_LE_" + std::to_string(ri);
+                                                if (!efLow.empty() && detail::ToLowerCopy(lbl).find(efLow) == std::string::npos) continue;
+                                                if (!anyLoadedEnt) {
+                                                    ImGui::Separator();
+                                                    ImGui::TextDisabled("Loaded Maps");
+                                                    anyLoadedEnt = true;
+                                                }
+                                                bool selEnt = (targetUid == curEntUid);
+                                                if (ImGui::Selectable(lbl.c_str(), selEnt)) {
+                                                    te.PushSnapshotBeforeEdit(objs, "Link Region Exit Entrance");
+                                                    ctc.SetProp("EntranceConnectedToUID", std::to_string(targetUid));
+                                                    objs.MarkThingMapDirty(selIdx);
+                                                }
+                                                if (selEnt) ImGui::SetItemDefaultFocus();
+                                            }
+
+                                            // 2. World (.gtg) entrances
+                                            if (!te.worldEntrances.empty()) {
+                                                ImGui::Separator();
+                                                ImGui::TextDisabled("World (.gtg) Entrances");
+                                            }
+                                            int shownEnt = 0;
+                                            for (const auto& we : te.worldEntrances) {
+                                                if (!efLow.empty() && detail::ToLowerCopy(we.displayLabel).find(efLow) == std::string::npos) continue;
+                                                if (++shownEnt > 300) break;
+                                                bool selEnt = (we.uid == curEntUid);
+                                                if (ImGui::Selectable(we.displayLabel.c_str(), selEnt)) {
+                                                    te.PushSnapshotBeforeEdit(objs, "Link Region Exit Entrance");
+                                                    ctc.SetProp("EntranceConnectedToUID", std::to_string(we.uid));
+                                                    objs.MarkThingMapDirty(selIdx);
+                                                }
+                                                if (selEnt) ImGui::SetItemDefaultFocus();
+                                            }
+                                            ImGui::EndCombo();
+                                        }
+
+                                        if (curEntUid != 0) {
+                                            int entIdx = objs.FindThingIndexByUID(curEntUid);
+                                            if (entIdx >= 0) {
+                                                if (ImGui::SmallButton("Go To Entrance##RE_Go")) jumpToThingIdx = entIdx;
+                                                ImGui::SameLine();
+                                            }
+                                            if (ImGui::SmallButton("Clear##RE_Clr")) {
+                                                te.PushSnapshotBeforeEdit(objs, "Clear Region Exit Entrance");
+                                                ctc.SetProp("EntranceConnectedToUID", "0");
+                                                objs.MarkThingMapDirty(selIdx);
+                                            }
+                                        }
+                                        ImGui::Separator();
+                                    }
+
                                     int rmProp = -1;
                                     for (int pi = 0; pi < static_cast<int>(ctc.props.size()); ++pi) {
                                         auto& prop = ctc.props[pi];
@@ -7752,6 +8083,11 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                             prop.key == "ReversedOnMiniMap" || prop.key == "HiddenOnMiniMap" ||
                                             prop.key == "SoundName" || prop.key == "AnimationName" || prop.key == "ReplacementObject")) {
                                             continue; // Already rendered by dedicated ScriptedHook controls above
+                                        }
+                                        if (isRegionExitCtc && (prop.key == "Active" || prop.key == "Radius" ||
+                                            prop.key == "MessageRadius" || prop.key == "ReversedOnMiniMap" ||
+                                            prop.key == "HiddenOnMiniMap" || prop.key == "EntranceConnectedToUID")) {
+                                            continue; // Already rendered by dedicated RegionExit controls above
                                         }
                                         ImGui::PushID(pi);
                                         if (ImGui::SmallButton("-")) rmProp = pi;
@@ -8864,7 +9200,7 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
             if (!g_State.previewThingError.empty()) {
                 ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f), "%s", g_State.previewThingError.c_str());
             }
-            else if (g_pd3dDevice && g_pd3dDeviceContext) {
+            else if (g_pd3dDevice && g_pd3dDeviceContext && !g_State.stbCompiling.load()) {
                 ImVec2 avail = ImGui::GetContentRegionAvail();
                 float pw = (std::max)(64.0f, avail.x);
                 float ph = (std::max)(64.0f, avail.y);

@@ -1090,6 +1090,15 @@ public:
             in.read(reinterpret_cast<char*>(buf.data()), fsz);
             in.close();
 
+            // 0. Auto-heal CFileFormatMapHeader SerialiseVersionNumber if created with older EgoCore (5 -> 9)
+            if (buf.size() >= 30) {
+                uint32_t mhLen = 0;
+                std::memcpy(&mhLen, buf.data() + 25, 4);
+                if (mhLen == 67618 && buf[29] == 5) {
+                    buf[29] = 9;
+                }
+            }
+
             // 1. Patch LargeThemePalette at offset 47
             if (c.themesDirty && buf.size() >= 47 + 256 * 132) {
                 for (size_t i = 0; i < 256 && i < c.lev->themePalette.size(); ++i) {
@@ -1215,6 +1224,10 @@ public:
                     uint32_t cl = 0;
                     std::memcpy(&cl, buf.data() + curr, 4);
                     if (cl < 10 || curr + cl > buf.size()) break;
+                    // Auto-heal CFileFormatGameMapCell SerialiseVersionNumber if created with older EgoCore (3 -> 1)
+                    if (cl == 11 && buf[curr + 4] == 3) {
+                        buf[curr + 4] = 1;
+                    }
                     if (c.surveyDirty) {
                         const auto& gc = c.lev->gameCells[i];
                         buf[curr + 5] = gc.atmosThemes[0];
@@ -2019,6 +2032,40 @@ public:
 
     bool LoadMaps(const std::vector<const WldMapEntry*>& mapEntries, const std::string& label, TerrainAssets* assets = nullptr, bool preserveCamera = false) {
         if (!EnsureInitialized()) return false;
+
+        auto toLowerPath = [](std::string s) {
+            for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            return s;
+        };
+
+        // Preserve unsaved in-memory terrain/theme/water/survey/nav/flora & .tng edits across session reloads
+        struct PreservedChunkData {
+            std::shared_ptr<egostb::LevData> lev;
+            bool heightsDirty = false;
+            bool themesDirty = false;
+            bool surveyDirty = false;
+            bool navDirty = false;
+            std::vector<uint8_t> floraMask;
+            int mapSizeX = 0;
+            int mapSizeY = 0;
+        };
+        std::unordered_map<std::string, PreservedChunkData> preservedChunks;
+        for (auto& c : chunks_) {
+            bool anyDirty = c.heightsDirty || c.themesDirty || c.surveyDirty || c.navDirty || !c.floraMask.empty();
+            if (!anyDirty || !c.lev || c.lev->cells.empty() || c.levPath.empty()) continue;
+            PreservedChunkData pc;
+            pc.lev = c.lev;
+            pc.heightsDirty = c.heightsDirty;
+            pc.themesDirty = c.themesDirty;
+            pc.surveyDirty = c.surveyDirty;
+            pc.navDirty = c.navDirty;
+            pc.floraMask = std::move(c.floraMask);
+            pc.mapSizeX = static_cast<int>(std::lround((c.width - 1) * c.stepX));
+            pc.mapSizeY = static_cast<int>(std::lround((c.height - 1) * c.stepZ));
+            preservedChunks[toLowerPath(c.levPath)] = std::move(pc);
+        }
+        auto preservedTngs = objects_.ExtractDirtyTngSnapshots();
+
         ClearChunks();
         lastError.clear();
         assets_ = assets;
@@ -2042,6 +2089,11 @@ public:
             float stepX = 1.0f;
             float stepZ = 1.0f;
             std::vector<TerrainVertex> verts;
+            bool heightsDirty = false;
+            bool themesDirty = false;
+            bool surveyDirty = false;
+            bool navDirty = false;
+            std::vector<uint8_t> floraMask;
         };
 
         std::vector<PreparedMap> prepared;
@@ -2060,7 +2112,29 @@ public:
         for (const auto* m : mapEntries) {
             if (!m->levExistsOnDisk || m->resolvedLevPath.empty()) continue;
             try {
-                egostb::LevData lev = egostb::LevReader::loadFromFile(m->resolvedLevPath);
+                egostb::LevData lev;
+                bool restoredHeightsDirty = false;
+                bool restoredThemesDirty = false;
+                bool restoredSurveyDirty = false;
+                bool restoredNavDirty = false;
+                std::vector<uint8_t> restoredFloraMask;
+
+                auto pit = preservedChunks.find(toLowerPath(m->resolvedLevPath));
+                if (pit != preservedChunks.end() &&
+                    pit->second.lev &&
+                    pit->second.mapSizeX == m->sizeX &&
+                    pit->second.mapSizeY == m->sizeY)
+                {
+                    lev = *pit->second.lev;
+                    restoredHeightsDirty = pit->second.heightsDirty;
+                    restoredThemesDirty = pit->second.themesDirty;
+                    restoredSurveyDirty = pit->second.surveyDirty;
+                    restoredNavDirty = pit->second.navDirty;
+                    restoredFloraMask = std::move(pit->second.floraMask);
+                }
+                else {
+                    lev = egostb::LevReader::loadFromFile(m->resolvedLevPath);
+                }
                 if (lev.cells.empty() || lev.gridWidth < 2 || lev.gridHeight < 2) continue;
 
                 PreparedMap pm;
@@ -2068,6 +2142,11 @@ public:
                 pm.lev = std::move(lev);
                 pm.hm = egostb::Heightmap(pm.lev);
                 pm.waterGrid = egostb::buildWaterGrid(pm.lev);
+                pm.heightsDirty = restoredHeightsDirty;
+                pm.themesDirty = restoredThemesDirty;
+                pm.surveyDirty = restoredSurveyDirty;
+                pm.navDirty = restoredNavDirty;
+                pm.floraMask = std::move(restoredFloraMask);
 
                 pm.baseX = static_cast<float>(m->mapX - originX);
                 pm.baseZ = static_cast<float>(m->mapY - originY);
@@ -2234,6 +2313,11 @@ public:
             chunk.name = pm.entry->shortName;
             chunk.levPath = pm.entry->resolvedLevPath;
             chunk.lev = std::make_shared<egostb::LevData>(pm.lev);
+            chunk.heightsDirty = pm.heightsDirty;
+            chunk.themesDirty = pm.themesDirty;
+            chunk.surveyDirty = pm.surveyDirty;
+            chunk.navDirty = pm.navDirty;
+            chunk.floraMask = pm.floraMask;
             chunk.isSeaMap = pm.entry ? pm.entry->isSea : false;
             chunk.mapX = pm.entry->mapX;
             chunk.mapY = pm.entry->mapY;
@@ -2480,6 +2564,7 @@ public:
                 fi.baseZ = pm.baseZ;
                 fi.stepX = pm.stepX;
                 fi.stepZ = pm.stepZ;
+                fi.floraDensityMask = pm.floraMask.empty() ? nullptr : &pm.floraMask;
                 floraInputs.push_back(fi);
             }
             flora_.BuildForMaps(floraInputs, assets_);
@@ -2498,7 +2583,7 @@ public:
                 oi.stepZ = pm.stepZ;
                 objInputs.push_back(std::move(oi));
             }
-            objects_.BuildForMaps(objInputs, assets_, &assets_->objectDefs);
+            objects_.BuildForMaps(objInputs, assets_, &assets_->objectDefs, &preservedTngs);
             if (!objects_.lastError.empty() && lastError.empty()) {
                 lastError = objects_.lastError;
             }
@@ -2760,8 +2845,9 @@ public:
     const StbWorldRenderer& GetStbWorld() const { return stbWorld_; }
     bool IsMapDirty(int mapX, int mapY) const {
         for (const auto& c : chunks_) {
-            if (c.mapX == mapX && c.mapY == mapY && (c.heightsDirty || c.themesDirty || c.surveyDirty || c.navDirty)) return true;
+            if (c.mapX == mapX && c.mapY == mapY && (c.heightsDirty || c.themesDirty || c.surveyDirty || c.navDirty || !c.floraMask.empty())) return true;
         }
+        if (objects_.IsMapDirty(static_cast<float>(mapX), static_cast<float>(mapY))) return true;
         return false;
     }
 
