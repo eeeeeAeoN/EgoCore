@@ -4,6 +4,7 @@
 #include <cstring>
 #include <cmath>
 #include <iostream>
+#include <unordered_map>
 
 namespace egostb {
 
@@ -68,6 +69,18 @@ void parseNavigation(const std::vector<uint8_t>& b, LevData& data) {
     int32_t numNodes = 0;
     if (!rd(b, p, numNodes) || numNodes < 0) return;
 
+    // Populate full CNavQuadTree graph directly from .lev navigation data (0.5m+ nodes + explicit neighbors)
+    data.navQuadTree = LevNavQuadTree{};
+    data.navQuadTree.mapWidth = mw;
+    data.navQuadTree.mapHeight = mh;
+    data.navQuadTree.topW = topW;
+    data.navQuadTree.topH = topH;
+    data.navQuadTree.numLayers = static_cast<int>(layers);
+    data.navQuadTree.topLevelNodes.assign(static_cast<size_t>(layers) * static_cast<size_t>(perLayer), -1);
+    data.navQuadTree.nodes.reserve(static_cast<size_t>(std::min<int32_t>(numNodes, 200000)));
+    std::unordered_map<int32_t, int32_t> rawIndexToCompact;
+    rawIndexToCompact.reserve(static_cast<size_t>(std::min<int32_t>(numNodes, 200000)));
+
     const size_t gridSz = static_cast<size_t>(data.width) * data.height;
     std::vector<uint8_t> partial[LevData::kMaxNavLayers];
     std::vector<uint8_t> hasHalf[LevData::kMaxNavLayers];
@@ -82,6 +95,7 @@ void parseNavigation(const std::vector<uint8_t>& b, LevData& data) {
         uint8_t sw = 0, top = 0, blocked = 0;
         if (ver >= 6 && !rd(b, p, sw)) break;
         if (!rd(b, p, top) || !rd(b, p, blocked)) break;
+        int32_t createdCompactIdx = -1;
         if (sw || !blocked) {
             uint8_t leaf = 0, level = 0, nlayer = 0;
             float lx = 0, ly = 0;
@@ -89,6 +103,15 @@ void parseNavigation(const std::vector<uint8_t>& b, LevData& data) {
             if (!rd(b, p, leaf) || !rd(b, p, level) || !rd(b, p, nlayer) || !rd(b, p, lx) ||
                 !rd(b, p, ly) || !rd(b, p, index)) break;
             if (level > 6) break;
+
+            LevNavNode node;
+            node.isLeaf = (leaf != 0);
+            node.isSwitchable = (sw != 0);
+            node.level = level;
+            node.navLayer = nlayer;
+            node.localX = lx;
+            node.localY = ly;
+
             if (leaf) {
                 int32_t region = 0;
                 uint8_t cost = 64;
@@ -96,11 +119,27 @@ void parseNavigation(const std::vector<uint8_t>& b, LevData& data) {
                 if (!rd(b, p, region)) break;
                 if (ver >= 7 && !rd(b, p, cost)) break;
                 if (!rd(b, p, nn) || nn > 100000) break;
-                p += static_cast<size_t>(nn) * 4;
+                node.region = region;
+                node.preferabilityCost = cost;
+                node.neighbours.resize(nn);
+                bool okN = true;
+                for (uint32_t ni = 0; ni < nn; ++ni) {
+                    int32_t rawN = 0;
+                    if (!rd(b, p, rawN)) { okN = false; break; }
+                    node.neighbours[ni] = rawN;
+                }
+                if (!okN) break;
                 if (sw) {
                     uint32_t nu = 0;
                     if (!rd(b, p, nu) || nu > 100000) break;
-                    p += static_cast<size_t>(nu) * 8;
+                    node.switchUIDs.reserve(nu);
+                    bool okU = true;
+                    for (uint32_t ui = 0; ui < nu; ++ui) {
+                        uint64_t uid = 0;
+                        if (!rd(b, p, uid)) { okU = false; break; }
+                        node.switchUIDs.push_back(uid);
+                    }
+                    if (!okU) break;
                 }
                 if (nlayer < LevData::kMaxNavLayers) {
                     auto& dstGrid = data.getNavLayer(nlayer);
@@ -130,16 +169,38 @@ void parseNavigation(const std::vector<uint8_t>& b, LevData& data) {
                     }
                 }
             } else {
-                p += 16;
+                // Internal quadtree node: 4 child raw indices (TL, TR, BL, BR)
+                if (!rd(b, p, node.children[0]) || !rd(b, p, node.children[1]) ||
+                    !rd(b, p, node.children[2]) || !rd(b, p, node.children[3])) break;
             }
+            createdCompactIdx = static_cast<int32_t>(data.navQuadTree.nodes.size());
+            rawIndexToCompact[index] = createdCompactIdx;
+            data.navQuadTree.nodes.push_back(std::move(node));
         } else if (!top) {
             break;
         }
         if (top) {
-            if (blocked && !sw && layer == 0) {
-                // Blocked top-level node: leave 32x32 block as blocked (4)
+            if (layer >= 0 && layer < static_cast<int>(layers) && topIdx >= 0 && topIdx < perLayer) {
+                data.navQuadTree.topLevelNodes[static_cast<size_t>(layer) * static_cast<size_t>(perLayer) + static_cast<size_t>(topIdx)] = createdCompactIdx;
             }
             if (++topIdx >= perLayer) { layer++; topIdx = 0; }
+        }
+    }
+    // Remap all raw file node indices (children & leaf neighbours) to compact 0-based indices
+    for (auto& nd : data.navQuadTree.nodes) {
+        if (nd.isLeaf) {
+            std::vector<int32_t> remapped;
+            remapped.reserve(nd.neighbours.size());
+            for (int32_t rawN : nd.neighbours) {
+                auto it = rawIndexToCompact.find(rawN);
+                if (it != rawIndexToCompact.end()) remapped.push_back(it->second);
+            }
+            nd.neighbours.swap(remapped);
+        } else {
+            for (int ci = 0; ci < 4; ++ci) {
+                auto it = rawIndexToCompact.find(nd.children[ci]);
+                nd.children[ci] = (it != rawIndexToCompact.end()) ? it->second : -1;
+            }
         }
     }
     // Resolve sub-1m cells (1-3 of 4 quarters navigable => partial; 4 quarters preserves preferred vs standard navigable)

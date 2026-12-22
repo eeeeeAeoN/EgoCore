@@ -12,6 +12,7 @@
 #include "TerrainAssets.h"
 #include "EnvironmentSystem.h"
 #include "FrustumCuller.h"
+#include "FableShaderCommon.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -41,6 +42,7 @@ struct WaterSurfaceVertex {
 
 struct WaterCB {
     DirectX::XMMATRIX viewProj;
+    DirectX::XMMATRIX lightViewProj;
     DirectX::XMFLOAT4 lightDir;       // xyz = dir to light, w = animTime
     DirectX::XMFLOAT4 camPos;         // xyz = cam pos, w = bumpStrength
     DirectX::XMFLOAT4 camForward;     // xyz = cam forward, w = horizonUVY
@@ -54,6 +56,10 @@ struct WaterCB {
     DirectX::XMFLOAT4 skyGradBottom;  // rgb = env sky bottom, w = hasSceneCopy
     DirectX::XMFLOAT4 texFlags;       // x = hasBumpBig, y = hasBumpSmall, z = hasEdgeAlpha, w = hasSurf
     DirectX::XMFLOAT4 extraFlags;     // x = hasIceTex, y = hasIceBump, z = viewportW, w = viewportH
+    DirectX::XMFLOAT4 waterEnv1;      // x = refractStart, y = refractEnd, z = flowSpeedFactor, w = oscilationSpeed
+    DirectX::XMFLOAT4 waterEnv2;      // x = swellFactor, y = shoreSwellFactor, z = reflectionOffset, w = shadowsEnabled
+    DirectX::XMFLOAT4 shadowParams;   // x = shadowFactor, y = fadedShadowFactor, z = fadeStart, w = fadeEnd
+    DirectX::XMFLOAT4 shadowInfo;     // x = shadowTexelSize, y/z/w = unused
 };
 
 class WaterRenderer {
@@ -97,7 +103,21 @@ public:
         std::vector<WaterSurfaceVertex> fgVerts;
         std::vector<uint32_t> fgInds;
 
-        for (const auto& m : maps) {
+        // Precompute which maps contain any water so completely dry isolated maps skip extra work
+        std::vector<bool> mapHasWater(maps.size(), false);
+        for (size_t mi = 0; mi < maps.size(); ++mi) {
+            const auto& m = maps[mi];
+            if (!m.lev || !m.waterGrid) continue;
+            for (const auto& c : m.waterGrid->cells) {
+                if (c.hasWater || c.hasWaterFast || c.waterDepth > 0.001f) {
+                    mapHasWater[mi] = true;
+                    break;
+                }
+            }
+        }
+
+        for (size_t mi = 0; mi < maps.size(); ++mi) {
+            const auto& m = maps[mi];
             if (!m.lev || !m.waterGrid) continue;
             const auto& lev = *m.lev;
             const auto& wg = *m.waterGrid;
@@ -105,6 +125,50 @@ public:
 
             const int gw = lev.gridWidth;
             const int gh = lev.gridHeight;
+            const float mapMinX = m.baseX;
+            const float mapMinZ = m.baseZ;
+            const float mapMaxX = m.baseX + (gw - 1) * m.stepX;
+            const float mapMaxZ = m.baseZ + (gh - 1) * m.stepZ;
+
+            // Skip completely dry maps whose neighboring maps also have no water within 4m
+            bool relevantWater = mapHasWater[mi];
+            if (!relevantWater) {
+                const float padX = m.stepX * 4.5f;
+                const float padZ = m.stepZ * 4.5f;
+                for (size_t mj = 0; mj < maps.size(); ++mj) {
+                    if (mj == mi || !mapHasWater[mj] || !maps[mj].lev) continue;
+                    const auto& o = maps[mj];
+                    float oMaxX = o.baseX + (o.lev->gridWidth - 1) * o.stepX;
+                    float oMaxZ = o.baseZ + (o.lev->gridHeight - 1) * o.stepZ;
+                    if (oMaxX >= mapMinX - padX && o.baseX <= mapMaxX + padX &&
+                        oMaxZ >= mapMinZ - padZ && o.baseZ <= mapMaxZ + padZ) {
+                        relevantWater = true;
+                        break;
+                    }
+                }
+            }
+            if (!relevantWater) continue;
+
+            // Cross-map WaterCell sampler (matches retail CEngineWorldMap::PeekWaterCell at map seams)
+            auto sampleWaterCell = [&](int lx, int ly) -> const egostb::WaterCell& {
+                if (lx >= 0 && lx < gw && ly >= 0 && ly < gh) {
+                    return wg.cells[static_cast<size_t>(ly) * wg.width + lx];
+                }
+                float wx = m.baseX + lx * m.stepX;
+                float wz = m.baseZ + ly * m.stepZ;
+                for (size_t mj = 0; mj < maps.size(); ++mj) {
+                    if (mj == mi) continue;
+                    const auto& o = maps[mj];
+                    if (!o.lev || !o.waterGrid || o.stepX <= 0.0f || o.stepZ <= 0.0f) continue;
+                    int ox = static_cast<int>(std::lround((wx - o.baseX) / o.stepX));
+                    int oz = static_cast<int>(std::lround((wz - o.baseZ) / o.stepZ));
+                    if (ox >= 0 && ox < o.lev->gridWidth && oz >= 0 && oz < o.lev->gridHeight) {
+                        return o.waterGrid->cells[static_cast<size_t>(oz) * o.waterGrid->width + ox];
+                    }
+                }
+                return wg.get(lx, ly);
+            };
+
             const size_t gridCount = static_cast<size_t>(gw) * gh;
 
             // Precompute quantized terrain height at every corner
@@ -117,9 +181,10 @@ public:
                 }
             }
 
-            // Compute smooth water surface heights for wet corners and extrapolate cleanly 1-2 cells into adjacent dry banks (#11)
-            std::vector<float> interpWaterH(gridCount, 0.0f);
-            std::vector<uint8_t> interpWaterT(gridCount, 0);
+            // Pass 1: Retail Fable CEngineMap::PeekInterpolatedWaterHeight(x, y, 2) (engine_world_map.cpp:477-518)
+            // Extends water surface cleanly 2 cells beyond painted water themes into dry shore slopes.
+            std::vector<float> pass1H(gridCount, 0.0f);
+            std::vector<uint8_t> pass1T(gridCount, 0);
             std::vector<uint8_t> cellIsWet(gridCount, 0);
             for (int y = 0; y < gh; ++y) {
                 for (int x = 0; x < gw; ++x) {
@@ -133,35 +198,51 @@ public:
             for (int y = 0; y < gh; ++y) {
                 for (int x = 0; x < gw; ++x) {
                     size_t idx = static_cast<size_t>(y) * gw + x;
-                    bool selfWet = (cellIsWet[idx] != 0);
+                    int x0 = x - 2, x1 = x + 2;
+                    int y0 = y - 2, y1 = y + 2;
 
-                    // For wet cells use 3x3 weighted average (preserves river slopes & flat lakes);
-                    // for dry bank cells, extrapolate directly from nearest 1-ring (fallback 2-ring) wet neighbors so water slices cleanly into terrain with ZERO shoreline gaps!
+                    const auto& selfWc = sampleWaterCell(x, y);
+                    if (!selfWc.hasWater) {
+                        bool found = false;
+                        int bestDistSq = 999;
+                        int bestI = x, bestJ = y;
+                        for (int iy = y - 2; iy <= y + 2; ++iy) {
+                            for (int ix = x - 2; ix <= x + 2; ++ix) {
+                                const auto& nc = sampleWaterCell(ix, iy);
+                                if (nc.hasWaterFast || nc.waterDepth > 0.001f) {
+                                    int d2 = (ix - x) * (ix - x) + (iy - y) * (iy - y);
+                                    if (!found || d2 < bestDistSq) {
+                                        found = true;
+                                        bestDistSq = d2;
+                                        bestI = ix;
+                                        bestJ = iy;
+                                    }
+                                }
+                            }
+                        }
+                        if (!found) continue;
+                        x0 = bestI - 2; x1 = bestI + 2;
+                        y0 = bestJ - 2; y1 = bestJ + 2;
+                    }
+
                     double totalH = 0.0;
                     double totalW = 0.0;
                     int typeCounts[9] = {};
-                    int searchR = selfWet ? 1 : 1;
-                    auto sampleRing = [&](int rad) {
-                        int cx0 = (std::max)(0, x - rad), cx1 = (std::min)(gw - 1, x + rad);
-                        int cy0 = (std::max)(0, y - rad), cy1 = (std::min)(gh - 1, y + rad);
-                        for (int iy = cy0; iy <= cy1; ++iy) {
-                            for (int ix = cx0; ix <= cx1; ++ix) {
-                                const auto& wc = wg.get(ix, iy);
-                                if (wc.waterDepth > 0.001f) {
-                                    double w = (ix == x && iy == y) ? 4.0 : ((ix == x || iy == y) ? 2.0 : 1.0);
-                                    totalH += static_cast<double>(wc.waterHeight) * w;
-                                    totalW += w;
-                                }
-                                uint8_t wt = (wc.dominantType != 0 && wc.dominantType != 7) ? wc.dominantType : wc.waterType;
-                                if (wt > 0 && wt < 9 && wt != 7) typeCounts[wt]++;
+                    for (int iy = y0; iy <= y1; ++iy) {
+                        for (int ix = x0; ix <= x1; ++ix) {
+                            const auto& wc = sampleWaterCell(ix, iy);
+                            if (wc.waterDepth > 0.001f) {
+                                totalH += static_cast<double>(wc.waterHeight);
+                                totalW += 1.0;
                             }
+                            uint8_t wt = (wc.dominantType != 0 && wc.dominantType != 7) ? wc.dominantType : wc.waterType;
+                            if (wt > 0 && wt < 9 && wt != 7) typeCounts[wt]++;
                         }
-                    };
-                    sampleRing(searchR);
+                    }
 
                     if (totalW > 0.0) {
-                        interpWaterH[idx] = static_cast<float>(totalH / totalW);
-                        uint8_t bestT = wg.get(x, y).dominantType;
+                        pass1H[idx] = static_cast<float>(totalH / totalW);
+                        uint8_t bestT = selfWc.dominantType;
                         if (bestT == 0 || bestT == 7) {
                             int bestCnt = 0;
                             for (uint8_t t = 1; t < 9; ++t) {
@@ -171,17 +252,58 @@ public:
                                 }
                             }
                         }
-                        interpWaterT[idx] = (bestT > 0 && bestT != 7) ? bestT : 1;
+                        pass1T[idx] = (bestT > 0 && bestT != 7) ? bestT : 1;
                     }
                 }
             }
 
-            // Precompute approximate distance to nearest dry corner for each wet corner
+            // Pass 2: Retail Fable CWaterPatchMesh::FindCorrectWaterLevel (engine_water_patch.cpp:224-249)
+            // Extends water surface an additional 2 cells into gentle shoreline slopes (e.g. Oakvale beaches)
+            // so the water plane always slices cleanly into the terrain bank with zero shoreline holes.
+            std::vector<float> interpWaterH = pass1H;
+            std::vector<uint8_t> interpWaterT = pass1T;
+            for (int y = 0; y < gh; ++y) {
+                for (int x = 0; x < gw; ++x) {
+                    size_t idx = static_cast<size_t>(y) * gw + x;
+                    if (pass1H[idx] > 0.001f) continue;
+
+                    double totalH = 0.0;
+                    double totalW = 0.0;
+                    int typeCounts[9] = {};
+                    int cx0 = (std::max)(0, x - 2), cx1 = (std::min)(gw - 1, x + 2);
+                    int cy0 = (std::max)(0, y - 2), cy1 = (std::min)(gh - 1, y + 2);
+                    for (int iy = cy0; iy <= cy1; ++iy) {
+                        for (int ix = cx0; ix <= cx1; ++ix) {
+                            size_t nIdx = static_cast<size_t>(iy) * gw + ix;
+                            if (pass1H[nIdx] > 0.001f) {
+                                totalH += static_cast<double>(pass1H[nIdx]);
+                                totalW += 1.0;
+                                uint8_t wt = pass1T[nIdx];
+                                if (wt > 0 && wt < 9 && wt != 7) typeCounts[wt]++;
+                            }
+                        }
+                    }
+                    if (totalW > 0.0) {
+                        interpWaterH[idx] = static_cast<float>(totalH / totalW);
+                        uint8_t bestT = 1;
+                        int bestCnt = 0;
+                        for (uint8_t t = 1; t < 9; ++t) {
+                            if (t != 7 && typeCounts[t] > bestCnt) {
+                                bestCnt = typeCounts[t];
+                                bestT = t;
+                            }
+                        }
+                        interpWaterT[idx] = bestT;
+                    }
+                }
+            }
+
+            // Precompute approximate distance to nearest dry/above-water corner for each submerged corner
             std::vector<float> shoreDists(gridCount, 0.0f);
             for (int y = 0; y < gh; ++y) {
                 for (int x = 0; x < gw; ++x) {
                     size_t idx = static_cast<size_t>(y) * gw + x;
-                    if (interpWaterH[idx] <= 0.001f) continue;
+                    if (interpWaterH[idx] <= 0.001f || interpWaterH[idx] <= terrainY[idx]) continue;
 
                     float minDistSq = 64.0f; // cap search at 8m
                     constexpr int kSearchR = 5;
@@ -191,7 +313,8 @@ public:
                         for (int dx = -kSearchR; dx <= kSearchR; ++dx) {
                             int nx = x + dx;
                             if (nx < 0 || nx >= gw) continue;
-                            if (!cellIsWet[static_cast<size_t>(ny) * gw + nx]) {
+                            size_t nIdx = static_cast<size_t>(ny) * gw + nx;
+                            if (interpWaterH[nIdx] <= 0.001f || interpWaterH[nIdx] <= terrainY[nIdx]) {
                                 float fx = dx * m.stepX;
                                 float fz = dy * m.stepZ;
                                 float dSq = fx * fx + fz * fz;
@@ -220,9 +343,15 @@ public:
 
                     if (h00 <= 0.001f && h10 <= 0.001f && h01 <= 0.001f && h11 <= 0.001f) continue;
 
-                    // Emit ONLY quads touching at least one wet corner so water slices cleanly into dry bank without outer skirt bleed (#11, #14)
+                    // Emit any quad that either touches a wet theme corner OR has extrapolated water above (or within 5cm of)
+                    // the terrain surface — matches retail CWaterPatchMesh shoreline slicing with zero underwater shore holes.
                     bool anyWetCorner = cellIsWet[c00] || cellIsWet[c10] || cellIsWet[c01] || cellIsWet[c11];
-                    if (!anyWetCorner) continue;
+                    bool anyAboveGround =
+                        (h00 > 0.001f && h00 > terrainY[c00] - 0.05f) ||
+                        (h10 > 0.001f && h10 > terrainY[c10] - 0.05f) ||
+                        (h01 > 0.001f && h01 > terrainY[c01] - 0.05f) ||
+                        (h11 > 0.001f && h11 > terrainY[c11] - 0.05f);
+                    if (!anyWetCorner && !anyAboveGround) continue;
 
                     float wetSum = 0.0f;
                     int wetCnt = 0;
@@ -315,6 +444,14 @@ public:
         return frustum.TestAABB(fgMin_, fgMax_);
     }
 
+    void SetShadowContext(bool enabled, const DirectX::XMMATRIX& lightVP, float texelSize, float fadeStart, float fadeEnd) {
+        shadowsEnabled_ = enabled;
+        shadowLightVP_ = lightVP;
+        shadowTexelSize_ = texelSize;
+        shadowFadeStart_ = fadeStart;
+        shadowFadeEnd_ = fadeEnd;
+    }
+
     void Render(
         const DirectX::XMMATRIX& vpMatTransposed,
         const DirectX::XMFLOAT3& camPos,
@@ -339,6 +476,7 @@ public:
         ID3D11ShaderResourceView* surfSRV = assets ? assets->GetOrCreateStandaloneTextureSRV(env.waterSurfTex) : nullptr;
         ID3D11ShaderResourceView* iceSRV = assets ? assets->GetOrCreateStandaloneTextureSRV(env.iceTex) : nullptr;
         ID3D11ShaderResourceView* iceBumpSRV = assets ? assets->GetOrCreateStandaloneTextureSRV(env.iceBumpTex) : nullptr;
+        ID3D11ShaderResourceView* waterEnvOverlaySRV = assets ? assets->GetOrCreateStandaloneTextureSRV(env.waterEnvMapOverlayTex) : nullptr;
 
         // Capture current RT into sceneCopySRV_ before drawing foreground water
         bool hasSceneCopy = false;
@@ -353,6 +491,7 @@ public:
             if (SUCCEEDED(g_pd3dDeviceContext->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
                 auto* cb = reinterpret_cast<WaterCB*>(mapped.pData);
                 cb->viewProj = vpMatTransposed;
+                cb->lightViewProj = shadowLightVP_;
                 cb->lightDir = { env.activeLightDir.x, env.activeLightDir.y, env.activeLightDir.z, animTime };
                 cb->camPos = { camPos.x, camPos.y, camPos.z, bumpStrength };
                 cb->camForward = { camForward.x, camForward.y, camForward.z, horizonUVY };
@@ -361,7 +500,8 @@ public:
                 cb->ambientColor = { env.ambientColor.x, env.ambientColor.y, env.ambientColor.z, env.fogEndZ };
                 cb->backlightColor = { env.backlightColor.x, env.backlightColor.y, env.backlightColor.z, env.waterReflectionBlend };
                 cb->waterColor = { env.waterColor.x, env.waterColor.y, env.waterColor.z, env.waterAlphaFactor };
-                cb->seaColor = { env.seaColor.x, env.seaColor.y, env.seaColor.z, env.waterSpecFactor };
+                // Retail Fable WATER_MAX_SPECULAR_HIGHTLIGHT_FACTOR = 4.0f (engine_water_renderer.cpp:143)
+                cb->seaColor = { env.seaColor.x, env.seaColor.y, env.seaColor.z, std::clamp(env.waterSpecFactor, 0.0f, 4.0f) };
                 cb->skyGradTop = { env.skyGradTop.x, env.skyGradTop.y, env.skyGradTop.z, skyEnvMapSRV ? 1.0f : 0.0f };
                 cb->skyGradBottom = { env.skyGradBottom.x, env.skyGradBottom.y, env.skyGradBottom.z, hasSceneCopy ? 1.0f : 0.0f };
                 cb->texFlags = {
@@ -376,6 +516,20 @@ public:
                     static_cast<float>(rtW),
                     static_cast<float>(rtH)
                 };
+                cb->waterEnv1 = {
+                    env.waterRefractionBlendStart,
+                    env.waterRefractionBlendEnd,
+                    env.waterFlowSpeedFactor,
+                    env.waterOscilationSpeed
+                };
+                cb->waterEnv2 = {
+                    env.waterSwellFactor,
+                    env.waterShoreSwellFactor,
+                    env.waterReflectionOffset,
+                    shadowsEnabled_ ? 1.0f : 0.0f
+                };
+                cb->shadowParams = { env.shadowFactor, env.fadedShadowFactor, shadowFadeStart_, shadowFadeEnd_ };
+                cb->shadowInfo = { shadowTexelSize_, env.rainStrength, waterEnvOverlaySRV ? 1.0f : 0.0f, 0.0f };
                 g_pd3dDeviceContext->Unmap(cb_, 0);
             }
         }
@@ -387,7 +541,7 @@ public:
         g_pd3dDeviceContext->RSSetState(rs_);
         g_pd3dDeviceContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-        ID3D11ShaderResourceView* srvs[8] = {
+        ID3D11ShaderResourceView* srvs[9] = {
             bumpBigSRV,
             bumpSmallSRV,
             skyEnvMapSRV,
@@ -395,9 +549,10 @@ public:
             edgeAlphaSRV,
             surfSRV,
             iceSRV,
-            iceBumpSRV
+            iceBumpSRV,
+            waterEnvOverlaySRV
         };
-        g_pd3dDeviceContext->PSSetShaderResources(0, 8, srvs);
+        g_pd3dDeviceContext->PSSetShaderResources(0, 9, srvs);
         g_pd3dDeviceContext->IASetInputLayout(fgLayout_);
         g_pd3dDeviceContext->VSSetShader(fgVS_, nullptr, 0);
         g_pd3dDeviceContext->PSSetShader(fgPS_, nullptr, 0);
@@ -410,8 +565,8 @@ public:
         g_pd3dDeviceContext->IASetIndexBuffer(fgIB_, DXGI_FORMAT_R32_UINT, 0);
         g_pd3dDeviceContext->DrawIndexed(fgIndexCount_, 0, 0);
 
-        ID3D11ShaderResourceView* nullSRVs[8] = {};
-        g_pd3dDeviceContext->PSSetShaderResources(0, 8, nullSRVs);
+        ID3D11ShaderResourceView* nullSRVs[9] = {};
+        g_pd3dDeviceContext->PSSetShaderResources(0, 9, nullSRVs);
     }
 
 private:
@@ -451,9 +606,10 @@ private:
         if (initialized_) return true;
         if (!g_pd3dDevice) return false;
 
-        static const char* kWaterShaderSrc = R"(
+        static const std::string kWaterShaderSrcStr = std::string(R"(
             cbuffer WaterCB : register(b0) {
                 matrix ViewProj;
+                matrix LightViewProj;
                 float4 LightDir;       // xyz = dir to light, w = animTime
                 float4 CamPos;         // xyz = cam pos, w = bumpStrength
                 float4 CamForward;     // xyz = cam forward, w = horizonUVY
@@ -467,20 +623,28 @@ private:
                 float4 SkyGradBottom;  // rgb = env sky bottom, w = hasSceneCopy
                 float4 TexFlags;       // x = bumpBig, y = bumpSmall, z = edgeAlpha, w = surf
                 float4 ExtraFlags;     // x = iceTex, y = iceBump, z = vpW, w = vpH
+                float4 WaterEnv1;      // x = refractStart, y = refractEnd, z = flowSpeedFactor, w = oscilationSpeed
+                float4 WaterEnv2;      // x = swellFactor, y = shoreSwellFactor, z = reflectionOffset, w = shadowsEnabled
+                float4 ShadowParams;   // x = shadowFactor, y = fadedShadowFactor, z = fadeStart, w = fadeEnd
+                float4 ShadowInfo;     // x = shadowTexelSize, y = rainStrength, z = hasEnvOverlay, w = unused
             };
 
-            Texture2D BumpBigTex   : register(t0);
-            Texture2D BumpSmallTex : register(t1);
-            Texture2D SkyEnvMap    : register(t2);
-            Texture2D SceneCopyTex : register(t3);
-            Texture2D EdgeAlphaTex : register(t4);
-            Texture2D SurfTex      : register(t5);
-            Texture2D IceTex       : register(t6);
-            Texture2D IceBumpTex   : register(t7);
+            Texture2D BumpBigTex         : register(t0);
+            Texture2D BumpSmallTex       : register(t1);
+            Texture2D SkyEnvMap          : register(t2);
+            Texture2D SceneCopyTex       : register(t3);
+            Texture2D EdgeAlphaTex       : register(t4);
+            Texture2D SurfTex            : register(t5);
+            Texture2D IceTex             : register(t6);
+            Texture2D IceBumpTex         : register(t7);
+            Texture2D WaterEnvOverlayTex : register(t8);
+            Texture2D ShadowMapTex       : register(t10);
 
             SamplerState WrapSampler  : register(s0);
             SamplerState ClampSampler : register(s1);
             SamplerState EdgeSampler  : register(s2); // U=Clamp, V=Wrap (CEngineWaterRenderer stage 3)
+            SamplerComparisonState ShadowSampler : register(s10);
+        )") + GetFableShadowPCF19HLSL() + R"(
 
             struct FgVSIn {
                 float3 pos       : POSITION;
@@ -511,9 +675,10 @@ private:
 
             float2 SampleDualBump(float2 worldXZ, float span, float t) {
                 if (TexFlags.x > 0.5f) {
-                    // CEngineWaterSettings: BumpMapSpeed0=0.10, BumpMapSpeed1=0.05, FlowSpeedFactor=0.25
-                    float2 uv0 = worldXZ * span + float2(t * 0.025f, t * 0.017f);
-                    float2 uv1 = worldXZ * (span * 1.45f) + float2(-t * 0.0125f, t * 0.021f);
+                    // CEngineWaterSettings: BumpMapSpeed0=0.10, BumpMapSpeed1=0.05, driven by WaterFlowSpeedFactor
+                    float flow = WaterEnv1.z;
+                    float2 uv0 = worldXZ * span + float2(t * 0.10f * flow, t * 0.068f * flow);
+                    float2 uv1 = worldXZ * (span * 1.45f) + float2(-t * 0.05f * flow, t * 0.084f * flow);
                     float2 b0 = BumpBigTex.Sample(WrapSampler, uv0).rg;
                     float2 b1 = (TexFlags.y > 0.5f) ? BumpSmallTex.Sample(WrapSampler, uv1).rg : b0;
                     return (b0 + b1) - 1.0f;
@@ -523,22 +688,56 @@ private:
                 return float2(rx, rz) * 0.35f;
             }
 
+            // Multi-cell expanding rain ripples on water surface (PSHADER_WATER_BUMPMAP_RAIN)
+            float2 EvalRainRippleLayer(float2 p, float t, float seed) {
+                float2 cell = floor(p);
+                float2 f = frac(p);
+                float h1 = frac(sin(dot(cell + seed, float2(127.1f, 311.7f))) * 43758.5453f);
+                float h2 = frac(sin(dot(cell + seed, float2(269.5f, 183.3f))) * 43758.5453f);
+                float h3 = frac(sin(dot(cell + seed, float2(419.2f, 371.9f))) * 43758.5453f);
+                float2 center = float2(0.22f + 0.56f * h1, 0.22f + 0.56f * h2);
+                float phase = frac(t * (0.85f + 0.45f * h3) + h1 * 3.17f);
+                float2 diff = f - center;
+                float dist = length(diff);
+                float radius = phase * 0.44f;
+                float band = abs(dist - radius);
+                float wave = sin((dist - radius) * 34.0f) * exp(-band * 16.0f) * (1.0f - phase) * smoothstep(0.0f, 0.08f, phase);
+                return (dist > 0.001f) ? (diff / dist) * wave : float2(0.0f, 0.0f);
+            }
+
+            float2 ComputeRainRipples(float2 worldXZ, float t, float rainStr, float camDist) {
+                float distFade = saturate(1.0f - camDist / 45.0f);
+                if (rainStr <= 0.01f || distFade <= 0.001f) return float2(0.0f, 0.0f);
+                float2 r0 = EvalRainRippleLayer(worldXZ * 0.72f, t, 1.3f);
+                float2 r1 = EvalRainRippleLayer(worldXZ * 1.08f + float2(3.7f, 1.9f), t * 1.15f + 0.37f, 7.1f);
+                float2 r2 = EvalRainRippleLayer(worldXZ * 1.45f + float2(-2.1f, 5.3f), t * 1.30f + 0.71f, 13.7f);
+                return (r0 + r1 * 0.85f + r2 * 0.65f) * (0.14f * saturate(rainStr) * distFade);
+            }
+
             float3 SampleSkyReflect(float3 refl, float2 bumpOffset) {
                 float3 grad = lerp(SkyGradBottom.rgb, SkyGradTop.rgb, saturate(refl.y * 0.85f + 0.15f));
+                float3 res = grad;
+                float2 uv = EnvDirToUV(refl) + bumpOffset;
                 if (SkyGradTop.w > 0.5f) {
-                    float2 uv = EnvDirToUV(refl) + bumpOffset;
                     float3 envSample = SkyEnvMap.Sample(ClampSampler, clamp(uv, 0.01f, 0.99f)).rgb;
                     float edge = max(abs(uv.x - 0.5f), abs(uv.y - 0.5f)) * 2.0f;
                     float coneMask = 1.0f - smoothstep(0.82f, 1.02f, edge);
-                    return lerp(grad, envSample, coneMask);
+                    res = lerp(grad, envSample, coneMask);
                 }
-                return grad;
+                // Retail WaterEnvMapOverlayTexture blend onto reflection map
+                if (ShadowInfo.z > 0.5f) {
+                    float4 ov = WaterEnvOverlayTex.Sample(WrapSampler, uv);
+                    float ovAlpha = (ov.a < 0.98f) ? ov.a : 0.25f;
+                    res = lerp(res, ov.rgb, saturate(ovAlpha * 0.45f));
+                }
+                return res;
             }
 
             float3 ApplyWaterFog(float3 col, float3 worldPos) {
-                float dist = length(worldPos - CamPos.xyz);
+                // Exact Fable view-space Z linear fog (engine_lighting.cpp:752)
+                float viewZ = dot(worldPos - CamPos.xyz, CamForward.xyz);
                 float fogSpan = max(1.0f, AmbientColor.w - DiffuseColor.w);
-                float fogFactor = saturate((dist - DiffuseColor.w) / fogSpan) * FogColor.w;
+                float fogFactor = saturate((viewZ - DiffuseColor.w) / fogSpan) * FogColor.w;
                 return lerp(col, FogColor.rgb, fogFactor);
             }
 
@@ -546,13 +745,14 @@ private:
                 FgPSIn o;
                 float3 p = i.pos;
 
-                // Vanilla Fable vertex swell (SwellFactor=0.0625, ShoreSwellFactor=0.04167), disabled on Ice (>7.5)
+                // Retail Fable vertex swell driven by WaterOscilationSpeed, WaterSwellFactor, WaterShoreSwellFactor (#11)
                 if (i.waterType < 7.5f && i.depth > 0.15f) {
                     float dist = length(p - CamPos.xyz);
                     float distFade = saturate(1.0f - dist / 220.0f);
                     float depthFade = saturate((i.depth - 0.15f) * 1.5f);
-                    float wavePhase = LightDir.w * 1.85f + p.x * 0.35f + p.z * 0.28f;
-                    float amp = lerp(0.04167f, 0.0625f, saturate(i.shoreDist * 0.35f)) * CamPos.w;
+                    float oscSpeed = max(0.0f, WaterEnv1.w) * 37.0f;
+                    float wavePhase = LightDir.w * oscSpeed + p.x * 0.35f + p.z * 0.28f;
+                    float amp = lerp(WaterEnv2.y, WaterEnv2.x, saturate(i.shoreDist * 0.35f)) * CamPos.w;
                     p.y += sin(wavePhase) * amp * distFade * depthFade;
                 }
 
@@ -565,14 +765,14 @@ private:
                 o.shoreDist = i.shoreDist;
                 return o;
             }
-
+        )" + R"(
             float4 WaterPS(FgPSIn i) : SV_TARGET {
                 float t = LightDir.w;
                 float wt = i.waterType;
                 float3 v = normalize(CamPos.xyz - i.worldPos);
                 float3 l = normalize(LightDir.xyz);
 
-                // 1. Ice pass (matches 79_PSHADER_ICE_FOREGROUND)
+                // 1. Ice pass (matches 79/80_PSHADER_ICE_FOREGROUND[_SHADOWED])
                 if (wt > 7.5f) {
                     float3 n = normalize(i.normal);
                     if (ExtraFlags.y > 0.5f) {
@@ -585,25 +785,44 @@ private:
                     float3 iceTex = (ExtraFlags.x > 0.5f)
                         ? IceTex.Sample(WrapSampler, i.worldPos.xz * 0.125f).rgb
                         : float3(0.70f, 0.84f, 0.94f);
-                    float3 litIce = saturate(iceTex * (AmbientColor.rgb + DiffuseColor.rgb * ndl + BacklightColor.rgb * backNdl) * 2.0f);
+                    float3 iceLight;
+                    if (WaterEnv2.w > 0.5f) {
+                        float distCam = length(i.worldPos - CamPos.xyz);
+                        float shadowFade = saturate((ShadowParams.w - distCam) / max(0.001f, ShadowParams.w - ShadowParams.z));
+                        float pcf = (shadowFade > 0.001f && ndl > 0.001f) ? SampleFableShadowPCF19(i.worldPos, LightViewProj, ShadowInfo.x, 0.0006f) : 1.0f;
+                        float sf = 1.0f - ShadowParams.x;
+                        float stdFactor = 1.0f - ShadowParams.y - sf;
+                        float baseDiff = shadowFade * stdFactor + ShadowParams.y;
+                        float shadDiff = shadowFade * sf;
+                        iceLight = AmbientColor.rgb + BacklightColor.rgb * backNdl + DiffuseColor.rgb * ndl * (baseDiff + shadDiff * pcf);
+                    } else {
+                        iceLight = AmbientColor.rgb + DiffuseColor.rgb * ndl + BacklightColor.rgb * backNdl;
+                    }
+                    float3 litIce = saturate(iceTex * saturate(iceLight) * 2.0f);
 
                     float3 refl = reflect(-v, n);
                     float3 skyRefl = SampleSkyReflect(refl, float2(0.0f, 0.0f));
                     float fresnel = saturate(0.15f + pow(1.0f - saturate(dot(n, v)), 3.0f) * 0.55f);
                     float3 col = lerp(litIce, skyRefl, fresnel * 0.5f);
                     col = ApplyWaterFog(col, i.worldPos);
-                    float edge = saturate(i.depth * 3.0f);
+                    clip(i.depth + 0.01f);
+                    float edge = saturate(max(0.0f, i.depth) * 3.0f);
                     return float4(col, clamp(0.88f * edge, 0.05f, 0.96f));
                 }
 
                 bool isSea = (wt > 2.5f && wt < 5.5f);
                 bool isNonReflectiveSea = (wt > 4.5f && wt < 5.5f);
                 float bumpSpan = isSea ? 0.10f : 0.15f; // SeaBumpmapSpan=0.10, BumpmapSpan=0.15
+                float camDistWater = length(i.worldPos - CamPos.xyz);
                 float2 bumpXY = SampleDualBump(i.worldPos.xz, bumpSpan, t) * ((isSea ? 0.14f : 0.16f) * CamPos.w);
+                if (ShadowInfo.y > 0.01f) {
+                    bumpXY += ComputeRainRipples(i.worldPos.xz, t, ShadowInfo.y, camDistWater) * CamPos.w;
+                }
                 float3 n = normalize(float3(bumpXY.x, 1.0f, bumpXY.y));
 
                 float3 refl = reflect(-v, n);
-                float3 skyRefl = SampleSkyReflect(refl, bumpXY * 0.55f);
+                float reflOffScale = max(0.0f, WaterEnv2.z) * 55.0f;
+                float3 skyRefl = SampleSkyReflect(refl, bumpXY * reflOffScale);
 
                 float2 screenUV = float2(
                     (i.clipPos.x / max(0.0001f, i.clipPos.w)) * 0.5f + 0.5f,
@@ -618,8 +837,9 @@ private:
                     float3 reflCol = skyRefl;
                     if (!isNonReflectiveSea && SkyGradBottom.w > 0.5f) {
                         float horizonY = CamForward.w;
-                        float reflX = screenUV.x + bumpXY.x * 0.05f;
-                        float reflY = 2.0f * horizonY - screenUV.y + bumpXY.y * 0.07f;
+                        float reflDistort = max(0.0f, WaterEnv2.z) * 5.0f;
+                        float reflX = screenUV.x + bumpXY.x * reflDistort;
+                        float reflY = 2.0f * horizonY - screenUV.y + bumpXY.y * (reflDistort * 1.4f);
                         float pitchFadeDown = smoothstep(-0.55f, -0.12f, CamForward.y);
                         float pitchFadeUp   = smoothstep( 0.42f,  0.12f, CamForward.y);
                         float aboveHorizon  = smoothstep(horizonY, horizonY - 0.06f, reflY);
@@ -651,7 +871,8 @@ private:
                     }
 
                     col = ApplyWaterFog(col, i.worldPos);
-                    float seaEdge = saturate(i.depth * 3.5f);
+                    clip(i.depth + 0.01f);
+                    float seaEdge = saturate(max(0.0f, i.depth) * 3.5f);
                     return float4(col, seaEdge);
                 }
 
@@ -659,8 +880,9 @@ private:
                 float3 rawRefl = skyRefl;
                 if (SkyGradBottom.w > 0.5f) {
                     float horizonY = CamForward.w;
-                    float reflX = screenUV.x + bumpXY.x * 0.05f;
-                    float reflY = 2.0f * horizonY - screenUV.y + bumpXY.y * 0.07f;
+                    float reflDistort = max(0.0f, WaterEnv2.z) * 5.0f;
+                    float reflX = screenUV.x + bumpXY.x * reflDistort;
+                    float reflY = 2.0f * horizonY - screenUV.y + bumpXY.y * (reflDistort * 1.4f);
                     float pitchFadeDown = smoothstep(-0.55f, -0.12f, CamForward.y);
                     float pitchFadeUp   = smoothstep( 0.42f,  0.12f, CamForward.y);
                     float aboveHorizon  = smoothstep(horizonY, horizonY - 0.06f, reflY);
@@ -685,11 +907,12 @@ private:
                     );
                 }
 
-                // Vanilla Fable ReflectToRefractBlend (0..15m camera distance) + Fresnel
+                // Retail Fable WaterRefractionBlendStart .. WaterRefractionBlendEnd + Fresnel (#11)
                 float camDist = length(i.worldPos - CamPos.xyz);
-                float distReflect = saturate(camDist / 15.0f);
+                float refrSpan = max(0.01f, WaterEnv1.y - WaterEnv1.x);
+                float distReflect = saturate((camDist - WaterEnv1.x) / refrSpan);
                 float fresnel = saturate(0.28f + pow(1.0f - saturate(dot(n, v)), 3.0f) * 0.68f);
-                float reflWeight = saturate(max(fresnel, distReflect * 0.85f));
+                float reflWeight = saturate(max(fresnel * saturate(distReflect + 0.35f), distReflect * 0.92f));
                 float3 col = lerp(refractCol, reflCol, reflWeight);
 
                 float3 h = normalize(l + v);
@@ -711,6 +934,7 @@ private:
                 return float4(col, finalAlpha);
             }
         )";
+        const char* kWaterShaderSrc = kWaterShaderSrcStr.c_str();
 
         auto compile = [&](const char* entry, const char* target, ID3DBlob** outBlob) -> bool {
             ID3DBlob* errBlob = nullptr;
@@ -785,7 +1009,7 @@ private:
 
         D3D11_DEPTH_STENCIL_DESC dsd = {};
         dsd.DepthEnable = TRUE;
-        dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+        dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
         dsd.DepthFunc = D3D11_COMPARISON_LESS;
         g_pd3dDevice->CreateDepthStencilState(&dsd, &fgDepth_);
 
@@ -829,6 +1053,12 @@ private:
     ID3D11ShaderResourceView* sceneCopySRV_ = nullptr;
     int copyW_ = 0;
     int copyH_ = 0;
+
+    bool shadowsEnabled_ = false;
+    DirectX::XMMATRIX shadowLightVP_ = DirectX::XMMatrixIdentity();
+    float shadowTexelSize_ = 1.0f / 1024.0f;
+    float shadowFadeStart_ = 8.0f;
+    float shadowFadeEnd_ = 32.0f;
 };
 
 } // namespace WorldEditor

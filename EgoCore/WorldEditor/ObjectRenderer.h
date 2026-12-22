@@ -21,6 +21,7 @@
 #include "FrustumCuller.h"
 #include "TngDocument.h"
 #include "WorldAnimPlayer.h"
+#include "FableShaderCommon.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -32,6 +33,7 @@ namespace WorldEditor {
 
 struct ObjectMapInput {
     std::string tngPath;
+    uint32_t mapUID = 0;
     float baseX = 0.0f;
     float baseZ = 0.0f;
     float stepX = 1.0f;
@@ -48,20 +50,32 @@ struct ObjectInstanceGPU {
     DirectX::XMFLOAT4 row0;  // (m00, m01, m02, worldPos.x)
     DirectX::XMFLOAT4 row1;  // (m10, m11, m12, worldPos.y)
     DirectX::XMFLOAT4 row2;  // (m20, m21, m22, worldPos.z)
-    DirectX::XMFLOAT4 extra; // x = selfIllumBoost (0 or 1)
+    DirectX::XMFLOAT4 extra; // x = selfIllumBoost (0 or 1), y = stippleFade (0..1)
+    DirectX::XMUINT4  lightIds0 = { 0, 0, 0, 0 }; // Retail Fable max 5 point light indices: [0..3]
+    DirectX::XMUINT4  lightIds1 = { 0, 0, 0, 0 }; // x = [4], y = count (0..5), z/w = 0
 };
 
 struct ObjectCB {
     DirectX::XMMATRIX viewProj;
     DirectX::XMMATRIX lightViewProj;
-    DirectX::XMFLOAT4 lightDir;       // xyz = dir to light, w = shadowTexelSize
-    DirectX::XMFLOAT4 camPos;         // xyz = camPos, w = shadowsEnabled (1 or 0)
-    DirectX::XMFLOAT4 fogColor;       // rgb = fogColor, w = alphaTest (0 or 1)
-    DirectX::XMFLOAT4 diffuseColor;   // rgb = env diffuse, w = fogStartZ
-    DirectX::XMFLOAT4 ambientColor;   // rgb = env ambient, w = fogEndZ
-    DirectX::XMFLOAT4 backlightColor; // rgb = env backlight, w = fogAlpha
-    DirectX::XMFLOAT4 matParams;      // x = matSelfIllum, y = hasTex, z = isTransparent, w = receivesLights
-    DirectX::XMFLOAT4 shadowParams;   // x = shadowFactor, y = fadedShadowFactor, z = fadeStart, w = fadeEnd
+    DirectX::XMFLOAT4 lightDir;        // xyz = dir to light, w = shadowTexelSize
+    DirectX::XMFLOAT4 camPos;          // xyz = camPos, w = shadowsEnabled (1 or 0)
+    DirectX::XMFLOAT4 camForward;      // xyz = normalized camForward (for View-Z fog), w = unused
+    DirectX::XMFLOAT4 fogColor;        // rgb = fogColor, w = alphaTest (0 or 1)
+    DirectX::XMFLOAT4 diffuseColor;    // rgb = env diffuse, w = fogStartZ
+    DirectX::XMFLOAT4 ambientColor;    // rgb = env ambient, w = fogEndZ
+    DirectX::XMFLOAT4 backlightColor;  // rgb = env backlight, w = fogAlpha
+    DirectX::XMFLOAT4 matParams;       // x = matSelfIllum, y = hasTex, z = isTransparent, w = receivesLights
+    DirectX::XMFLOAT4 shadowParams;    // x = shadowFactor, y = fadedShadowFactor, z = fadeStart, w = fadeEnd
+    DirectX::XMFLOAT4 reflectionColor; // rgb = env.reflectionColor, w = hasReflectionMap (0/1)
+    DirectX::XMFLOAT4 camRight;        // xyz = camRight, w = hasBumpMap (0/1)
+    DirectX::XMFLOAT4 camUp;           // xyz = camUp, w = isTwoSided (0/1)
+};
+
+struct WeatherMaskBox {
+    DirectX::XMFLOAT3 worldMin = { 0.0f, 0.0f, 0.0f };
+    DirectX::XMFLOAT3 worldMax = { 0.0f, 0.0f, 0.0f };
+    int sectionIndex = 0;
 };
 
 struct WorldParticleEmitterSpawn {
@@ -92,10 +106,12 @@ public:
         if (outlinePS_) { outlinePS_->Release(); outlinePS_ = nullptr; }
         if (outlineInstVB_) { outlineInstVB_->Release(); outlineInstVB_ = nullptr; }
         if (frameInstanceVB_) { frameInstanceVB_->Release(); frameInstanceVB_ = nullptr; frameInstanceCap_ = 0; }
+        if (shadowInstanceVB_) { shadowInstanceVB_->Release(); shadowInstanceVB_ = nullptr; shadowInstanceCap_ = 0; }
         if (layout_) { layout_->Release(); layout_ = nullptr; }
         if (cb_) { cb_->Release(); cb_ = nullptr; }
         if (sampler_) { sampler_->Release(); sampler_ = nullptr; }
         if (rs_) { rs_->Release(); rs_ = nullptr; }
+        if (rsCullBack_) { rsCullBack_->Release(); rsCullBack_ = nullptr; }
         if (ds_) { ds_->Release(); ds_ = nullptr; }
         if (dsReadOnly_) { dsReadOnly_->Release(); dsReadOnly_ = nullptr; }
         if (dsStencilWrite_) { dsStencilWrite_->Release(); dsStencilWrite_ = nullptr; }
@@ -123,8 +139,16 @@ public:
         float innerRadius = 1.0f;
         float outerRadius = 4.0f;
         float flicker = 0.0f;
-        float spotAngle = 0.0f;
-        float spotWidth = 30.0f;
+        float flickerSpeed = 1.0f;
+        float spotAngle = 0.0f; // Turns (0 = straight down, 0.25 = horizontal)
+        float spotWidth = 2.0f; // Cone diameter in meters at OuterRadius
+        bool daylightAttenuator = false;
+        float daylightFadeInStart = 0.0f;
+        float daylightFadeInEnd = 0.0f;
+        float daylightFadeOutStart = 0.0f;
+        float daylightFadeOutEnd = 0.0f;
+        bool sunlightAttenuator = false;
+        std::vector<DirectX::XMFLOAT3> helperWorldPositions; // DX Y-up LIGHT_POINT helper locations
     };
 
     struct SceneThing {
@@ -138,6 +162,7 @@ public:
         bool isMarker = false;
         bool isCreature = false;
         bool hasMorphBodyParts = false;
+        bool hasWeatherMask = false;
         DirectX::XMFLOAT3 worldPos = { 0.0f, 0.0f, 0.0f }; // DX Y-up: (wx, wy, wz)
         DirectX::XMFLOAT3 fwd = { 0.0f, 1.0f, 0.0f };      // Fable Z-up forward
         DirectX::XMFLOAT3 up = { 0.0f, 0.0f, 1.0f };       // Fable Z-up up
@@ -309,6 +334,10 @@ public:
         if (uid == 0) return -1;
         for (int i = 0; i < static_cast<int>(tngRecords_.size()); ++i) {
             if (tngRecords_[i].uid == uid) return i;
+            int mi = tngRecords_[i].mapIndex;
+            if (mi >= 0 && mi < static_cast<int>(tngFiles_.size())) {
+                if (CalcGlobalThingUID(tngFiles_[mi].mapUID, tngRecords_[i].uid) == uid) return i;
+            }
         }
         return -1;
     }
@@ -390,6 +419,7 @@ public:
         th.renderSizeX = renderSize;
         th.fadeDistance = def ? def->fadeDistance : 2000.0f;
         th.selfIllumBoost = isMarker ? 0.55f : ((def && def->isSelfIlluminating) ? 1.0f : 0.0f);
+        th.hasWeatherMask = (def && def->hasWeatherMask);
 
         // Initialize default light properties from Def FIRST so non-overridden CTCLight inherits Def colour/radii (#7, #8)
         if (def && def->hasLight) {
@@ -403,8 +433,15 @@ public:
             th.light.innerRadius = def->lightInnerRadius;
             th.light.outerRadius = def->lightOuterRadius;
             th.light.flicker = def->lightFlicker;
+            th.light.flickerSpeed = def->lightFlickerSpeed;
             th.light.spotAngle = def->lightSpotAngle;
             th.light.spotWidth = def->lightSpotWidth;
+            th.light.daylightAttenuator = def->lightDaylightAttenuator;
+            th.light.daylightFadeInStart = def->lightDaylightFadeInStart;
+            th.light.daylightFadeInEnd = def->lightDaylightFadeInEnd;
+            th.light.daylightFadeOutStart = def->lightDaylightFadeOutStart;
+            th.light.daylightFadeOutEnd = def->lightDaylightFadeOutEnd;
+            th.light.sunlightAttenuator = def->lightSunlightAttenuator;
         }
 
         // Extract morph seed, particle emitter & light overrides from CTC blocks
@@ -413,7 +450,8 @@ public:
                 th.morphSeed = static_cast<uint32_t>(tng_detail::ParseIntVal(c.GetProp("Seed"), 0));
             }
             else if (c.name == "CTCDParticleEmitter" || c.name == "CTCParticleEmitter") {
-                std::string pName = c.GetProp("ParticleType");
+                std::string pName = c.GetProp("ParticleTypeName");
+                if (pName.empty()) pName = c.GetProp("ParticleType");
                 if (pName.empty()) pName = c.GetProp("ParticleName");
                 if (pName.empty()) pName = c.GetProp("EffectName");
                 th.tngParticleName = tng_detail::Unquote(pName);
@@ -430,24 +468,38 @@ public:
                     if (!inv.empty()) th.light.inverted = tng_detail::ParseBoolVal(inv);
                     std::string colStr = c.GetProp("Colour");
                     if (!colStr.empty()) {
-                        try {
-                            uint32_t argb = static_cast<uint32_t>(std::stoul(colStr));
-                            th.light.color[0] = ((argb >> 16) & 0xFF) / 255.0f;
-                            th.light.color[1] = ((argb >> 8) & 0xFF) / 255.0f;
-                            th.light.color[2] = (argb & 0xFF) / 255.0f;
-                        } catch (...) {}
+                        ParseFableRGBColour(colStr, th.light.color);
                     }
+                    std::string colR = c.GetProp("Colour.R");
+                    std::string colG = c.GetProp("Colour.G");
+                    std::string colB = c.GetProp("Colour.B");
+                    if (!colR.empty()) th.light.color[0] = std::clamp(tng_detail::ParseFloatVal(colR, 255.0f) / 255.0f, 0.0f, 1.0f);
+                    if (!colG.empty()) th.light.color[1] = std::clamp(tng_detail::ParseFloatVal(colG, 255.0f) / 255.0f, 0.0f, 1.0f);
+                    if (!colB.empty()) th.light.color[2] = std::clamp(tng_detail::ParseFloatVal(colB, 255.0f) / 255.0f, 0.0f, 1.0f);
                     std::string ir = c.GetProp("InnerRadius");
                     if (!ir.empty()) th.light.innerRadius = tng_detail::ParseFloatVal(ir, th.light.innerRadius);
                     std::string orad = c.GetProp("OuterRadius");
                     if (!orad.empty()) th.light.outerRadius = tng_detail::ParseFloatVal(orad, th.light.outerRadius);
                     std::string flk = c.GetProp("Flicker");
                     if (!flk.empty()) th.light.flicker = tng_detail::ParseFloatVal(flk, th.light.flicker);
-                    std::string sa = c.GetProp("SpotAngle");
+                    // Retail Fable CTCSpotLight serializes "Angle" and "Width" (fallback to legacy "SpotAngle"/"SpotWidth")
+                    std::string sa = c.GetProp("Angle");
+                    if (sa.empty()) sa = c.GetProp("SpotAngle");
                     if (!sa.empty()) th.light.spotAngle = tng_detail::ParseFloatVal(sa, th.light.spotAngle);
-                    std::string sw = c.GetProp("SpotWidth");
+                    std::string sw = c.GetProp("Width");
+                    if (sw.empty()) sw = c.GetProp("SpotWidth");
                     if (!sw.empty()) th.light.spotWidth = tng_detail::ParseFloatVal(sw, th.light.spotWidth);
                 }
+            }
+        }
+
+        // Exact retail Fable CTCLight::SetActive (tc_light.cpp:203-210):
+        // Swap CTCGraphicAppearanceReplaceableMesh to index 1 (_ON mesh) when active, else index 0 (_OFF mesh).
+        if (overrideMesh.empty() && th.light.hasLight && def && !def->replaceableMeshes.empty()) {
+            size_t wantIdx = (th.light.active && def->replaceableMeshes.size() >= 2) ? 1 : 0;
+            const std::string& repMesh = def->replaceableMeshes[wantIdx];
+            if (!repMesh.empty()) {
+                th.primaryMesh = repMesh;
             }
         }
 
@@ -602,13 +654,13 @@ public:
         return true;
     }
 
-    void SyncThingFromRecord(int idx) {
+    void SyncThingFromRecord(int idx, bool notifyParticles = true) {
         if (idx < 0 || idx >= static_cast<int>(tngRecords_.size()) || !lastObjDefs_) return;
         const auto& rec = tngRecords_[idx];
         if (rec.mapIndex < 0 || rec.mapIndex >= static_cast<int>(tngFiles_.size())) return;
         BuildSceneThingFromRecord(rec, tngFiles_[rec.mapIndex], *lastObjDefs_, things_[idx]);
         tngFiles_[rec.mapIndex].dirty = true;
-        UpdateSingleThingTransform(idx);
+        UpdateSingleThingTransform(idx, notifyParticles);
     }
 
     bool SaveDirtyTngFiles(int& outSavedCount, std::string& outError) {
@@ -628,11 +680,16 @@ public:
         std::vector<std::string> out;
         if (thingIdx < 0 || thingIdx >= static_cast<int>(things_.size())) return out;
         const auto& th = things_[thingIdx];
+        auto addUnique = [&](const std::string& m) {
+            if (m.empty()) return;
+            if (std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
+        };
         if (th.hasMorphBodyParts) {
-            for (const auto& m : th.bodyPartMeshes) if (!m.empty()) out.push_back(m);
+            for (const auto& m : th.bodyPartMeshes) addUnique(m);
         }
-        else if (!th.primaryMesh.empty()) {
-            out.push_back(th.primaryMesh);
+        else {
+            addUnique(th.primaryMesh);
+            for (const auto& em : th.extraMeshes) addUnique(em);
         }
         return out;
     }
@@ -646,8 +703,20 @@ public:
         return false;
     }
 
-    // Applies live skeletal animation frame ONLY to selected thingIdx via per-instance override VBs (#6)
-    bool ApplyAnimationToThing(int thingIdx, const C3DAnimationInfo& anim, int animType, float timeSec) {
+    // Applies live skeletal animation frame ONLY to selected thingIdx via per-instance override VBs (#6),
+    // with smooth keyframe slerp, non-looping end-frame clamp, and optional cross-fade from a previous animation.
+    bool ApplyAnimationToThing(
+        int thingIdx,
+        const C3DAnimationInfo& anim,
+        int animType,
+        float timeSec,
+        bool looping = true,
+        const C3DAnimationInfo* prevAnim = nullptr,
+        int prevAnimType = 6,
+        float prevTimeSec = 0.0f,
+        bool prevLooping = true,
+        float blendAlpha = 1.0f)
+    {
         if (!g_pd3dDevice || !g_pd3dDeviceContext || !anim.IsParsed) return false;
         auto names = GetThingMeshNames(thingIdx);
         bool anyApplied = false;
@@ -661,7 +730,8 @@ public:
             WorldAnimPlayer::EvaluateBoneMatrices(
                 anim, animType, timeSec,
                 res.skinBoneCount, res.skinParentIndices, res.skinBoneNames,
-                res.skinIBM, res.skinBindLocal, skinMats);
+                res.skinIBM, res.skinBindLocal, skinMats,
+                looping, prevAnim, prevAnimType, prevTimeSec, prevLooping, blendAlpha);
 
             size_t vc = res.skinBindVerts.size();
             outVerts.resize(vc);
@@ -686,8 +756,9 @@ public:
                 outVerts[vi] = { { pf.x, pf.z, pf.y }, { nf.x, nf.z, nf.y }, bv.uv };
             }
 
-            // Create or reuse a dedicated dynamic VB for this mesh pointer so other entities stay in bind pose!
-            ID3D11Buffer*& ovVB = animOverrideVBs_[&res];
+            // Create or reuse a dedicated dynamic VB for this (thingIdx, mesh) pair so multiple actors animate concurrently!
+            AnimVBKey key{ thingIdx, &res };
+            ID3D11Buffer*& ovVB = animOverrideVBs_[key];
             UINT reqBytes = static_cast<UINT>(outVerts.size() * sizeof(ObjectVertex));
             if (ovVB) {
                 D3D11_BUFFER_DESC curDesc = {};
@@ -711,12 +782,115 @@ public:
                 }
             }
         }
-        if (anyApplied) animThingIdx_ = thingIdx;
+        if (anyApplied) activeAnimThings_.insert(thingIdx);
         return anyApplied;
     }
 
+    void ClearThingAnimation(int thingIdx) {
+        activeAnimThings_.erase(thingIdx);
+    }
+
     void ResetAnimationOnMeshes(const std::vector<std::string>& /*meshNames*/) {
-        animThingIdx_ = -1;
+        activeAnimThings_.clear();
+    }
+
+    void SetThingHidden(int thingIdx, bool hidden) {
+        if (hidden) hiddenThingIndices_.insert(thingIdx);
+        else hiddenThingIndices_.erase(thingIdx);
+    }
+
+    void ClearHiddenThings() {
+        hiddenThingIndices_.clear();
+    }
+
+    // Per-thing Fable screen-door stipple alpha override (EntitySetAlpha / .FadeIn / .FadeOut / .FadeCross)
+    void SetThingAlpha(int thingIdx, float alpha) {
+        float a = std::clamp(alpha, 0.0f, 1.0f);
+        if (a >= 0.999f) thingAlphaOverrides_.erase(thingIdx);
+        else thingAlphaOverrides_[thingIdx] = a;
+    }
+
+    float GetThingAlpha(int thingIdx) const {
+        auto it = thingAlphaOverrides_.find(thingIdx);
+        return (it != thingAlphaOverrides_.end()) ? it->second : 1.0f;
+    }
+
+    void ClearThingAlphas() {
+        thingAlphaOverrides_.clear();
+    }
+
+    // Per-thing runtime light color override (SetLightScene / SetLightColour)
+    void SetThingLightColour(int thingIdx, float r, float g, float b) {
+        thingLightColorOverrides_[thingIdx] = {
+            std::clamp(r, 0.0f, 1.0f),
+            std::clamp(g, 0.0f, 1.0f),
+            std::clamp(b, 0.0f, 1.0f)
+        };
+    }
+
+    void ClearThingLightOverrides() {
+        thingLightColorOverrides_.clear();
+    }
+
+    // Looks up a named dummy or helper point on a Thing's meshes in DX Y-up world space (DummyEffect / HoldInHand)
+    bool GetThingDummyWorldPos(
+        int thingIdx,
+        const std::string& dummyName,
+        DirectX::XMFLOAT3& outPosDX,
+        DirectX::XMFLOAT3* outFwdDX = nullptr) const
+    {
+        if (thingIdx < 0 || thingIdx >= static_cast<int>(things_.size())) return false;
+        const auto& th = things_[thingIdx];
+        std::string want = ToUpper(dummyName);
+        if (want.empty()) return false;
+
+        float s = std::clamp(th.thingScale * th.renderSizeX * 0.01f, 0.0001f, 5.0f);
+        FableMat3x4 parentWorld = BuildFableObjectMatrix(
+            { th.worldPos.x, th.worldPos.z, th.worldPos.y },
+            { th.fwd.x, th.fwd.y, th.fwd.z },
+            { th.up.x, th.up.y, th.up.z },
+            s);
+
+        auto names = GetThingMeshNames(thingIdx);
+        auto tryMatch = [&](bool exact) -> bool {
+            for (const auto& mn : names) {
+                auto mit = meshCache_.find(mn);
+                if (mit == meshCache_.end()) continue;
+                const auto& mres = mit->second;
+                for (const auto& nd : mres.namedDummies) {
+                    bool ok = exact ? (nd.nameUpper == want) : (nd.nameUpper.find(want) != std::string::npos || want.find(nd.nameUpper) != std::string::npos);
+                    if (ok) {
+                        FableMat3x4 w = FableMat3x4::Multiply(nd.transform, parentWorld);
+                        outPosDX = { w.d[3][0], w.d[3][2], w.d[3][1] };
+                        if (outFwdDX) {
+                            Vec3 fwdF = Normalize({ w.d[1][0], w.d[1][1], w.d[1][2] }, { th.fwd.x, th.fwd.y, th.fwd.z });
+                            *outFwdDX = { fwdF.x, fwdF.z, fwdF.y };
+                        }
+                        return true;
+                    }
+                }
+                for (const auto& nh : mres.namedHelpers) {
+                    bool ok = exact ? (nh.nameUpper == want) : (nh.nameUpper.find(want) != std::string::npos || want.find(nh.nameUpper) != std::string::npos);
+                    if (ok) {
+                        float hx = nh.pos[0], hy = nh.pos[1], hz = nh.pos[2];
+                        Vec3 wp = {
+                            hx * parentWorld.d[0][0] + hy * parentWorld.d[1][0] + hz * parentWorld.d[2][0] + parentWorld.d[3][0],
+                            hx * parentWorld.d[0][1] + hy * parentWorld.d[1][1] + hz * parentWorld.d[2][1] + parentWorld.d[3][1],
+                            hx * parentWorld.d[0][2] + hy * parentWorld.d[1][2] + hz * parentWorld.d[2][2] + parentWorld.d[3][2]
+                        };
+                        outPosDX = { wp.x, wp.z, wp.y };
+                        if (outFwdDX) {
+                            Vec3 fwdF = Normalize({ th.fwd.x, th.fwd.y, th.fwd.z }, { 0.0f, 1.0f, 0.0f });
+                            *outFwdDX = { fwdF.x, fwdF.z, fwdF.y };
+                        }
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        return tryMatch(true) || tryMatch(false);
     }
 
     void ReleaseAnimOverrideVBs() {
@@ -724,7 +898,10 @@ public:
             if (kv.second) kv.second->Release();
         }
         animOverrideVBs_.clear();
-        animThingIdx_ = -1;
+        activeAnimThings_.clear();
+        hiddenThingIndices_.clear();
+        thingAlphaOverrides_.clear();
+        thingLightColorOverrides_.clear();
     }
 
     void ReleaseDrawGroupsOnly() {
@@ -732,6 +909,7 @@ public:
         pickableParts_.clear();
         particleSpawns_.clear();
         particleSpawnsVersion_++;
+        weatherMasks_.clear();
         totalObjectInstances_ = 0;
         totalCreatureInstances_ = 0;
         totalMarkerInstances_ = 0;
@@ -891,6 +1069,7 @@ public:
     }
     const std::vector<WorldParticleEmitterSpawn>& GetParticleSpawns() const { return particleSpawns_; }
     uint64_t GetParticleSpawnsVersion() const { return particleSpawnsVersion_; }
+    const std::vector<WeatherMaskBox>& GetWeatherMasks() const { return weatherMasks_; }
 
     bool CanUndo() const { return !undoStack_.empty(); }
     bool CanRedo() const { return !redoStack_.empty(); }
@@ -1119,8 +1298,8 @@ public:
                     g_pd3dDeviceContext->Unmap(outlineInstVB_, 0);
                 }
                 ID3D11Buffer* meshVB = part->mesh->lods[0].vb;
-                if (selectedThingIdx == animThingIdx_) {
-                    auto oit = animOverrideVBs_.find(part->mesh);
+                if (activeAnimThings_.count(selectedThingIdx)) {
+                    auto oit = animOverrideVBs_.find(AnimVBKey{ selectedThingIdx, part->mesh });
                     if (oit != animOverrideVBs_.end() && oit->second) meshVB = oit->second;
                 }
                 ID3D11Buffer* vbs[2] = { meshVB, outlineInstVB_ };
@@ -1245,82 +1424,239 @@ public:
         g_pd3dDeviceContext->PSSetShaderResources(0, 1, &nullSRV);
     }
 
-    void BuildLightCB(const DirectX::XMFLOAT3& camPos, float animTime, LightCBData& outCB,
-                      const FrustumCuller* frustum = nullptr, float maxLightDist = 150.0f) {
+    void BuildLightCB(
+        const DirectX::XMFLOAT3& camPos,
+        const EvaluatedEnvironment& env,
+        float animTime,
+        LightCBData& outCB,
+        FableLightSpatialGrid& outGrid,
+        ActiveSpotShadowInfo* outSpotShadow = nullptr,
+        const FrustumCuller* frustum = nullptr,
+        float maxLightDist = 180.0f,
+        float maxSpotShadowDist = 16.0f)
+    {
         std::memset(&outCB, 0, sizeof(outCB));
+        outGrid.Clear();
+        if (outSpotShadow) *outSpotShadow = ActiveSpotShadowInfo{};
+
         struct LightCand {
             int idx;
+            DirectX::XMFLOAT3 posDX;
             float distSq;
+            float col[3];
+            float innerR;
+            float outerR;
+            float boundR;
+            bool isSpot;
+            DirectX::XMFLOAT3 spotDirDX;
+            float coneWidth;
         };
-        std::vector<LightCand> cands;
-        cands.reserve(things_.size() / 8 + 16);
-        constexpr int kMaxFrameLights = 24; // Cap visible dynamic lights per frame for high FPS (#17)
+        std::vector<LightCand> pointCands;
+        std::vector<LightCand> spotCands;
+        pointCands.reserve(things_.size() / 8 + 16);
+        spotCands.reserve(16);
+
         for (int i = 0; i < static_cast<int>(things_.size()); ++i) {
             const auto& th = things_[i];
-            if (!th.light.hasLight || !th.light.active || th.light.outerRadius <= 0.05f) continue;
+            const auto& L = th.light;
+            auto lOvrIt = thingLightColorOverrides_.find(i);
+            const bool hasLightOverride = (lOvrIt != thingLightColorOverrides_.end());
+            if (!L.hasLight || (!L.active && !hasLightOverride) || L.outerRadius < 0.1f) continue;
             if (th.sectionIndex >= 0 && th.sectionIndex < static_cast<int>(sections_.size()) &&
                 !sections_[th.sectionIndex].enabled) continue;
-            float dx = th.worldPos.x - camPos.x;
-            float dy = th.worldPos.y - camPos.y;
-            float dz = th.worldPos.z - camPos.z;
-            float distSq = dx * dx + dy * dy + dz * dz;
-            float cullR = maxLightDist + th.light.outerRadius;
-            if (distSq > cullR * cullR) continue;
-            if (frustum) {
-                float r = th.light.outerRadius;
-                DirectX::XMFLOAT3 bmin = { th.worldPos.x - r, th.worldPos.y - r, th.worldPos.z - r };
-                DirectX::XMFLOAT3 bmax = { th.worldPos.x + r, th.worldPos.y + r, th.worldPos.z + r };
-                if (!frustum->TestAABB(bmin, bmax)) continue;
-            }
-            cands.push_back({ i, distSq });
-        }
-        int maxKeep = (std::min)(kMaxFrameLights, kMaxDynamicLights);
-        if (cands.size() > static_cast<size_t>(maxKeep)) {
-            std::partial_sort(cands.begin(), cands.begin() + maxKeep, cands.end(),
-                [](const LightCand& a, const LightCand& b) { return a.distSq < b.distSq; });
-            cands.resize(maxKeep);
-        }
 
-        int count = 0;
-        for (const auto& c : cands) {
-            const auto& th = things_[c.idx];
-            const auto& L = th.light;
+            // Retail Fable: CTCSpotLight only operates in regions with EnableSpotlightShadowMode == TRUE
+            if (L.isSpot && !env.spotlightShadowMode) continue;
+
+            // Exact Fable CTCLight::DrawLight attenuators (tc_light.cpp:407-473)
+            float col[3] = { L.color[0], L.color[1], L.color[2] };
+            if (hasLightOverride) {
+                col[0] = lOvrIt->second[0];
+                col[1] = lOvrIt->second[1];
+                col[2] = lOvrIt->second[2];
+                if (col[0] < 0.003921569f && col[1] < 0.003921569f && col[2] < 0.003921569f) continue;
+            }
+            float atten = 1.0f;
+            if (!L.isSpot) {
+                if (L.daylightAttenuator) {
+                    atten = ComputeFableDaylightAttenuation(
+                        env.timeOfDay,
+                        L.daylightFadeInStart, L.daylightFadeInEnd,
+                        L.daylightFadeOutStart, L.daylightFadeOutEnd);
+                }
+                else if (L.sunlightAttenuator) {
+                    atten = ComputeFableSunlightAttenuation(
+                        th.fwd, env.sunDir,
+                        env.sunlightAttenuatorAngleFadeStart, env.sunlightAttenuatorAngleFadeEnd);
+                    col[0] = env.diffuseColor.x;
+                    col[1] = env.diffuseColor.y;
+                    col[2] = env.diffuseColor.z;
+                }
+                // Retail Fable: Inverted inverts the attenuator (1.0 - atten), NOT a negative dark light!
+                if (L.inverted) {
+                    atten = 1.0f - atten;
+                }
+            }
+
+            // Subtle retail Fable flicker: flicker_range = Flicker * 0.1f in [1 - range, 1]
             float flick = 1.0f;
             if (L.flicker > 0.001f) {
-                float phase = animTime * 7.5f + static_cast<float>(c.idx) * 2.37f;
-                flick = 1.0f + std::sin(phase) * std::cos(phase * 0.43f) * std::clamp(L.flicker, 0.0f, 0.45f);
+                float range = std::clamp(L.flicker, 0.0f, 1.0f) * 0.1f;
+                float spd = (std::max)(0.25f, L.flickerSpeed);
+                float phase = animTime * (6.0f * spd) + static_cast<float>(i) * 2.37f;
+                float wave = 0.5f + 0.5f * std::sin(phase) * std::cos(phase * 0.43f);
+                flick = 1.0f - range * wave;
             }
-            float sign = L.inverted ? -1.0f : 1.0f;
-            float innerR = (std::max)(0.0f, L.innerRadius);
-            float outerR = (std::max)(0.05f, L.outerRadius);
-            float invSpan = 1.0f / (std::max)(0.001f, outerR - innerR);
 
-            GPUDynamicLight& dst = outCB.lights[count++];
-            dst.posInner = { th.worldPos.x, th.worldPos.y, th.worldPos.z, innerR };
-            dst.colOuter = { L.color[0] * flick * sign, L.color[1] * flick * sign, L.color[2] * flick * sign, outerR };
+            float rescale = flick * atten;
+            float colR = col[0] * rescale;
+            float colG = col[1] * rescale;
+            float colB = col[2] * rescale;
+            // Exact tc_light.cpp:472-473 & tc_spot_light.cpp:75 radius scaling
+            float innerR = L.innerRadius * rescale;
+            float outerR = L.isSpot ? L.outerRadius : (L.outerRadius * rescale);
 
-            if (L.isSpot) {
-                Vec3 f = Normalize({ th.fwd.x, th.fwd.y, th.fwd.z }, { 0.0f, 1.0f, 0.0f });
-                Vec3 u = Normalize({ th.up.x, th.up.y, th.up.z }, { 0.0f, 0.0f, 1.0f });
-                float ang = L.spotAngle;
-                Vec3 spotF = Normalize({
-                    f.x * std::cos(ang) - u.x * std::sin(ang),
-                    f.y * std::cos(ang) - u.y * std::sin(ang),
-                    f.z * std::cos(ang) - u.z * std::sin(ang)
-                }, f);
-                float halfRad = std::clamp(L.spotWidth, 5.0f, 89.0f) * 3.14159265f / 180.0f;
-                float cosOut = std::cos(halfRad);
-                float cosIn = std::cos(halfRad * 0.65f);
-                dst.dirCosIn = { spotF.x, spotF.z, spotF.y, cosIn };
-                dst.spotFlags = { 1.0f, cosOut, outerR * outerR, invSpan };
+            // Exact engine_lighting.cpp:1221-1224 skip thresholds (LIGHTING_MANAGER_LOCAL_LIGHT_MIN_RADIUS = 0.1)
+            if (outerR < 0.1f) continue;
+            if (colR < 0.003921569f && colG < 0.003921569f && colB < 0.003921569f) continue;
+
+            float coneW = L.isSpot ? (std::max)(0.2f, L.spotWidth) : 0.0f;
+            float coneR = coneW * 0.5f;
+            float boundR = L.isSpot ? std::sqrt(outerR * outerR + coneR * coneR) : outerR;
+            DirectX::XMFLOAT3 spotDir = L.isSpot ? ComputeFableSpotDirectionDX(th.fwd, L.spotAngle) : DirectX::XMFLOAT3{ 0.0f, -1.0f, 0.0f };
+
+            auto tryPushPos = [&](const DirectX::XMFLOAT3& posDX) {
+                float dx = posDX.x - camPos.x;
+                float dy = posDX.y - camPos.y;
+                float dz = posDX.z - camPos.z;
+                float distSq = dx * dx + dy * dy + dz * dz;
+                float cullR = maxLightDist + boundR;
+                if (distSq > cullR * cullR) return;
+                if (frustum) {
+                    DirectX::XMFLOAT3 bmin = { posDX.x - boundR, posDX.y - boundR, posDX.z - boundR };
+                    DirectX::XMFLOAT3 bmax = { posDX.x + boundR, posDX.y + boundR, posDX.z + boundR };
+                    if (!frustum->TestAABB(bmin, bmax)) return;
+                }
+                LightCand lc;
+                lc.idx = i;
+                lc.posDX = posDX;
+                lc.distSq = distSq;
+                lc.col[0] = colR; lc.col[1] = colG; lc.col[2] = colB;
+                lc.innerR = innerR;
+                lc.outerR = outerR;
+                lc.boundR = boundR;
+                lc.isSpot = L.isSpot;
+                lc.spotDirDX = spotDir;
+                lc.coneWidth = coneW;
+                if (L.isSpot) spotCands.push_back(lc);
+                else pointCands.push_back(lc);
+            };
+
+            if (!L.isSpot && !L.helperWorldPositions.empty()) {
+                for (const auto& hp : L.helperWorldPositions) {
+                    tryPushPos(hp);
+                }
             }
             else {
-                dst.dirCosIn = { 0.0f, -1.0f, 0.0f, 0.0f };
-                dst.spotFlags = { 0.0f, 0.0f, outerR * outerR, invSpan };
+                tryPushPos(th.worldPos);
             }
         }
-        outCB.lightHeader = { static_cast<float>(count), 0.0f, 0.0f, 0.0f };
-        activeLightCount_ = static_cast<uint32_t>(count);
+
+        // Exact retail CEngineLightingManager::UpdateShadowedSpotLights (engine_lighting.cpp:671-746):
+        //  - Nearest spotlight within maxSpotShadowDist becomes the single dedicated shadowed spotlight
+        //  - Smoothly crossfades with 2nd-nearest spotlight (SHADOWED_SPOT_LIGHT_FADE_RANGE = 0.5f)
+        //  - All other spotlights (plus nearest scaled by inv_fade_alpha) become regular point lights in the scene grid!
+        bool primarySpotActive = false;
+        if (env.spotlightShadowMode && !spotCands.empty()) {
+            int nearestIdx = -1;
+            float nearestDistSq = 1e30f;
+            int secondIdx = -1;
+            float secondDistSq = 1e30f;
+            for (int si = 0; si < static_cast<int>(spotCands.size()); ++si) {
+                float maxR = maxSpotShadowDist + spotCands[si].boundR;
+                if (spotCands[si].distSq <= maxR * maxR && spotCands[si].distSq < nearestDistSq) {
+                    nearestDistSq = spotCands[si].distSq;
+                    nearestIdx = si;
+                }
+            }
+            if (nearestIdx >= 0) {
+                for (int si = 0; si < static_cast<int>(spotCands.size()); ++si) {
+                    if (si != nearestIdx && spotCands[si].distSq < secondDistSq) {
+                        secondDistSq = spotCands[si].distSq;
+                        secondIdx = si;
+                    }
+                }
+                const auto& sc = spotCands[nearestIdx];
+                float invFadeAlpha = 0.0f;
+                if (secondIdx >= 0) {
+                    float d0 = std::sqrt(nearestDistSq);
+                    float d1 = std::sqrt(secondDistSq);
+                    float tot = (std::max)(1e-4f, d0 + d1);
+                    float normD0 = d0 / tot;
+                    constexpr float kFadedRange = 0.25f; // SHADOWED_SPOT_LIGHT_FADE_RANGE / 2.0f
+                    invFadeAlpha = std::clamp((normD0 - (0.5f - kFadedRange)) / kFadedRange, 0.0f, 1.0f);
+                }
+                float fadeAlpha = 1.0f - invFadeAlpha;
+                if (fadeAlpha > 0.004f) {
+                    primarySpotActive = true;
+                    float spotAttenSq = ComputeFableSpotAtten(sc.innerR, sc.outerR);
+                    float invConeR = 1.0f / (std::max)(0.1f, sc.coneWidth * 0.5f);
+                    float invOuterR = 1.0f / (std::max)(0.05f, sc.outerR);
+                    outCB.spotPos = { sc.posDX.x, sc.posDX.y, sc.posDX.z, invOuterR };
+                    outCB.spotCol = { sc.col[0] * fadeAlpha, sc.col[1] * fadeAlpha, sc.col[2] * fadeAlpha, sc.boundR * sc.boundR };
+                    outCB.spotDir = { sc.spotDirDX.x, sc.spotDirDX.y, sc.spotDirDX.z, invConeR };
+                    outCB.lightHeader.w = spotAttenSq;
+                    outGrid.SetPrimarySpot(true, sc.posDX, sc.boundR);
+                    if (outSpotShadow) {
+                        outSpotShadow->active = true;
+                        outSpotShadow->posDX = sc.posDX;
+                        outSpotShadow->dirDX = sc.spotDirDX;
+                        outSpotShadow->outerRadius = sc.outerR;
+                        outSpotShadow->coneWidth = sc.coneWidth;
+                    }
+                }
+                for (int si = 0; si < static_cast<int>(spotCands.size()); ++si) {
+                    float scale = (si == nearestIdx) ? invFadeAlpha : 1.0f;
+                    if (scale <= 0.004f) continue;
+                    LightCand pt = spotCands[si];
+                    pt.isSpot = false;
+                    pt.col[0] *= scale; pt.col[1] *= scale; pt.col[2] *= scale;
+                    pointCands.push_back(pt);
+                }
+            }
+            else {
+                // Beyond spotlight shadow range: still illuminate as regular point lights
+                for (auto pt : spotCands) {
+                    pt.isSpot = false;
+                    pointCands.push_back(pt);
+                }
+            }
+        }
+
+        // Keep up to kMaxSceneLights (256) active point lights — NO 24-light truncation!
+        if (pointCands.size() > static_cast<size_t>(kMaxSceneLights)) {
+            std::partial_sort(pointCands.begin(), pointCands.begin() + kMaxSceneLights, pointCands.end(),
+                [](const LightCand& a, const LightCand& b) { return a.distSq < b.distSq; });
+            pointCands.resize(kMaxSceneLights);
+        }
+
+        outGrid.lights.reserve(pointCands.size() + 32);
+        for (const auto& c : pointCands) {
+            float invAttenDistSq = 0.0f;
+            float attenConst = 0.0f;
+            ComputeFablePointLightAtten(c.innerR, c.outerR, invAttenDistSq, attenConst);
+            ScenePointLightCPU cpu;
+            cpu.posDX = c.posDX;
+            cpu.outerR = c.outerR;
+            cpu.outerRSq = c.outerR * c.outerR;
+            cpu.gpu.posInvAtten = { c.posDX.x, c.posDX.y, c.posDX.z, invAttenDistSq };
+            cpu.gpu.colAttenC   = { c.col[0], c.col[1], c.col[2], attenConst };
+            outGrid.lights.push_back(cpu);
+        }
+        outCB.lightHeader.x = static_cast<float>(outGrid.lights.size());
+        outCB.lightHeader.y = env.spotlightShadowMode ? 1.0f : 0.0f;
+        outCB.lightHeader.z = primarySpotActive ? 1.0f : 0.0f;
+        activeLightCount_ = static_cast<uint32_t>(outGrid.lights.size() + (primarySpotActive ? 1 : 0));
     }
 
     void SetAllSectionsEnabled(bool enabled) {
@@ -1350,6 +1686,7 @@ public:
             if (m.tngPath.empty()) continue;
             int mapIdx = static_cast<int>(tngFiles_.size());
             LoadedTngFile meta;
+            meta.mapUID = m.mapUID;
             meta.baseX = m.baseX;
             meta.baseZ = m.baseZ;
             meta.stepX = m.stepX;
@@ -1412,7 +1749,7 @@ public:
     }
 
     // Ultra-fast single-thing update for zero-stutter gizmo dragging (<0.02ms vs full region rebuild!)
-    void UpdateSingleThingTransform(int thingIdx) {
+    void UpdateSingleThingTransform(int thingIdx, bool notifyParticles = true) {
         if (thingIdx < 0 || thingIdx >= static_cast<int>(things_.size())) return;
         if (!lastAssets_ || !lastObjDefs_) return;
 
@@ -1440,13 +1777,100 @@ public:
             std::remove_if(pickableParts_.begin(), pickableParts_.end(),
                 [&](const PickablePart& p) { return p.thingIndex == thingIdx; }),
             pickableParts_.end());
+        size_t oldPartSpawns = particleSpawns_.size();
         particleSpawns_.erase(
             std::remove_if(particleSpawns_.begin(), particleSpawns_.end(),
                 [&](const WorldParticleEmitterSpawn& s) { return s.thingIndex == thingIdx; }),
             particleSpawns_.end());
+        bool hadThingParticles = (particleSpawns_.size() != oldPartSpawns);
+        size_t beforeEmitSpawns = particleSpawns_.size();
 
         EmitThingIntoParts(thingIdx);
-        particleSpawnsVersion_++;
+        bool emittedThingParticles = (particleSpawns_.size() != beforeEmitSpawns);
+        if (notifyParticles && (hadThingParticles || emittedThingParticles)) {
+            particleSpawnsVersion_++;
+        }
+    }
+
+    // Zero-allocation runtime transform update for cutscene playback: updates things_, tngRecords_,
+    // and existing pickableParts_ matrices/AABBs in-place WITHOUT marking .tng files dirty!
+    void UpdateThingTransformFast(
+        int thingIdx,
+        const DirectX::XMFLOAT3* optWorldPosDX,
+        const DirectX::XMFLOAT3* optFwdFable,
+        const DirectX::XMFLOAT3* optUpFable)
+    {
+        if (thingIdx < 0 || thingIdx >= static_cast<int>(things_.size())) return;
+        auto& th = things_[thingIdx];
+        if (optWorldPosDX) th.worldPos = *optWorldPosDX;
+        if (optFwdFable)   th.fwd = *optFwdFable;
+        if (optUpFable)    th.up = *optUpFable;
+
+        if (thingIdx < static_cast<int>(tngRecords_.size())) {
+            auto& rec = tngRecords_[thingIdx];
+            if (rec.mapIndex >= 0 && rec.mapIndex < static_cast<int>(tngFiles_.size())) {
+                const auto& fm = tngFiles_[rec.mapIndex];
+                float sx = (std::fabs(fm.stepX) > 1e-5f) ? fm.stepX : 1.0f;
+                float sz = (std::fabs(fm.stepZ) > 1e-5f) ? fm.stepZ : 1.0f;
+                rec.posFable = { (th.worldPos.x - fm.baseX) / sx, (th.worldPos.z - fm.baseZ) / sz, th.worldPos.y };
+            }
+            rec.fwdFable = th.fwd;
+            rec.upFable = th.up;
+        }
+
+        // Check if any part uses child generators/autoEntities; if so fall back cleanly preserving dirty flag
+        bool hasChildGen = false;
+        for (const auto& p : pickableParts_) {
+            if (p.thingIndex == thingIdx && p.mesh && (!p.mesh->generators.empty() || !p.mesh->autoEntities.empty())) {
+                hasChildGen = true;
+                break;
+            }
+        }
+        if (hasChildGen) {
+            bool wasDirty = false;
+            int mi = (thingIdx < static_cast<int>(tngRecords_.size())) ? tngRecords_[thingIdx].mapIndex : -1;
+            if (mi >= 0 && mi < static_cast<int>(tngFiles_.size())) wasDirty = tngFiles_[mi].dirty;
+            UpdateSingleThingTransform(thingIdx, false);
+            if (mi >= 0 && mi < static_cast<int>(tngFiles_.size())) tngFiles_[mi].dirty = wasDirty;
+            return;
+        }
+
+        float s = std::clamp(th.thingScale * th.renderSizeX * 0.01f, 0.0001f, 5.0f);
+        FableMat3x4 parentWorld = BuildFableObjectMatrix(
+            { th.worldPos.x, th.worldPos.z, th.worldPos.y },
+            { th.fwd.x, th.fwd.y, th.fwd.z },
+            { th.up.x, th.up.y, th.up.z },
+            s);
+        ObjectInstanceGPU inst = parentWorld.ToInstanceGPU(th.selfIllumBoost);
+
+        for (auto& pp : pickableParts_) {
+            if (pp.thingIndex != thingIdx || !pp.mesh) continue;
+            pp.inst = inst;
+            float xs[2] = { pp.mesh->localMin.x, pp.mesh->localMax.x };
+            float ys[2] = { pp.mesh->localMin.y, pp.mesh->localMax.y };
+            float zs[2] = { pp.mesh->localMin.z, pp.mesh->localMax.z };
+            pp.worldMin = {  1e9f,  1e9f,  1e9f };
+            pp.worldMax = { -1e9f, -1e9f, -1e9f };
+            for (int ix = 0; ix < 2; ++ix) {
+                for (int iy = 0; iy < 2; ++iy) {
+                    for (int iz = 0; iz < 2; ++iz) {
+                        float wx = inst.row0.x * xs[ix] + inst.row0.y * ys[iy] + inst.row0.z * zs[iz] + inst.row0.w;
+                        float wy = inst.row1.x * xs[ix] + inst.row1.y * ys[iy] + inst.row1.z * zs[iz] + inst.row1.w;
+                        float wz = inst.row2.x * xs[ix] + inst.row2.y * ys[iy] + inst.row2.z * zs[iz] + inst.row2.w;
+                        pp.worldMin.x = (std::min)(pp.worldMin.x, wx);
+                        pp.worldMin.y = (std::min)(pp.worldMin.y, wy);
+                        pp.worldMin.z = (std::min)(pp.worldMin.z, wz);
+                        pp.worldMax.x = (std::max)(pp.worldMax.x, wx);
+                        pp.worldMax.y = (std::max)(pp.worldMax.y, wy);
+                        pp.worldMax.z = (std::max)(pp.worldMax.z, wz);
+                    }
+                }
+            }
+            float ex = (pp.worldMax.x - pp.worldMin.x) * 0.5f;
+            float ey = (pp.worldMax.y - pp.worldMin.y) * 0.5f;
+            float ez = (pp.worldMax.z - pp.worldMin.z) * 0.5f;
+            pp.boundingRadius = std::sqrt(ex * ex + ey * ey + ez * ez);
+        }
     }
 
     // Per-frame Frustum Culling + RenderFadeDistance Culling + Native Fable Mesh LOD Bucketing + Dynamic Instance VB Upload
@@ -1460,9 +1884,10 @@ public:
         float lodDistanceScale,
         bool enableMeshLOD,
         bool enableFrustumCull,
-        const LightCBData* lights)
+        const FableLightSpatialGrid* lightGrid)
     {
         frameDraws_.clear();
+        transparentDraws_.clear();
         visibleInstances_ = 0;
         culledInstances_ = 0;
         lod0Instances_ = 0;
@@ -1471,6 +1896,17 @@ public:
         if (pickableParts_.empty() || (!drawObjects && !drawCreatures && !drawMarkers) || !g_pd3dDeviceContext || !EnsureInitialized()) {
             return;
         }
+
+        struct PendingTrans {
+            const GPUMeshLOD* lodMesh;
+            ID3D11Buffer* vbOverride;
+            size_t submeshIdx;
+            EGroupKind kind;
+            bool nearLight;
+            float distSq;
+            ObjectInstanceGPU inst;
+        };
+        std::vector<PendingTrans> pendingTrans;
 
         struct BucketKey {
             const GPUMeshResource* mesh;
@@ -1500,7 +1936,7 @@ public:
         buckets.reserve(256);
 
         float lodScale = (std::max)(0.25f, lodDistanceScale);
-        int activeLights = lights ? static_cast<int>(lights->lightHeader.x) : 0;
+        const bool hasAnySceneLights = lightGrid && (!lightGrid->lights.empty() || lightGrid->HasPrimarySpot());
 
         for (const auto& part : pickableParts_) {
             if (!part.mesh || part.mesh->lodCount <= 0) continue;
@@ -1517,22 +1953,42 @@ public:
             float dx = camPos.x - cx, dy = camPos.y - cy, dz = camPos.z - cz;
             float distSq = dx * dx + dy * dy + dz * dz;
 
+            if (!hiddenThingIndices_.empty() && hiddenThingIndices_.count(part.thingIndex)) {
+                culledInstances_++;
+                continue;
+            }
             bool isSelected = (part.thingIndex == selectedThingIdx);
 
             // 1. Frustum & RenderFadeDistance culling (never cull selected object!)
+            float stippleFade = 1.0f;
+            if (!thingAlphaOverrides_.empty()) {
+                auto ait = thingAlphaOverrides_.find(part.thingIndex);
+                if (ait != thingAlphaOverrides_.end()) {
+                    stippleFade *= ait->second;
+                    if (stippleFade <= 0.002f) {
+                        culledInstances_++;
+                        continue;
+                    }
+                }
+            }
             if (enableFrustumCull && !isSelected) {
                 float maxFade = part.fadeDistance * lodScale;
                 if (distSq > maxFade * maxFade || !frustum.TestAABB(part.worldMin, part.worldMax)) {
                     culledInstances_++;
                     continue;
                 }
+                float fadeBegin = maxFade * 0.85f;
+                if (distSq > fadeBegin * fadeBegin) {
+                    float d = std::sqrt(distSq);
+                    stippleFade *= std::clamp((maxFade - d) / (std::max)(0.5f, maxFade - fadeBegin), 0.0f, 1.0f);
+                }
             }
 
             // 2. Native Fable Mesh LOD selection (LOD 0..3 from graphics.big)
             int lodIdx = 0;
             ID3D11Buffer* vbOv = nullptr;
-            if (part.thingIndex == animThingIdx_) {
-                auto oit = animOverrideVBs_.find(part.mesh);
+            if (activeAnimThings_.count(part.thingIndex)) {
+                auto oit = animOverrideVBs_.find(AnimVBKey{ part.thingIndex, part.mesh });
                 if (oit != animOverrideVBs_.end() && oit->second) vbOv = oit->second;
             }
             if (enableMeshLOD && !isSelected && !vbOv && part.mesh->lodCount > 1) {
@@ -1544,18 +2000,29 @@ public:
                 if (lodIdx >= part.mesh->lodCount) lodIdx = part.mesh->lodCount - 1;
             }
 
-            // 3. Per-instance dynamic light AABB test so unlit instances skip the PS light loop completely (#17)
+            // 3. Exact retail Fable per-object 5-light selection (CEngineLightingManager::GetLightsInSphere + ClippingScore)
+            ObjectInstanceGPU instWithFade = part.inst;
+            instWithFade.extra.y = stippleFade;
             bool instNearLight = false;
-            for (int li = 0; li < activeLights; ++li) {
-                const auto& L = lights->lights[li];
-                float lx = std::clamp(L.posInner.x, part.worldMin.x, part.worldMax.x) - L.posInner.x;
-                float ly = std::clamp(L.posInner.y, part.worldMin.y, part.worldMax.y) - L.posInner.y;
-                float lz = std::clamp(L.posInner.z, part.worldMin.z, part.worldMax.z) - L.posInner.z;
-                float r = L.colOuter.w;
-                if (lx * lx + ly * ly + lz * lz <= r * r) {
-                    instNearLight = true;
-                    break;
-                }
+            if (hasAnySceneLights) {
+                DirectX::XMFLOAT3 sc = {
+                    (part.worldMin.x + part.worldMax.x) * 0.5f,
+                    (part.worldMin.y + part.worldMax.y) * 0.5f,
+                    (part.worldMin.z + part.worldMax.z) * 0.5f
+                };
+                float hx = (part.worldMax.x - part.worldMin.x) * 0.5f;
+                float hy = (part.worldMax.y - part.worldMin.y) * 0.5f;
+                float hz = (part.worldMax.z - part.worldMin.z) * 0.5f;
+                float sr = std::sqrt(hx * hx + hy * hy + hz * hz);
+                uint32_t topIds[kMaxLightsPerSurface] = {};
+                uint32_t lCount = lightGrid->QueryTop5ForSphere(sc, sr, topIds);
+                instWithFade.lightIds0 = { topIds[0], topIds[1], topIds[2], topIds[3] };
+                instWithFade.lightIds1 = { topIds[4], lCount, 0u, 0u };
+                instNearLight = (lCount > 0u) || lightGrid->TouchesPrimarySpotSphere(sc, sr);
+            }
+            else {
+                instWithFade.lightIds0 = { 0u, 0u, 0u, 0u };
+                instWithFade.lightIds1 = { 0u, 0u, 0u, 0u };
             }
 
             if (lodIdx == 0) lod0Instances_++;
@@ -1563,15 +2030,39 @@ public:
             visibleInstances_++;
 
             auto& b = buckets[{ part.mesh, lodIdx, part.kind, instNearLight, vbOv }];
-            b.instances.push_back(part.inst);
+            b.instances.push_back(instWithFade);
+
+            // Collect semi-transparent submeshes individually for back-to-front sorting
+            const GPUMeshLOD& lodRef = part.mesh->lods[lodIdx];
+            if (lodRef.vb && lodRef.ib) {
+                float px = (part.worldMin.x + part.worldMax.x) * 0.5f;
+                float py = (part.worldMin.y + part.worldMax.y) * 0.5f;
+                float pz = (part.worldMin.z + part.worldMax.z) * 0.5f;
+                float tdx = px - camPos.x, tdy = py - camPos.y, tdz = pz - camPos.z;
+                float centerDistSq = tdx * tdx + tdy * tdy + tdz * tdz;
+                for (size_t si = 0; si < lodRef.submeshes.size(); ++si) {
+                    const auto& sub = lodRef.submeshes[si];
+                    if (sub.indexCount > 0 && sub.isTransparent) {
+                        pendingTrans.push_back({ &lodRef, vbOv, si, part.kind, instNearLight, centerDistSq, instWithFade });
+                    }
+                }
+            }
         }
 
         if (visibleInstances_ == 0) return;
 
-        // Ensure persistent dynamic instance VB has enough capacity
-        if (!frameInstanceVB_ || frameInstanceCap_ < visibleInstances_) {
+        // Sort transparent draws back-to-front so closer alpha textures always blend over farther ones
+        if (pendingTrans.size() > 1) {
+            std::sort(pendingTrans.begin(), pendingTrans.end(), [](const PendingTrans& a, const PendingTrans& b) {
+                return a.distSq > b.distSq;
+            });
+        }
+
+        // Ensure persistent dynamic instance VB has enough capacity (opaque + sorted transparent)
+        const uint32_t totalSlots = visibleInstances_ + static_cast<uint32_t>(pendingTrans.size());
+        if (!frameInstanceVB_ || frameInstanceCap_ < totalSlots) {
             if (frameInstanceVB_) { frameInstanceVB_->Release(); frameInstanceVB_ = nullptr; }
-            frameInstanceCap_ = (std::max)(visibleInstances_ + visibleInstances_ / 4 + 256u, 1024u);
+            frameInstanceCap_ = (std::max)(totalSlots + totalSlots / 4 + 256u, 1024u);
             D3D11_BUFFER_DESC ibd = {};
             ibd.ByteWidth = static_cast<UINT>(frameInstanceCap_ * sizeof(ObjectInstanceGPU));
             ibd.Usage = D3D11_USAGE_DYNAMIC;
@@ -1609,6 +2100,20 @@ public:
 
             cursor += dc.instanceCount;
         }
+
+        transparentDraws_.reserve(pendingTrans.size());
+        for (const auto& pt : pendingTrans) {
+            dst[cursor] = pt.inst;
+            TransparentDrawItem td;
+            td.lodMesh = pt.lodMesh;
+            td.vbOverride = pt.vbOverride;
+            td.submeshIdx = pt.submeshIdx;
+            td.startInstance = cursor;
+            td.kind = pt.kind;
+            td.receivesLights = pt.nearLight;
+            transparentDraws_.push_back(td);
+            ++cursor;
+        }
         g_pd3dDeviceContext->Unmap(frameInstanceVB_, 0);
     }
 
@@ -1620,9 +2125,91 @@ public:
         shadowFadeEnd_ = fadeEnd;
     }
 
-    // Depth-only shadow caster pass reusing PrepareFrame()'s instanced draw list (with alpha-test for foliage/fences!)
-    void RenderShadowDepth(const DirectX::XMMATRIX& lightVPTransposed, bool drawObjects, bool drawCreatures) {
-        if (!g_pd3dDeviceContext || !vs_ || !cb_ || !frameInstanceVB_ || frameDraws_.empty()) return;
+    // Depth-only shadow caster pass — NO camera frustum culling, driven strictly by shadow render distance!
+    void RenderShadowDepth(
+        const DirectX::XMMATRIX& lightVPTransposed,
+        const DirectX::XMFLOAT3& camPos,
+        float maxShadowDist,
+        bool drawObjects,
+        bool drawCreatures)
+    {
+        if (!g_pd3dDeviceContext || !vs_ || !cb_ || pickableParts_.empty() || (!drawObjects && !drawCreatures)) return;
+
+        struct ShadowBucketKey {
+            const GPUMeshResource* mesh;
+            ID3D11Buffer* vbOverride;
+            bool operator==(const ShadowBucketKey& o) const { return mesh == o.mesh && vbOverride == o.vbOverride; }
+        };
+        struct ShadowBucketHash {
+            size_t operator()(const ShadowBucketKey& k) const {
+                return reinterpret_cast<uintptr_t>(k.mesh) ^ (reinterpret_cast<uintptr_t>(k.vbOverride) << 1);
+            }
+        };
+        std::unordered_map<ShadowBucketKey, std::vector<ObjectInstanceGPU>, ShadowBucketHash> sBuckets;
+        sBuckets.reserve(128);
+        float maxDistSq = maxShadowDist * maxShadowDist;
+        uint32_t totalShadowInst = 0;
+
+        for (const auto& part : pickableParts_) {
+            if (!part.mesh || part.mesh->lodCount <= 0) continue;
+            if (part.kind == EGroupKind::Marker) continue;
+            if (part.kind == EGroupKind::Creature && !drawCreatures) continue;
+            if (part.kind == EGroupKind::Object && !drawObjects) continue;
+            if (part.sectionIndex >= 0 && part.sectionIndex < static_cast<int>(sections_.size()) &&
+                !sections_[part.sectionIndex].enabled) continue;
+            if (!hiddenThingIndices_.empty() && hiddenThingIndices_.count(part.thingIndex)) continue;
+            if (!thingAlphaOverrides_.empty()) {
+                auto ait = thingAlphaOverrides_.find(part.thingIndex);
+                if (ait != thingAlphaOverrides_.end() && ait->second <= 0.05f) continue;
+            }
+
+            // Distance-only check against the Shadow Distance slider (no frustum culling!)
+            float cx = std::clamp(camPos.x, part.worldMin.x, part.worldMax.x);
+            float cy = std::clamp(camPos.y, part.worldMin.y, part.worldMax.y);
+            float cz = std::clamp(camPos.z, part.worldMin.z, part.worldMax.z);
+            float dx = camPos.x - cx, dy = camPos.y - cy, dz = camPos.z - cz;
+            if (dx * dx + dy * dy + dz * dz > maxDistSq) continue;
+
+            ID3D11Buffer* vbOv = nullptr;
+            if (activeAnimThings_.count(part.thingIndex)) {
+                auto oit = animOverrideVBs_.find(AnimVBKey{ part.thingIndex, part.mesh });
+                if (oit != animOverrideVBs_.end() && oit->second) vbOv = oit->second;
+            }
+            sBuckets[{ part.mesh, vbOv }].push_back(part.inst);
+            totalShadowInst++;
+        }
+        if (totalShadowInst == 0) return;
+
+        if (!shadowInstanceVB_ || shadowInstanceCap_ < totalShadowInst) {
+            if (shadowInstanceVB_) { shadowInstanceVB_->Release(); shadowInstanceVB_ = nullptr; }
+            shadowInstanceCap_ = (std::max)(totalShadowInst + totalShadowInst / 4 + 256u, 1024u);
+            D3D11_BUFFER_DESC ibd = {};
+            ibd.ByteWidth = static_cast<UINT>(shadowInstanceCap_ * sizeof(ObjectInstanceGPU));
+            ibd.Usage = D3D11_USAGE_DYNAMIC;
+            ibd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            ibd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(g_pd3dDevice->CreateBuffer(&ibd, nullptr, &shadowInstanceVB_))) {
+                shadowInstanceCap_ = 0;
+                return;
+            }
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (FAILED(g_pd3dDeviceContext->Map(shadowInstanceVB_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+        auto* dst = reinterpret_cast<ObjectInstanceGPU*>(mapped.pData);
+        struct SDraw { const GPUMeshLOD* lod; ID3D11Buffer* vbOv; UINT start; UINT count; };
+        std::vector<SDraw> sDraws;
+        sDraws.reserve(sBuckets.size());
+        UINT cursor = 0;
+        for (const auto& kv : sBuckets) {
+            const GPUMeshLOD* lod0 = &kv.first.mesh->lods[0];
+            if (!lod0->vb || !lod0->ib || lod0->submeshes.empty() || kv.second.empty()) continue;
+            std::memcpy(dst + cursor, kv.second.data(), kv.second.size() * sizeof(ObjectInstanceGPU));
+            sDraws.push_back({ lod0, kv.first.vbOverride, cursor, static_cast<UINT>(kv.second.size()) });
+            cursor += static_cast<UINT>(kv.second.size());
+        }
+        g_pd3dDeviceContext->Unmap(shadowInstanceVB_, 0);
+
         g_pd3dDeviceContext->IASetInputLayout(layout_);
         g_pd3dDeviceContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         g_pd3dDeviceContext->VSSetShader(vs_, nullptr, 0);
@@ -1645,17 +2232,13 @@ public:
         };
         writeShadowCB(false, false);
 
-        for (const auto& dc : frameDraws_) {
-            if (!dc.lodMesh || dc.instanceCount == 0) continue;
-            if (dc.kind == EGroupKind::Marker) continue;
-            if (dc.kind == EGroupKind::Creature && !drawCreatures) continue;
-            if (dc.kind == EGroupKind::Object && !drawObjects) continue;
-            ID3D11Buffer* vbs[2] = { dc.vbOverride ? dc.vbOverride : dc.lodMesh->vb, frameInstanceVB_ };
+        for (const auto& dc : sDraws) {
+            ID3D11Buffer* vbs[2] = { dc.vbOv ? dc.vbOv : dc.lod->vb, shadowInstanceVB_ };
             UINT strides[2] = { sizeof(ObjectVertex), sizeof(ObjectInstanceGPU) };
             UINT offsets[2] = { 0, 0 };
             g_pd3dDeviceContext->IASetVertexBuffers(0, 2, vbs, strides, offsets);
-            g_pd3dDeviceContext->IASetIndexBuffer(dc.lodMesh->ib, DXGI_FORMAT_R32_UINT, 0);
-            for (const auto& sub : dc.lodMesh->submeshes) {
+            g_pd3dDeviceContext->IASetIndexBuffer(dc.lod->ib, DXGI_FORMAT_R32_UINT, 0);
+            for (const auto& sub : dc.lod->submeshes) {
                 if (sub.indexCount == 0 || sub.isTransparent) continue;
                 bool needAlpha = sub.alphaTest && sub.diffuseSRV != nullptr;
                 if (needAlpha != lastAlpha) {
@@ -1666,7 +2249,7 @@ public:
                 if (needAlpha) {
                     g_pd3dDeviceContext->PSSetShaderResources(0, 1, &sub.diffuseSRV);
                 }
-                g_pd3dDeviceContext->DrawIndexedInstanced(sub.indexCount, dc.instanceCount, sub.indexStart, 0, dc.startInstance);
+                g_pd3dDeviceContext->DrawIndexedInstanced(sub.indexCount, dc.count, sub.indexStart, 0, dc.start);
             }
         }
         ID3D11ShaderResourceView* nullSRV = nullptr;
@@ -1677,12 +2260,14 @@ public:
     void Render(
         const DirectX::XMMATRIX& vpMatTransposed,
         const DirectX::XMFLOAT3& camPos,
+        const DirectX::XMFLOAT3& camForward,
         const EvaluatedEnvironment& env,
         bool drawObjects = true,
         bool drawCreatures = true,
         bool drawMarkers = true,
         bool transparentPass = false,
-        ID3D11Buffer* lightCB = nullptr)
+        ID3D11Buffer* lightCB = nullptr,
+        ID3D11ShaderResourceView* sceneLightsSRV = nullptr)
     {
         if (frameDraws_.empty() || !frameInstanceVB_ || (!drawObjects && !drawCreatures && !drawMarkers) || !g_pd3dDeviceContext || !EnsureInitialized()) return;
 
@@ -1695,12 +2280,85 @@ public:
         if (lightCB) {
             g_pd3dDeviceContext->PSSetConstantBuffers(2, 1, &lightCB);
         }
+        g_pd3dDeviceContext->PSSetShaderResources(9, 1, &sceneLightsSRV);
+        ID3D11ShaderResourceView* stippleSRV = FableStippleTexture::Instance().GetSRV();
+        ID3D11SamplerState* stippleSamp = FableStippleTexture::Instance().GetSampler();
         g_pd3dDeviceContext->PSSetSamplers(0, 1, &sampler_);
-        g_pd3dDeviceContext->RSSetState(rs_);
+        g_pd3dDeviceContext->PSSetSamplers(1, 1, &stippleSamp);
+        g_pd3dDeviceContext->PSSetShaderResources(1, 1, &stippleSRV);
+
+        // Orthonormal camera right/up for exact Fable sphere-map reflection UVs (26_VSHADER_STATIC_ENV)
+        Vec3 cFwd = Normalize({ camForward.x, camForward.y, camForward.z }, { 0.0f, 0.0f, 1.0f });
+        Vec3 worldUp = (std::fabs(cFwd.y) > 0.98f) ? Vec3{ 0.0f, 0.0f, 1.0f } : Vec3{ 0.0f, 1.0f, 0.0f };
+        Vec3 cRight = Normalize(Cross(worldUp, cFwd), { 1.0f, 0.0f, 0.0f });
+        Vec3 cUp = Normalize(Cross(cFwd, cRight), { 0.0f, 1.0f, 0.0f });
+
+        ID3D11RasterizerState* boundRS = nullptr;
+        auto bindCullForSub = [&](bool twoSided) {
+            ID3D11RasterizerState* wantRS = (twoSided || !rsCullBack_) ? rs_ : rsCullBack_;
+            if (wantRS != boundRS) {
+                g_pd3dDeviceContext->RSSetState(wantRS);
+                boundRS = wantRS;
+            }
+        };
+        bindCullForSub(true);
         if (transparentPass) {
             g_pd3dDeviceContext->OMSetDepthStencilState(dsReadOnly_, 0);
             float blendFactor[4] = { 0, 0, 0, 0 };
             g_pd3dDeviceContext->OMSetBlendState(blendAlpha_, blendFactor, 0xFFFFFFFF);
+
+            // Draw back-to-front sorted transparent submeshes individually (fixes window-behind-window sorting!)
+            const GPUMeshLOD* lastLod = nullptr;
+            ID3D11Buffer* lastVB = nullptr;
+            for (const auto& td : transparentDraws_) {
+                if (!td.lodMesh || td.submeshIdx >= td.lodMesh->submeshes.size()) continue;
+                if (td.kind == EGroupKind::Marker && !drawMarkers) continue;
+                if (td.kind == EGroupKind::Creature && !drawCreatures) continue;
+                if (td.kind == EGroupKind::Object && !drawObjects) continue;
+
+                ID3D11Buffer* curVB = td.vbOverride ? td.vbOverride : td.lodMesh->vb;
+                if (td.lodMesh != lastLod || curVB != lastVB) {
+                    ID3D11Buffer* vbs[2] = { curVB, frameInstanceVB_ };
+                    UINT strides[2] = { sizeof(ObjectVertex), sizeof(ObjectInstanceGPU) };
+                    UINT offsets[2] = { 0, 0 };
+                    g_pd3dDeviceContext->IASetVertexBuffers(0, 2, vbs, strides, offsets);
+                    g_pd3dDeviceContext->IASetIndexBuffer(td.lodMesh->ib, DXGI_FORMAT_R32_UINT, 0);
+                    lastLod = td.lodMesh;
+                    lastVB = curVB;
+                }
+
+                const auto& sub = td.lodMesh->submeshes[td.submeshIdx];
+                bindCullForSub(true); // Transparent windows/glass stay two-sided for interior visibility
+                D3D11_MAPPED_SUBRESOURCE mapped = {};
+                if (SUCCEEDED(g_pd3dDeviceContext->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                    auto* cb = reinterpret_cast<ObjectCB*>(mapped.pData);
+                    cb->viewProj = vpMatTransposed;
+                    cb->lightViewProj = shadowLightVP_;
+                    cb->lightDir = { env.activeLightDir.x, env.activeLightDir.y, env.activeLightDir.z, shadowTexelSize_ };
+                    cb->camPos = { camPos.x, camPos.y, camPos.z, shadowsEnabled_ ? 1.0f : 0.0f };
+                    cb->camForward = { camForward.x, camForward.y, camForward.z, 0.0f };
+                    cb->fogColor = { env.fogColor.x, env.fogColor.y, env.fogColor.z, sub.alphaTest ? 1.0f : 0.0f };
+                    cb->diffuseColor = { env.diffuseColor.x, env.diffuseColor.y, env.diffuseColor.z, env.fogStartZ };
+                    cb->ambientColor = { env.ambientColor.x, env.ambientColor.y, env.ambientColor.z, env.fogEndZ };
+                    cb->backlightColor = { env.backlightColor.x, env.backlightColor.y, env.backlightColor.z, env.fogAlpha };
+                    cb->matParams = { sub.selfIllum, sub.diffuseSRV ? 1.0f : 0.0f, 1.0f, td.receivesLights ? 1.0f : 0.0f };
+                    cb->shadowParams = { env.shadowFactor, env.fadedShadowFactor, shadowFadeStart_, shadowFadeEnd_ };
+                    cb->reflectionColor = { env.reflectionColor.x, env.reflectionColor.y, env.reflectionColor.z, sub.reflectionSRV ? 1.0f : 0.0f };
+                    cb->camRight = { cRight.x, cRight.y, cRight.z, sub.bumpSRV ? 1.0f : 0.0f };
+                    cb->camUp = { cUp.x, cUp.y, cUp.z, sub.isTwoSided ? 1.0f : 0.0f };
+                    g_pd3dDeviceContext->Unmap(cb_, 0);
+                }
+
+                ID3D11ShaderResourceView* matSRVs[4] = { sub.diffuseSRV, stippleSRV, sub.reflectionSRV, sub.bumpSRV };
+                g_pd3dDeviceContext->PSSetShaderResources(0, 4, matSRVs);
+                g_pd3dDeviceContext->DrawIndexedInstanced(sub.indexCount, 1, sub.indexStart, 0, td.startInstance);
+            }
+
+            g_pd3dDeviceContext->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+            g_pd3dDeviceContext->OMSetDepthStencilState(ds_, 0);
+            ID3D11ShaderResourceView* nullSRVs[4] = { nullptr, nullptr, nullptr, nullptr };
+            g_pd3dDeviceContext->PSSetShaderResources(0, 4, nullSRVs);
+            return;
         }
         else {
             g_pd3dDeviceContext->OMSetDepthStencilState(ds_, 0);
@@ -1731,6 +2389,7 @@ public:
             for (const auto& sub : dc.lodMesh->submeshes) {
                 if (sub.indexCount == 0 || sub.isTransparent != transparentPass) continue;
 
+                bindCullForSub(sub.isTwoSided || dc.kind == EGroupKind::Marker);
                 D3D11_MAPPED_SUBRESOURCE mapped = {};
                 if (SUCCEEDED(g_pd3dDeviceContext->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
                     auto* cb = reinterpret_cast<ObjectCB*>(mapped.pData);
@@ -1738,16 +2397,21 @@ public:
                     cb->lightViewProj = shadowLightVP_;
                     cb->lightDir = { env.activeLightDir.x, env.activeLightDir.y, env.activeLightDir.z, shadowTexelSize_ };
                     cb->camPos = { camPos.x, camPos.y, camPos.z, shadowsEnabled_ ? 1.0f : 0.0f };
+                    cb->camForward = { camForward.x, camForward.y, camForward.z, 0.0f };
                     cb->fogColor = { env.fogColor.x, env.fogColor.y, env.fogColor.z, sub.alphaTest ? 1.0f : 0.0f };
                     cb->diffuseColor = { env.diffuseColor.x, env.diffuseColor.y, env.diffuseColor.z, env.fogStartZ };
                     cb->ambientColor = { env.ambientColor.x, env.ambientColor.y, env.ambientColor.z, env.fogEndZ };
                     cb->backlightColor = { env.backlightColor.x, env.backlightColor.y, env.backlightColor.z, env.fogAlpha };
                     cb->matParams = { sub.selfIllum, sub.diffuseSRV ? 1.0f : 0.0f, sub.isTransparent ? 1.0f : 0.0f, dc.receivesLights ? 1.0f : 0.0f };
                     cb->shadowParams = { env.shadowFactor, env.fadedShadowFactor, shadowFadeStart_, shadowFadeEnd_ };
+                    cb->reflectionColor = { env.reflectionColor.x, env.reflectionColor.y, env.reflectionColor.z, sub.reflectionSRV ? 1.0f : 0.0f };
+                    cb->camRight = { cRight.x, cRight.y, cRight.z, sub.bumpSRV ? 1.0f : 0.0f };
+                    cb->camUp = { cUp.x, cUp.y, cUp.z, sub.isTwoSided ? 1.0f : 0.0f };
                     g_pd3dDeviceContext->Unmap(cb_, 0);
                 }
 
-                g_pd3dDeviceContext->PSSetShaderResources(0, 1, &sub.diffuseSRV);
+                ID3D11ShaderResourceView* matSRVs[4] = { sub.diffuseSRV, stippleSRV, sub.reflectionSRV, sub.bumpSRV };
+                g_pd3dDeviceContext->PSSetShaderResources(0, 4, matSRVs);
                 g_pd3dDeviceContext->DrawIndexedInstanced(sub.indexCount, dc.instanceCount, sub.indexStart, 0, dc.startInstance);
             }
         }
@@ -1756,8 +2420,8 @@ public:
             g_pd3dDeviceContext->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
             g_pd3dDeviceContext->OMSetDepthStencilState(ds_, 0);
         }
-        ID3D11ShaderResourceView* nullSRV = nullptr;
-        g_pd3dDeviceContext->PSSetShaderResources(0, 1, &nullSRV);
+        ID3D11ShaderResourceView* nullSRVs[4] = { nullptr, nullptr, nullptr, nullptr };
+        g_pd3dDeviceContext->PSSetShaderResources(0, 4, nullSRVs);
     }
 
 private:
@@ -1800,7 +2464,7 @@ private:
             inst.row0 = { d[0][0], d[2][0], d[1][0], d[3][0] };
             inst.row1 = { d[0][2], d[2][2], d[1][2], d[3][2] };
             inst.row2 = { d[0][1], d[2][1], d[1][1], d[3][1] };
-            inst.extra = { selfIllumBoost, 0.0f, 0.0f, 0.0f };
+            inst.extra = { selfIllumBoost, 1.0f, 0.0f, 0.0f };
             return inst;
         }
     };
@@ -1838,9 +2502,12 @@ private:
         uint32_t indexStart = 0;
         uint32_t indexCount = 0;
         ID3D11ShaderResourceView* diffuseSRV = nullptr;
+        ID3D11ShaderResourceView* reflectionSRV = nullptr;
+        ID3D11ShaderResourceView* bumpSRV = nullptr;
         float selfIllum = 0.0f;
         bool alphaTest = false;
         bool isTransparent = false;
+        bool isTwoSided = false;
     };
 
     static constexpr int kMaxMeshLODs = 4;
@@ -2082,7 +2749,8 @@ private:
 
     void EmitThingIntoParts(int thingIdx) {
         if (thingIdx < 0 || thingIdx >= static_cast<int>(things_.size())) return;
-        const auto& th = things_[thingIdx];
+        auto& th = things_[thingIdx];
+        th.light.helperWorldPositions.clear();
         float s = std::clamp(th.thingScale * th.renderSizeX * 0.01f, 0.0001f, 5.0f);
         FableMat3x4 parentWorld = BuildFableObjectMatrix(
             { th.worldPos.x, th.worldPos.z, th.worldPos.y },
@@ -2119,7 +2787,8 @@ private:
         }
 
         ParticleAttachContext attachCtx;
-        attachCtx.attachedParticles = th.attachedParticles.empty() ? nullptr : &th.attachedParticles;
+        const bool suppressLightParticles = (th.light.hasLight && !th.light.active);
+        attachCtx.attachedParticles = (suppressLightParticles || th.attachedParticles.empty()) ? nullptr : &th.attachedParticles;
         attachCtx.smokeGeneratorParticle = th.smokeGeneratorParticle.empty() ? nullptr : &th.smokeGeneratorParticle;
         attachCtx.smokeGenerationDistance = th.smokeGenerationDistance;
         const ParticleAttachContext* pCtx = (attachCtx.attachedParticles || attachCtx.smokeGeneratorParticle) ? &attachCtx : nullptr;
@@ -2167,6 +2836,21 @@ private:
         // Emit CREATEPARTICLE dummies and any def-attached particles on this mesh
         EmitAttachedParticlesForMesh(meshRes, worldMat, parentThingScale, fadeDistance, thingIndex, sectionIndex, attachCtx);
 
+        // Collect retail Fable LIGHT_POINT helper points for CTCLight placement (tc_light.cpp:364-372)
+        if (depth == 0 && thingIndex >= 0 && thingIndex < static_cast<int>(things_.size()) &&
+            things_[thingIndex].light.hasLight && !things_[thingIndex].light.isSpot) {
+            for (const auto& nh : meshRes->namedHelpers) {
+                if (nh.nameUpper == "LIGHT_POINT") {
+                    float hx = nh.pos[0], hy = nh.pos[1], hz = nh.pos[2];
+                    float px = hx * worldMat.d[0][0] + hy * worldMat.d[1][0] + hz * worldMat.d[2][0] + worldMat.d[3][0];
+                    float py = hx * worldMat.d[0][1] + hy * worldMat.d[1][1] + hz * worldMat.d[2][1] + worldMat.d[3][1];
+                    float pz = hx * worldMat.d[0][2] + hy * worldMat.d[1][2] + hz * worldMat.d[2][2] + worldMat.d[3][2];
+                    // Fable Z-up (px, py, pz) -> DX Y-up (px, pz, py)
+                    things_[thingIndex].light.helperWorldPositions.push_back({ px, pz, py });
+                }
+            }
+        }
+
         if (meshRes->lodCount > 0 && meshRes->lods[0].vb && meshRes->lods[0].ib && !meshRes->lods[0].submeshes.empty()) {
             ObjectInstanceGPU inst = worldMat.ToInstanceGPU(selfIllumBoost);
             if (depth > 0) generatedInstanceCount_++;
@@ -2206,6 +2890,16 @@ private:
             float ez = (pp.worldMax.z - pp.worldMin.z) * 0.5f;
             pp.boundingRadius = std::sqrt(ex * ex + ey * ey + ez * ez);
             pickableParts_.push_back(pp);
+
+            // Phase 4: Collect retail HasWeatherMask building/roof bounds for rain & snow clipping
+            if (depth == 0 && thingIndex >= 0 && thingIndex < static_cast<int>(things_.size()) &&
+                things_[thingIndex].hasWeatherMask) {
+                WeatherMaskBox wb;
+                wb.worldMin = pp.worldMin;
+                wb.worldMax = pp.worldMax;
+                wb.sectionIndex = sectionIndex;
+                weatherMasks_.push_back(wb);
+            }
         }
 
         if (depth >= 4) return;
@@ -2336,6 +3030,7 @@ private:
         uint32_t morphSeed = 0;
 
         bool tngHasLight = false;
+        bool tngLightHasActive = false;
         bool tngLightActive = true;
         bool tngLightIsSpot = false;
         bool tngLightInverted = false;
@@ -2370,6 +3065,7 @@ private:
             thingScale = 1.0f;
             morphSeed = 0;
             tngHasLight = false;
+            tngLightHasActive = false;
             tngLightActive = true;
             tngLightIsSpot = false;
             tngLightInverted = false;
@@ -2505,7 +3201,7 @@ private:
                             // Merge light data (.def defaults + .tng overrides)
                             if (hasAnyLight) {
                                 th.light.hasLight = true;
-                                th.light.active = tngLightActive;
+                                th.light.active = (def && def->hasLight) ? def->lightStartActive : true;
                                 if (def && def->hasLight) {
                                     th.light.isSpot = def->isSpotLight;
                                     th.light.inverted = def->lightInverted;
@@ -2515,9 +3211,17 @@ private:
                                     th.light.innerRadius = def->lightInnerRadius;
                                     th.light.outerRadius = def->lightOuterRadius;
                                     th.light.flicker = def->lightFlicker;
+                                    th.light.flickerSpeed = def->lightFlickerSpeed;
                                     th.light.spotAngle = def->lightSpotAngle;
                                     th.light.spotWidth = def->lightSpotWidth;
+                                    th.light.daylightAttenuator = def->lightDaylightAttenuator;
+                                    th.light.daylightFadeInStart = def->lightDaylightFadeInStart;
+                                    th.light.daylightFadeInEnd = def->lightDaylightFadeInEnd;
+                                    th.light.daylightFadeOutStart = def->lightDaylightFadeOutStart;
+                                    th.light.daylightFadeOutEnd = def->lightDaylightFadeOutEnd;
+                                    th.light.sunlightAttenuator = def->lightSunlightAttenuator;
                                 }
+                                if (tngLightHasActive) th.light.active = tngLightActive;
                                 if (tngLightIsSpot) th.light.isSpot = true;
                                 if (tngLightInverted) th.light.inverted = true;
                                 if (tngLightHasColor) {
@@ -2530,6 +3234,16 @@ private:
                                 if (tngLightHasFlicker) th.light.flicker = tngLightFlicker;
                                 if (tngLightHasAngle) th.light.spotAngle = tngLightAngle;
                                 if (tngLightHasWidth) th.light.spotWidth = tngLightWidth;
+
+                                // Exact retail Fable CTCLight::SetActive (tc_light.cpp:203-210):
+                                // Swap CTCGraphicAppearanceReplaceableMesh to index 1 (_ON mesh) when active, else index 0 (_OFF mesh).
+                                if (overrideMesh.empty() && def && !def->replaceableMeshes.empty()) {
+                                    size_t wantIdx = (th.light.active && def->replaceableMeshes.size() >= 2) ? 1 : 0;
+                                    const std::string& repMesh = def->replaceableMeshes[wantIdx];
+                                    if (!repMesh.empty()) {
+                                        th.primaryMesh = repMesh;
+                                    }
+                                }
                             }
 
                             things_.push_back(std::move(th));
@@ -2609,6 +3323,7 @@ private:
                         if (tok == "Active") {
                             std::string vl = ToUpper(val);
                             tngLightActive = (vl == "TRUE" || vl == "1");
+                            tngLightHasActive = true;
                         }
                         else if (tok == "Inverted") {
                             std::string vl = ToUpper(val);
@@ -2617,15 +3332,10 @@ private:
                         else if (tok == "InnerRadius") { tngLightInner = std::stof(val); tngLightHasInner = true; }
                         else if (tok == "OuterRadius") { tngLightOuter = std::stof(val); tngLightHasOuter = true; }
                         else if (tok == "Flicker") { tngLightFlicker = std::stof(val); tngLightHasFlicker = true; }
-                        else if (tok == "Angle") { tngLightAngle = std::stof(val); tngLightHasAngle = true; }
-                        else if (tok == "Width") { tngLightWidth = std::stof(val); tngLightHasWidth = true; }
+                        else if (tok == "Angle" || tok == "SpotAngle") { tngLightAngle = std::stof(val); tngLightHasAngle = true; }
+                        else if (tok == "Width" || tok == "SpotWidth") { tngLightWidth = std::stof(val); tngLightHasWidth = true; }
                         else if (tok == "Colour") {
-                            int r = 255, g = 255, b = 255, a = 255;
-                            size_t lp = val.find('(');
-                            if (lp != std::string::npos && sscanf_s(val.c_str() + lp + 1, "%d,%d,%d,%d", &r, &g, &b, &a) >= 3) {
-                                tngLightColor[0] = std::clamp(r / 255.0f, 0.0f, 1.0f);
-                                tngLightColor[1] = std::clamp(g / 255.0f, 0.0f, 1.0f);
-                                tngLightColor[2] = std::clamp(b / 255.0f, 0.0f, 1.0f);
+                            if (ParseFableRGBColour(val, tngLightColor)) {
                                 tngLightHasColor = true;
                             }
                         }
@@ -2944,14 +3654,21 @@ private:
                 }
                 if (matIdx >= 0 && matIdx < static_cast<int32_t>(srcMesh.Materials.size()) && assets) {
                     const auto& mat = srcMesh.Materials[matIdx];
-                    sm.selfIllum = std::clamp(static_cast<float>(mat.SelfIllumination) / 255.0f, 0.0f, 1.0f);
+                    sm.selfIllum = std::clamp(static_cast<float>(mat.SelfIllumination) / 100.0f, 0.0f, 1.0f);
                     sm.alphaTest = mat.BooleanAlpha;
                     sm.isTransparent = (!mat.BooleanAlpha && mat.IsTransparent);
+                    sm.isTwoSided = mat.IsTwoSided;
                     if (mat.DiffuseMapID > 0) {
                         sm.diffuseSRV = assets->GetOrCreateStandaloneTextureSRVById(static_cast<uint32_t>(mat.DiffuseMapID));
                     }
                     else if (mat.UseFilenames && !mat.TextureFileNames.empty()) {
                         sm.diffuseSRV = assets->GetOrCreateStandaloneTextureSRV(mat.TextureFileNames[0]);
+                    }
+                    if (mat.ReflectionMapID > 0) {
+                        sm.reflectionSRV = assets->GetOrCreateStandaloneTextureSRVById(static_cast<uint32_t>(mat.ReflectionMapID));
+                    }
+                    if (mat.BumpMapID > 0) {
+                        sm.bumpSRV = assets->GetOrCreateStandaloneTextureSRVById(static_cast<uint32_t>(mat.BumpMapID));
                     }
                 }
                 outLOD.submeshes.push_back(sm);
@@ -3089,77 +3806,68 @@ private:
         if (initialized_) return true;
         if (!g_pd3dDevice) return false;
 
-        static const char* kObjectShaderSrc = R"(
+        static const std::string kObjectShaderSrcStr = std::string(R"(
             cbuffer ObjectCB : register(b0) {
                 matrix ViewProj;
                 matrix LightViewProj;
                 float4 LightDir;       // xyz = dir to light, w = shadowTexelSize
                 float4 CamPos;         // xyz = camPos, w = shadowsEnabled
+                float4 CamForward;     // xyz = normalized camForward (View-Z fog), w = unused
                 float4 FogColor;       // rgb = fogColor, w = alphaTest (0 or 1)
                 float4 DiffuseColor;   // rgb = diffuse, w = fogStartZ
                 float4 AmbientColor;   // rgb = ambient, w = fogEndZ
                 float4 BacklightColor; // rgb = backlight, w = fogAlpha
-                float4 MatParams;      // x = matSelfIllum, y = hasTex, z = isTransparent, w = receivesLights
-                float4 ShadowParams;   // x = shadowFactor, y = fadedShadowFactor, z = fadeStart, w = fadeEnd
+                float4 MatParams;       // x = matSelfIllum, y = hasTex, z = isTransparent, w = receivesLights
+                float4 ShadowParams;    // x = shadowFactor, y = fadedShadowFactor, z = fadeStart, w = fadeEnd
+                float4 ReflectionColor; // rgb = env.reflectionColor, w = hasReflectionMap (0/1)
+                float4 CamRight;        // xyz = camRight, w = hasBumpMap (0/1)
+                float4 CamUp;           // xyz = camUp, w = isTwoSided (0/1)
             };
 
-            struct DynLight {
-                float4 posInner;  // xyz = pos, w = innerRadius
-                float4 colOuter;  // rgb = color, w = outerRadius
-                float4 dirCosIn;  // xyz = spotDir, w = cosInner
-                float4 spotFlags; // x = isSpot, y = cosOuter
+            struct GPUPointLight {
+                float4 posInvAtten; // xyz = posDX, w = invAttenDistSq
+                float4 colAttenC;   // rgb = color, w = attenConst
             };
 
             cbuffer LightCB : register(b2) {
-                float4 LightHeader; // x = count
-                DynLight DynLights[64];
+                float4 LightHeader; // x = sceneLightCount, y = spotShadowMode, z = primarySpotActive, w = spotAttenSq
+                float4 SpotPos;     // xyz = spotPosDX, w = invOuterR
+                float4 SpotCol;     // rgb = spotCol, w = boundR^2
+                float4 SpotDir;     // xyz = spotDirDX, w = invConeR
+                float4 GridOrigin;  // xy = originXZ, z = gridDim, w = invCellSize
             };
 
             Texture2D DiffuseTex : register(t0);
+            Texture2D StippleTex : register(t1);
+            Texture2D ReflectionTex : register(t2);
+            Texture2D BumpTex : register(t3);
+            StructuredBuffer<GPUPointLight> SceneLights : register(t9);
             Texture2D ShadowMapTex : register(t10);
             SamplerState LinearWrap : register(s0);
+            SamplerState StippleSamp : register(s1);
             SamplerComparisonState ShadowSampler : register(s10);
-
-            float SampleObjectShadowPCF(float3 worldPos) {
-                float4 lp = mul(float4(worldPos, 1.0f), LightViewProj);
-                float3 ndc = lp.xyz / max(lp.w, 1e-5f);
-                float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
-                if (uv.x <= 0.01f || uv.x >= 0.99f || uv.y <= 0.01f || uv.y >= 0.99f || ndc.z >= 1.0f || ndc.z <= 0.0f) {
-                    return 1.0f;
-                }
-                float texel = max(0.0002f, LightDir.w);
-                float z = ndc.z - 0.0008f;
-                static const float2 kOff[9] = {
-                    float2( 0.0f,  0.0f),
-                    float2(-1.2f, -0.8f), float2( 1.2f, -0.8f),
-                    float2(-1.2f,  0.8f), float2( 1.2f,  0.8f),
-                    float2( 0.0f, -1.6f), float2( 0.0f,  1.6f),
-                    float2(-1.6f,  0.0f), float2( 1.6f,  0.0f)
-                };
-                float sum = 0.0f;
-                [unroll]
-                for (int k = 0; k < 9; ++k) {
-                    sum += ShadowMapTex.SampleCmpLevelZero(ShadowSampler, uv + kOff[k] * texel, z);
-                }
-                return sum / 9.0f;
-            }
+        )") + GetFableShadowPCF19HLSL() + R"(
 
             struct VSIn {
-                float3 pos   : POSITION;
-                float3 norm  : NORMAL;
-                float2 uv    : TEXCOORD0;
-                float4 row0  : TEXCOORD1;
-                float4 row1  : TEXCOORD2;
-                float4 row2  : TEXCOORD3;
-                float4 extra : TEXCOORD4;
+                float3 pos       : POSITION;
+                float3 norm      : NORMAL;
+                float2 uv        : TEXCOORD0;
+                float4 row0      : TEXCOORD1;
+                float4 row1      : TEXCOORD2;
+                float4 row2      : TEXCOORD3;
+                float4 extra     : TEXCOORD4;
+                uint4  lightIds0 : TEXCOORD5;
+                uint4  lightIds1 : TEXCOORD6;
             };
 
             struct PSIn {
-                float4 svPos    : SV_POSITION;
-                float3 worldPos : TEXCOORD0;
-                float3 normal   : TEXCOORD1;
-                float2 uv       : TEXCOORD2;
-                float  selfIll  : TEXCOORD3;
+                float4 svPos     : SV_POSITION;
+                float3 worldPos  : TEXCOORD0;
+                float3 normal    : TEXCOORD1;
+                float2 uv        : TEXCOORD2;
+                float2 extra     : TEXCOORD3; // x = selfIllumBoost, y = stippleFade
+                nointerpolation uint4 lightIds0 : TEXCOORD4;
+                nointerpolation uint4 lightIds1 : TEXCOORD5;
             };
 
             PSIn ObjectVS(VSIn i) {
@@ -3180,11 +3888,20 @@ private:
                 o.svPos = mul(float4(wp, 1.0f), ViewProj);
                 o.normal = wn;
                 o.uv = i.uv;
-                o.selfIll = i.extra.x;
+                o.extra = i.extra.xy;
+                o.lightIds0 = i.lightIds0;
+                o.lightIds1 = i.lightIds1;
                 return o;
             }
 
-            float4 ObjectPS(PSIn i) : SV_TARGET {
+            float4 ObjectPS(PSIn i, bool isFrontFace : SV_IsFrontFace) : SV_TARGET {
+                // Exact Fable screen-door stipple fade (6_PSHADER_TEXTURE_DIFFUSE_FOG_STIPPLE_ALPHA)
+                if (i.extra.y < 0.995f) {
+                    if (i.extra.y <= 0.002f) discard;
+                    float stip = StippleTex.Sample(StippleSamp, i.svPos.xy * (1.0f / 32.0f)).r;
+                    clip(stip + i.extra.y - 1.0f);
+                }
+
                 float4 tex = (MatParams.y > 0.5f) ? DiffuseTex.Sample(LinearWrap, i.uv) : float4(0.55f, 0.52f, 0.48f, 1.0f);
                 if (FogColor.w > 0.5f) {
                     clip(tex.a - 0.5f);
@@ -3194,55 +3911,94 @@ private:
                 }
 
                 float3 n = normalize(i.normal);
+                if (CamUp.w > 0.5f && !isFrontFace) {
+                    n = -n;
+                }
                 float3 l = normalize(LightDir.xyz);
-                float d = dot(n, l);
-                float ndl = max(0.0f, d);
+                float dBase = dot(n, l);
+                float backNdl = max(0.0f, -dBase);
+
+                // Phase 3: Object DP3 Tangent-Space Bump Map (13_PSHADER_TEXTURE_DIFFUSE_DP3_BUMP_FOG_SHADOW)
+                float3 bumpRaw = float3(0.5f, 0.5f, 1.0f);
+                float3 nDiffuse = n;
+                if (CamRight.w > 0.5f) {
+                    bumpRaw = BumpTex.Sample(LinearWrap, i.uv).xyz;
+                    float3 bumpTS = normalize(bumpRaw * 2.0f - 1.0f);
+                    float3 dp1 = ddx(i.worldPos);
+                    float3 dp2 = ddy(i.worldPos);
+                    float2 duv1 = ddx(i.uv);
+                    float2 duv2 = ddy(i.uv);
+                    float3 dp2perp = cross(dp2, n);
+                    float3 dp1perp = cross(n, dp1);
+                    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+                    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+                    float invMax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-8f));
+                    T *= invMax;
+                    B *= invMax;
+                    nDiffuse = normalize(T * bumpTS.x + B * bumpTS.y + n * bumpTS.z);
+                }
+                float ndl = max(0.0f, dot(nDiffuse, l));
                 ndl = ndl * ndl;
-                float backNdl = max(0.0f, -d);
+
+                // Exact Fable quadratic self-illumination ambient boost (engine_lighting.cpp:1597)
+                float si = saturate(max(MatParams.x, i.extra.x * 0.65f));
+                float3 effAmb = saturate(sqrt(AmbientColor.rgb * AmbientColor.rgb + si * si));
 
                 float distCam = length(i.worldPos - CamPos.xyz);
+                float shadowFade = saturate((ShadowParams.w - distCam) / max(0.001f, ShadowParams.w - ShadowParams.z));
+                bool spotShadowMode = (LightHeader.y > 0.5f);
+                bool dirShadowOn = (CamPos.w > 0.5f) && !spotShadowMode;
+                bool spotShadowOn = (CamPos.w > 0.5f) && spotShadowMode;
                 float3 lightTerm;
-                if (CamPos.w > 0.5f) {
-                    float pcf = SampleObjectShadowPCF(i.worldPos);
-                    float shadowFade = saturate((ShadowParams.w - distCam) / max(0.001f, ShadowParams.w - ShadowParams.z));
+                if (dirShadowOn) {
+                    float pcf = (shadowFade > 0.001f && ndl > 0.001f) ? SampleFableShadowPCF19(i.worldPos, LightViewProj, LightDir.w, 0.0008f) : 1.0f;
                     float sf = 1.0f - ShadowParams.x;
                     float stdFactor = 1.0f - ShadowParams.y - sf;
                     float baseDiff = shadowFade * stdFactor + ShadowParams.y;
                     float shadDiff = shadowFade * sf;
-                    lightTerm = AmbientColor.rgb + BacklightColor.rgb * backNdl + DiffuseColor.rgb * ndl * (baseDiff + shadDiff * pcf);
+                    lightTerm = effAmb + BacklightColor.rgb * backNdl + DiffuseColor.rgb * ndl * (baseDiff + shadDiff * pcf);
                 } else {
-                    lightTerm = AmbientColor.rgb + DiffuseColor.rgb * ndl + BacklightColor.rgb * backNdl;
+                    lightTerm = effAmb + DiffuseColor.rgb * ndl + BacklightColor.rgb * backNdl;
                 }
 
                 if (MatParams.w > 0.5f) {
-                    int numL = (int)LightHeader.x;
-                    [loop]
-                    for (int li = 0; li < numL; ++li) {
-                        float3 toL = DynLights[li].posInner.xyz - i.worldPos;
-                        float distSq = dot(toL, toL);
-                        if (distSq < DynLights[li].spotFlags.z) {
-                            float dist = sqrt(max(distSq, 1e-8f));
-                            float innerR = DynLights[li].posInner.w;
-                            float atten = 1.0f - saturate((dist - innerR) * DynLights[li].spotFlags.w);
-                            float3 lDir = toL / dist;
-                            float pNdl = saturate(dot(n, lDir));
-                            if (DynLights[li].spotFlags.x > 0.5f) {
-                                float cosA = dot(-lDir, DynLights[li].dirCosIn.xyz);
-                                float cone = smoothstep(DynLights[li].spotFlags.y, DynLights[li].dirCosIn.w, cosA);
-                                atten *= cone;
-                            }
-                            lightTerm += DynLights[li].colOuter.rgb * (atten * (0.25f + 0.75f * pNdl));
+                    // 1. Dedicated primary shadowed spotlight (evaluated ONCE outside the 5-point-light loop!)
+                    if (LightHeader.z > 0.5f) {
+                        lightTerm += EvalFablePrimarySpotLight(
+                            i.worldPos, n, LightHeader, SpotPos, SpotCol, SpotDir,
+                            spotShadowOn, shadowFade, LightViewProj, LightDir.w, 0.0008f);
+                    }
+                    // 2. Exact retail Fable max 5 point lights per object (7 pure ALU ops each, zero branches)
+                    uint lCount = min(i.lightIds1.y, 5u);
+                    if (lCount > 0u) {
+                        uint ids[5] = { i.lightIds0.x, i.lightIds0.y, i.lightIds0.z, i.lightIds0.w, i.lightIds1.x };
+                        [loop]
+                        for (uint k = 0u; k < lCount; ++k) {
+                            GPUPointLight L = SceneLights[ids[k]];
+                            lightTerm += EvalFablePointLight(i.worldPos, n, L.posInvAtten, L.colAttenC);
                         }
                     }
                 }
-                lightTerm = max(lightTerm, float3(0.0f, 0.0f, 0.0f));
+                // Exact Fable 9_PSHADER_TEXTURE_DIFFUSE_FOG_SHADOW add_sat before *2.0 overbright
+                lightTerm = saturate(lightTerm);
 
-                float si = saturate(max(MatParams.x, i.selfIll * 0.65f));
-                float3 lit = saturate(tex.rgb * max(lightTerm, float3(si, si, si)) * 2.0f);
+                float3 lit = saturate(tex.rgb * lightTerm * 2.0f);
 
-                float dist = length(i.worldPos - CamPos.xyz);
+                // Phase 3: Object Reflection Map + env.reflectionColor (7/10/11_PSHADER_TEXTURE_DIFFUSE_ENV_*)
+                if (ReflectionColor.w > 0.5f) {
+                    float2 envUV = float2(dot(n, CamRight.xyz) * 0.5f + 0.5f, -dot(n, CamUp.xyz) * 0.5f + 0.5f);
+                    if (CamRight.w > 0.5f) {
+                        // Exact 11_PSHADER_TEXTURE_DIFFUSE_ENV_BUMP_FOG_SHADOW perturbation (c5.w = 0.04)
+                        envUV += (bumpRaw.xy * 2.0f - 1.0f) * 0.04f;
+                    }
+                    float3 envTex = ReflectionTex.Sample(LinearWrap, envUV).rgb;
+                    lit = saturate(lit + envTex * ReflectionColor.rgb);
+                }
+
+                // Exact Fable view-space Z linear fog (engine_lighting.cpp:752)
+                float viewZ = dot(i.worldPos - CamPos.xyz, CamForward.xyz);
                 float fogSpan = max(1.0f, AmbientColor.w - DiffuseColor.w);
-                float fogFactor = saturate((dist - DiffuseColor.w) / fogSpan) * BacklightColor.w;
+                float fogFactor = saturate((viewZ - DiffuseColor.w) / fogSpan) * BacklightColor.w;
                 float3 finalCol = lerp(lit, FogColor.rgb, fogFactor);
                 float outA = (MatParams.z > 0.5f) ? tex.a : 1.0f;
                 return float4(finalCol, outA);
@@ -3275,7 +4031,9 @@ private:
                 o.svPos = clip;
                 o.normal = wn;
                 o.uv = i.uv;
-                o.selfIll = 0.0f;
+                o.extra = float2(0.0f, 1.0f);
+                o.lightIds0 = uint4(0, 0, 0, 0);
+                o.lightIds1 = uint4(0, 0, 0, 0);
                 return o;
             }
 
@@ -3288,6 +4046,7 @@ private:
                 return float4(FogColor.rgb, outAlpha);
             }
         )";
+        const char* kObjectShaderSrc = kObjectShaderSrcStr.c_str();
 
         auto compile = [&](const char* entry, const char* target, ID3DBlob** outBlob) -> bool {
             ID3DBlob* errBlob = nullptr;
@@ -3333,8 +4092,10 @@ private:
             { "TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
             { "TEXCOORD", 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 32, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
             { "TEXCOORD", 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 48, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
+            { "TEXCOORD", 5, DXGI_FORMAT_R32G32B32A32_UINT,  1, 64, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
+            { "TEXCOORD", 6, DXGI_FORMAT_R32G32B32A32_UINT,  1, 80, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
         };
-        g_pd3dDevice->CreateInputLayout(desc, 7, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &layout_);
+        g_pd3dDevice->CreateInputLayout(desc, 9, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &layout_);
         vsBlob->Release();
         psBlob->Release();
 
@@ -3364,8 +4125,13 @@ private:
         D3D11_RASTERIZER_DESC rsd = {};
         rsd.FillMode = D3D11_FILL_SOLID;
         rsd.CullMode = D3D11_CULL_NONE;
+        rsd.FrontCounterClockwise = FALSE;
         rsd.DepthClipEnable = TRUE;
         g_pd3dDevice->CreateRasterizerState(&rsd, &rs_);
+
+        D3D11_RASTERIZER_DESC rsdCull = rsd;
+        rsdCull.CullMode = D3D11_CULL_BACK;
+        g_pd3dDevice->CreateRasterizerState(&rsdCull, &rsCullBack_);
 
         D3D11_DEPTH_STENCIL_DESC dsd = {};
         dsd.DepthEnable = TRUE;
@@ -3460,6 +4226,7 @@ private:
     ID3D11Buffer* cb_ = nullptr;
     ID3D11SamplerState* sampler_ = nullptr;
     ID3D11RasterizerState* rs_ = nullptr;
+    ID3D11RasterizerState* rsCullBack_ = nullptr;
     ID3D11DepthStencilState* ds_ = nullptr;
     ID3D11DepthStencilState* dsReadOnly_ = nullptr;
     ID3D11DepthStencilState* dsStencilWrite_ = nullptr;
@@ -3469,14 +4236,39 @@ private:
     ID3D11BlendState* blendNoColor_ = nullptr;
 
     std::unordered_map<std::string, GPUMeshResource> meshCache_;
-    int animThingIdx_ = -1;
-    std::unordered_map<const GPUMeshResource*, ID3D11Buffer*> animOverrideVBs_;
+    struct AnimVBKey {
+        int thingIdx = -1;
+        const GPUMeshResource* mesh = nullptr;
+        bool operator==(const AnimVBKey& o) const { return thingIdx == o.thingIdx && mesh == o.mesh; }
+    };
+    struct AnimVBKeyHash {
+        size_t operator()(const AnimVBKey& k) const {
+            return std::hash<int>{}(k.thingIdx) ^ (std::hash<const void*>{}(k.mesh) << 1);
+        }
+    };
+    std::unordered_map<AnimVBKey, ID3D11Buffer*, AnimVBKeyHash> animOverrideVBs_;
+    std::unordered_set<int> activeAnimThings_;
+    std::unordered_set<int> hiddenThingIndices_;
+    std::unordered_map<int, float> thingAlphaOverrides_;
+    std::unordered_map<int, std::array<float, 3>> thingLightColorOverrides_;
     ID3D11Buffer* frameInstanceVB_ = nullptr;
     uint32_t frameInstanceCap_ = 0;
+    ID3D11Buffer* shadowInstanceVB_ = nullptr;
+    uint32_t shadowInstanceCap_ = 0;
+    struct TransparentDrawItem {
+        const GPUMeshLOD* lodMesh = nullptr;
+        ID3D11Buffer* vbOverride = nullptr;
+        size_t submeshIdx = 0;
+        UINT startInstance = 0;
+        EGroupKind kind = EGroupKind::Object;
+        bool receivesLights = false;
+    };
     std::vector<FrameDrawCall> frameDraws_;
+    std::vector<TransparentDrawItem> transparentDraws_;
     std::vector<PickablePart> pickableParts_;
     std::vector<WorldParticleEmitterSpawn> particleSpawns_;
     uint64_t particleSpawnsVersion_ = 0;
+    std::vector<WeatherMaskBox> weatherMasks_;
     std::vector<SceneThing> things_;
     std::vector<TngThingRecord> tngRecords_;
     std::vector<LoadedTngFile> tngFiles_;

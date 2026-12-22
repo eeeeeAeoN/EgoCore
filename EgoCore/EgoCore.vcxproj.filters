@@ -64,6 +64,9 @@
     <Filter Include="Source Files\Levels">
       <UniqueIdentifier>{882c817c-4e86-4eb6-bce9-17361c04d6ff}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source Files\World">
+      <UniqueIdentifier>{aa17576a-65bb-4200-a27e-466f94285e2e}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Utilities\ImGUI\imconfig.h">
@@ -344,6 +347,51 @@
     </ClInclude>
     <ClInclude Include="Mods\ModPackageTracker.h">
       <Filter>Source Files\Mods</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\CutsceneModeUI.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\CutsceneNav.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\CutsceneParser.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\CutscenePlayer.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\EnvironmentSystem.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\FloraBuilderUI.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\FloraRenderer.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\LandscapeRenderer.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\ObjectDefManager.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\ObjectRenderer.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\SkyRenderer.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\TerrainAssets.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\WaterRenderer.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\WldParser.h">
+      <Filter>Source Files\World</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldEditor\WorldEditorUI.h">
+      <Filter>Source Files\World</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>

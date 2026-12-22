@@ -30,6 +30,10 @@ struct PaletteGPUEntry {
     int32_t cliffSlice = 0;
     float baseSelfIllum = 0.0f;
     float cliffSelfIllum = 0.0f;
+    int32_t bgBaseSlice = -1;
+    int32_t bgCliffSlice = -1;
+    int32_t baseBumpSlice = -1;
+    int32_t cliffBumpSlice = -1;
 };
 
 class TerrainAssets {
@@ -83,6 +87,10 @@ public:
             if (kv.second) kv.second->Release();
         }
         standaloneByIdCache_.clear();
+        for (auto& kv : volumeCache_) {
+            if (kv.second) kv.second->Release();
+        }
+        volumeCache_.clear();
     }
 
     void Clear2DReliefCache() {
@@ -595,6 +603,82 @@ public:
         return true;
     }
 
+    // Phase 4: True 3D volume texture upload (ID3D11Texture3D) for MIST_ALPHA_PC & WEATHER_RAIN_PC
+    static ID3D11ShaderResourceView* CreateNativeVolumeTextureSRV(
+        uint16_t w, uint16_t h, uint16_t d, egostb::TextureFormat fmt, const std::vector<uint8_t>& raw)
+    {
+        if (!g_pd3dDevice || w == 0 || h == 0 || d <= 1 || raw.empty()) return nullptr;
+        DXGI_FORMAT dxgiFmt = DXGI_FORMAT_BC1_UNORM;
+        UINT rowPitch = 0;
+        UINT slicePitch = 0;
+        if (fmt == egostb::TextureFormat::ARGB8888) {
+            dxgiFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+            rowPitch = static_cast<UINT>(w) * 4;
+            slicePitch = rowPitch * static_cast<UINT>(h);
+        }
+        else {
+            if (w < 4 || h < 4 || (w & 3) != 0 || (h & 3) != 0) return nullptr;
+            UINT blocksX = (w + 3) / 4;
+            UINT blocksY = (h + 3) / 4;
+            if (fmt == egostb::TextureFormat::DXT3) {
+                dxgiFmt = DXGI_FORMAT_BC2_UNORM;
+                rowPitch = blocksX * 16;
+            }
+            else if (fmt == egostb::TextureFormat::DXT5 || fmt == egostb::TextureFormat::NormalMap_DXT5) {
+                dxgiFmt = DXGI_FORMAT_BC3_UNORM;
+                rowPitch = blocksX * 16;
+            }
+            else {
+                dxgiFmt = DXGI_FORMAT_BC1_UNORM;
+                rowPitch = blocksX * 8;
+            }
+            slicePitch = rowPitch * blocksY;
+        }
+        if (raw.size() < static_cast<size_t>(slicePitch) * d) return nullptr;
+
+        D3D11_TEXTURE3D_DESC td = {};
+        td.Width = w;
+        td.Height = h;
+        td.Depth = d;
+        td.MipLevels = 1;
+        td.Format = dxgiFmt;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA init = { raw.data(), rowPitch, slicePitch };
+        ID3D11Texture3D* tex = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        if (SUCCEEDED(g_pd3dDevice->CreateTexture3D(&td, &init, &tex))) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+            sd.Format = dxgiFmt;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
+            sd.Texture3D.MostDetailedMip = 0;
+            sd.Texture3D.MipLevels = 1;
+            g_pd3dDevice->CreateShaderResourceView(tex, &sd, &srv);
+            tex->Release();
+        }
+        return srv;
+    }
+
+    ID3D11ShaderResourceView* GetOrCreateVolumeTextureSRV(const std::string& name) {
+        if (name.empty() || !g_pd3dDevice) return nullptr;
+        auto it = volumeCache_.find(name);
+        if (it != volumeCache_.end()) return it->second;
+
+        ID3D11ShaderResourceView* srv = nullptr;
+        if (texturesLoaded) {
+            auto& resolver = egostb::BankResolver::instance();
+            uint16_t w = 0, h = 0, d = 0;
+            egostb::TextureFormat fmt = egostb::TextureFormat::DXT1;
+            std::vector<uint8_t> raw;
+            if (resolver.getRawVolumeTextureData(name, w, h, d, fmt, raw)) {
+                srv = CreateNativeVolumeTextureSRV(w, h, d, fmt, raw);
+            }
+        }
+        volumeCache_[name] = srv;
+        return srv;
+    }
+
     // Resolves and caches an individual game texture directly as native GPU BC1/BC2/BC3/BGRA8 (preserves alpha!)
     ID3D11ShaderResourceView* GetOrCreateStandaloneTextureSRV(const std::string& name) {
         if (name.empty() || !g_pd3dDevice) return nullptr;
@@ -957,6 +1041,7 @@ private:
     std::unordered_map<std::string, int> sliceByName_;
     std::unordered_map<std::string, ID3D11ShaderResourceView*> standaloneCache_;
     std::unordered_map<uint32_t, ID3D11ShaderResourceView*> standaloneByIdCache_;
+    std::unordered_map<std::string, ID3D11ShaderResourceView*> volumeCache_;
     std::unordered_map<std::string, ID3D11ShaderResourceView*> relief2DCache_;
 
     ID3D11VertexShader* blitVS_ = nullptr;

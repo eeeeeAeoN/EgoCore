@@ -114,6 +114,7 @@ struct TngThingRecord {
 
 struct LoadedTngFile {
     std::string tngPath;
+    uint32_t mapUID = 0;
     float baseX = 0.0f;
     float baseZ = 0.0f;
     float stepX = 1.0f;
@@ -122,6 +123,21 @@ struct LoadedTngFile {
     std::vector<std::string> sectionOrder; // Preserves exact section ordering on save
     bool dirty = false;
 };
+
+// Matches retail Fable's thing_uid.hpp (GFCalcThingUID / GFGetMapUIDFromThingUID):
+// In .tng files, a Thing's own UID uses map prefix 16777214 (0xFFFFFE = "same map").
+// Cross-map references (e.g. EntranceConnectedToUID) MUST encode the target map's MapUID
+// in bits [63:40]; otherwise CThingManager::RemapUIDForSerialisation remaps 0xFFFFFE
+// to the *source* map's MapUID on load!
+inline uint64_t CalcGlobalThingUID(uint32_t mapUID, uint64_t rawUid) {
+    constexpr uint64_t kLocalMask = (1ULL << 40) - 1ULL;
+    constexpr uint64_t kSameMapPrefix = 16777214ULL; // 0xFFFFFE
+    uint64_t prefix = (rawUid >> 40) & 0xFFFFFFULL;
+    if (prefix == kSameMapPrefix && mapUID != 0) {
+        return (static_cast<uint64_t>(mapUID) << 40) | (rawUid & kLocalMask);
+    }
+    return rawUid;
+}
 
 struct CtcTemplateDef {
     const char* name;
@@ -384,6 +400,21 @@ inline void WriteTngThingRecordToStream(std::ostream& out, const TngThingRecord&
     out << "ThingGamePersistent " << (r.thingGamePersistent ? "TRUE" : "FALSE") << ";\n";
     out << "ThingLevelPersistent " << (r.thingLevelPersistent ? "TRUE" : "FALSE") << ";\n";
 
+    // Retail Fable's CThing::CreateSerialiseCreatableTCs() ONLY instantiates serialise-creatable
+    // TCs (CTCActionUseScriptedHook, CTCWife, CTCOwnedEntity) if a top-level CreateTC "<Name>";
+    // directive is present. Without it, Start<Name>; ... End<Name>; is silently ignored on load.
+    auto isManagedSerialiseCreatableTC = [](const std::string& name) -> bool {
+        return name == "CTCActionUseScriptedHook" || name == "CTCWife" || name == "CTCOwnedEntity";
+    };
+    for (const auto& c : r.ctcs) {
+        if (!isManagedSerialiseCreatableTC(c.name)) continue;
+        if (c.name == "CTCOwnedEntity") {
+            std::string ownerUid = c.GetProp("OwnerUID", "0");
+            if (ownerUid.empty() || ownerUid == "0") continue;
+        }
+        out << "CreateTC \"" << c.name << "\";\n";
+    }
+
     bool hasPhysicsCtc = false;
     for (const auto& c : r.ctcs) {
         if (c.name == "CTCPhysicsStandard" || c.name == "CTCPhysicsNavigator" || c.name == "CTCPhysicsLight") {
@@ -443,6 +474,9 @@ inline void WriteTngThingRecordToStream(std::ostream& out, const TngThingRecord&
     }
 
     for (const auto& ep : r.extraProps) {
+        if (ep.key == "CreateTC" && isManagedSerialiseCreatableTC(tng_detail::Unquote(ep.value))) {
+            continue;
+        }
         if (ep.value.empty()) out << ep.key << ";\n";
         else out << ep.key << " " << ep.value << ";\n";
     }

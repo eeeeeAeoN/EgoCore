@@ -117,6 +117,20 @@ public:
 
     bool loadFromDefFile(const std::string& path);
     const LocalDetailGeneratorDef* getGenerator(const std::string& name) const;
+    LocalDetailGeneratorDef* getGeneratorMutable(const std::string& name) {
+        auto it = m_generators.find(name);
+        return (it != m_generators.end()) ? &it->second : nullptr;
+    }
+    LocalDetailGeneratorDef& upsertGenerator(const LocalDetailGeneratorDef& def) {
+        m_generators[def.name] = def;
+        return m_generators[def.name];
+    }
+    std::vector<std::string> getAllGeneratorNames() const {
+        std::vector<std::string> out;
+        out.reserve(m_generators.size());
+        for (const auto& kv : m_generators) out.push_back(kv.first);
+        return out;
+    }
 
     float getEnumConstant(const std::string& name, float defaultVal = 0.0f) const;
 

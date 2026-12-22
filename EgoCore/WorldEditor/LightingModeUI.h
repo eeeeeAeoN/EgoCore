@@ -57,12 +57,15 @@ inline void DrawLightingTextureBankModal(
     }
 
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.75f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.07f, 0.08f, 0.11f, 0.98f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.70f, 0.30f, 0.35f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(700.0f, 480.0f), ImGuiCond_Appearing);
-    if (ImGui::BeginPopupModal("Select Texture (textures.big)", nullptr, ImGuiWindowFlags_NoResize)) {
-        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "%s",
-            ui.texModalTitle.empty() ? "Choose Texture from textures.big" : ui.texModalTitle.c_str());
-        ImGui::Separator();
+    ImGui::SetNextWindowSize(ImVec2(720.0f, 520.0f), ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("Select Texture (textures.big)", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
+        DrawGoldModalHeader(ui.texModalTitle.empty() ? "Select Texture (textures.big)" : ui.texModalTitle.c_str());
 
         // Filter row + quick category chips
         ImGui::SetNextItemWidth(260.0f);
@@ -160,6 +163,8 @@ inline void DrawLightingTextureBankModal(
         }
         ImGui::EndPopup();
     }
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(3);
 }
 
 // --- LEFT PANE: Compact environment.def Theme & Time[n] Keyframe Editor ---
@@ -642,16 +647,6 @@ inline void DrawLightingModeBottomBar(
 
         ImGui::SameLine(0.0f, 10.0f);
         ImGui::TextDisabled("%s", theme.name.c_str());
-
-        float rightStart = barW - 235.0f;
-        if (ImGui::GetCursorPosX() < rightStart) {
-            ImGui::SameLine(rightStart);
-            ImGui::Checkbox("Shadows", &renderer3D.showShadows);
-            ImGui::SameLine(0.0f, 8.0f);
-            ImGui::Checkbox("Bloom", &renderer3D.showBloom);
-            ImGui::SameLine(0.0f, 8.0f);
-            ImGui::Checkbox("Weather", &renderer3D.showWeather);
-        }
 
         // Row 2: Interactive 24-Hour Timeline Track (Click once to select KF; click+drag an ALREADY-selected KF to move it #15)
         ImVec2 trackPos = ImGui::GetCursorScreenPos();

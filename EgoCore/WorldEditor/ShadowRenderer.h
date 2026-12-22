@@ -147,6 +147,43 @@ public:
         return lastLightVP_;
     }
 
+    // Exact Fable perspective spotlight shadow pass (engine_shadow_renderer2.cpp:535-555)
+    DirectX::XMMATRIX BeginSpotShadowPass(
+        const DirectX::XMFLOAT3& spotPosDX,
+        const DirectX::XMFLOAT3& spotDirDX,
+        float outerRadius,
+        float coneWidth)
+    {
+        if (!EnsureInitialized()) return DirectX::XMMatrixIdentity();
+
+        float outR = (std::max)(0.5f, outerRadius);
+        float coneR = (std::max)(0.1f, coneWidth * 0.5f);
+        DirectX::XMVECTOR dir = DirectX::XMVector3Normalize(DirectX::XMVectorSet(spotDirDX.x, spotDirDX.y, spotDirDX.z, 0.0f));
+        DirectX::XMVECTOR eye = DirectX::XMVectorSet(spotPosDX.x, spotPosDX.y, spotPosDX.z, 1.0f);
+        DirectX::XMVECTOR target = DirectX::XMVectorAdd(eye, DirectX::XMVectorScale(dir, outR));
+        DirectX::XMVECTOR up = DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+        if (std::fabs(DirectX::XMVectorGetY(dir)) > 0.98f) up = DirectX::XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+
+        float fovY = std::clamp(2.0f * std::atan(coneR / outR), 0.1f, 2.8f);
+        float nearZ = (std::max)(0.1f, outR * 0.05f);
+        DirectX::XMMATRIX lView = DirectX::XMMatrixLookAtLH(eye, target, up);
+        DirectX::XMMATRIX lProj = DirectX::XMMatrixPerspectiveFovLH(fovY, 1.0f, nearZ, outR);
+        lastLightVP_ = DirectX::XMMatrixTranspose(DirectX::XMMatrixMultiply(lView, lProj));
+
+        auto* ctx = g_pd3dDeviceContext;
+        ID3D11ShaderResourceView* nullSRV = nullptr;
+        ctx->PSSetShaderResources(10, 1, &nullSRV);
+        ctx->OMSetRenderTargets(0, nullptr, dsv_);
+        ctx->ClearDepthStencilView(dsv_, D3D11_CLEAR_DEPTH, 1.0f, 0);
+
+        D3D11_VIEWPORT svp = { 0.0f, 0.0f, static_cast<float>(allocatedSize_), static_cast<float>(allocatedSize_), 0.0f, 1.0f };
+        ctx->RSSetViewports(1, &svp);
+        ctx->RSSetState(rsShadow_);
+        ctx->OMSetDepthStencilState(dsShadow_, 0);
+        ctx->PSSetShader(nullptr, nullptr, 0);
+        return lastLightVP_;
+    }
+
     ID3D11ShaderResourceView* GetSRV() const { return srv_; }
     ID3D11SamplerState* GetCmpSampler() const { return cmpSampler_; }
     const DirectX::XMMATRIX& GetLastLightVP() const { return lastLightVP_; }

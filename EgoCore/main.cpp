@@ -36,6 +36,8 @@ ImTextureID g_CopyTexture = 0;
 ImTextureID g_PlayTexture = 0;
 ImTextureID g_PauseTexture = 0;
 ImTextureID g_StopTexture = 0;
+ImTextureID g_PreviousTexture = 0;
+ImTextureID g_NextTexture = 0;
 ImTextureID g_LoopTexture = 0;
 ImTextureID g_ImportTexture = 0;
 ImTextureID g_ExportTexture = 0;
@@ -53,6 +55,8 @@ ImTextureID g_EngineThemeModeTexture = 0;
 ImTextureID g_SurveyModeTexture = 0;
 ImTextureID g_ThingModeTexture = 0;
 ImTextureID g_LightingModeTexture = 0;
+ImTextureID g_FloraModeTexture = 0;
+ImTextureID g_CutsceneModeTexture = 0;
 ImTextureID g_LoadTexture = 0;
 ImTextureID g_UnloadTexture = 0;
 ImTextureID g_UndoTexture = 0;
@@ -202,9 +206,9 @@ int main(int, char**) {
 
     int iconWidth = 0, iconHeight = 0;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvMusicOn, srvMusicOff, srvSearch, srvSave, srvDelete, srvCopy;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvPlay, srvPause, srvStop, srvLoop, srvImport;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvPlay, srvPause, srvStop, srvPrev, srvNext, srvLoop, srvImport;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvExport, srvAdd, srvResize, srvZoomIn, srvZoomOut, srvChange, srvSettings, srvCompile;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvWorldMode, srvHeightMode, srvWaterMode, srvEngineThemeMode, srvSurveyMode, srvThingMode, srvLightingMode;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvWorldMode, srvHeightMode, srvWaterMode, srvEngineThemeMode, srvSurveyMode, srvThingMode, srvLightingMode, srvFloraMode, srvCutsceneMode;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvLoad, srvUnload, srvUndo, srvRedo;
 
     auto LoadIcon = [&](const char* path, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& srv, ImTextureID& targetTex) {
@@ -224,6 +228,8 @@ int main(int, char**) {
     LoadIcon("Assets/Play.png", srvPlay, g_PlayTexture);
     LoadIcon("Assets/Pause.png", srvPause, g_PauseTexture);
     LoadIcon("Assets/Stop.png", srvStop, g_StopTexture);
+    LoadIcon("Assets/Previous.png", srvPrev, g_PreviousTexture);
+    LoadIcon("Assets/Next.png", srvNext, g_NextTexture);
     LoadIcon("Assets/Loop.png", srvLoop, g_LoopTexture);
     LoadIcon("Assets/Import.png", srvImport, g_ImportTexture);
     LoadIcon("Assets/Export.png", srvExport, g_ExportTexture);
@@ -241,6 +247,8 @@ int main(int, char**) {
     LoadIcon("Assets/SurveyMode.png", srvSurveyMode, g_SurveyModeTexture);
     LoadIcon("Assets/ThingMode.png", srvThingMode, g_ThingModeTexture);
     LoadIcon("Assets/LightingMode.png", srvLightingMode, g_LightingModeTexture);
+    LoadIcon("Assets/FloraMode.png", srvFloraMode, g_FloraModeTexture);
+    LoadIcon("Assets/CutsceneMode.png", srvCutsceneMode, g_CutsceneModeTexture);
     LoadIcon("Assets/Load.png", srvLoad, g_LoadTexture);
     LoadIcon("Assets/Unload.png", srvUnload, g_UnloadTexture);
     LoadIcon("Assets/Undo.png", srvUndo, g_UndoTexture);
@@ -319,7 +327,7 @@ int main(int, char**) {
     }
 
     srvMusicOn.Reset(); srvMusicOff.Reset(); srvSearch.Reset(); srvSave.Reset(); srvDelete.Reset(); srvCopy.Reset();
-    srvPlay.Reset(); srvPause.Reset(); srvStop.Reset(); srvLoop.Reset(); srvImport.Reset();
+    srvPlay.Reset(); srvPause.Reset(); srvStop.Reset(); srvPrev.Reset(); srvNext.Reset(); srvLoop.Reset(); srvImport.Reset();
     srvExport.Reset(); srvAdd.Reset(); srvResize.Reset(); srvZoomIn.Reset(); srvZoomOut.Reset();
     srvChange.Reset(); srvSettings.Reset(); srvCompile.Reset();
     srvWorldMode.Reset(); srvHeightMode.Reset(); srvWaterMode.Reset();

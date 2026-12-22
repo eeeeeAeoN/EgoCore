@@ -114,6 +114,11 @@
     <ClInclude Include="Utilities\Utils.h" />
     <ClInclude Include="WorldEditor\EnvironmentSystem.h" />
     <ClInclude Include="WorldEditor\FloraRenderer.h" />
+    <ClInclude Include="WorldEditor\FloraBuilderUI.h" />
+    <ClInclude Include="WorldEditor\CutsceneParser.h" />
+    <ClInclude Include="WorldEditor\CutsceneNav.h" />
+    <ClInclude Include="WorldEditor\CutscenePlayer.h" />
+    <ClInclude Include="WorldEditor\CutsceneModeUI.h" />
     <ClInclude Include="WorldEditor\LandscapeRenderer.h" />
     <ClInclude Include="WorldEditor\ObjectDefManager.h" />
     <ClInclude Include="WorldEditor\ObjectRenderer.h" />

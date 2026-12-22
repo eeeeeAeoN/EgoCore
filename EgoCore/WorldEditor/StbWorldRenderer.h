@@ -53,6 +53,7 @@ struct StbCB {
     DirectX::XMMATRIX viewProj;
     DirectX::XMFLOAT4 lightDir;       // xyz = normalized dir to light, w = modeFlag (0=tex, 1=clay, 2=wire)
     DirectX::XMFLOAT4 camPos;         // xyz = camera world pos, w = animTime
+    DirectX::XMFLOAT4 camForward;     // xyz = normalized camForward (View-Z fog), w = fadedShadowMult
     DirectX::XMFLOAT4 fogColor;       // rgb = fog color, w = fogAlpha
     DirectX::XMFLOAT4 fogParams;      // x = fogStartZ, y = fogEndZ, z = waterAlpha, w = isSea
     DirectX::XMFLOAT4 diffuseColor;   // rgb = env diffuse, w = 0
@@ -501,11 +502,19 @@ public:
         suppressedCoordKeys_.clear();
     }
 
+    void SetAllowedMapsFilter(bool restrictOnly, const std::unordered_set<int>& allowedWldMaps) {
+        restrictToAllowedMaps_ = restrictOnly;
+        allowedWldMaps_ = allowedWldMaps;
+    }
+
     bool IsMapSuppressed(const StbMapEntry& m) const {
         if (m.wldMapIndex >= 0 && suppressedWldMaps_.count(m.wldMapIndex)) return true;
         uint64_t ck = MakeCoordKey(m.worldX, m.worldY);
         if (suppressedCoordKeys_.count(ck)) return true;
         if (movedSuppressedCoordKeys_.count(ck)) return true;
+        if (restrictToAllowedMaps_) {
+            if (m.wldMapIndex < 0 || !allowedWldMaps_.count(m.wldMapIndex)) return true;
+        }
         return false;
     }
 
@@ -541,6 +550,7 @@ public:
     void RenderTerrain(
         const DirectX::XMMATRIX& vpTransposed,
         const DirectX::XMFLOAT3& camPos,
+        const DirectX::XMFLOAT3& camForward,
         const EvaluatedEnvironment& env,
         const FrustumCuller& frustum,
         bool enableFrustumCulling,
@@ -548,7 +558,8 @@ public:
         int shadingMode,
         bool showWireframe,
         bool wireframeOnly,
-        float animTime
+        float animTime,
+        bool shadowsActive = true
     ) {
         visibleMapsLastFrame_ = 0;
         drawnPatchesLastFrame_ = 0;
@@ -591,6 +602,9 @@ public:
                 cb->viewProj = vpTransposed;
                 cb->lightDir = { env.activeLightDir.x, env.activeLightDir.y, env.activeLightDir.z, modeFlag };
                 cb->camPos = { camPos.x, camPos.y, camPos.z, animTime };
+                // Match retail Fable CEngineLandscapePatch::SetEnableFadedShadowFactor(true) beyond shadow range
+                float fadedMult = shadowsActive ? env.fadedShadowFactor : 1.0f;
+                cb->camForward = { camForward.x, camForward.y, camForward.z, fadedMult };
                 cb->fogColor = { env.fogColor.x, env.fogColor.y, env.fogColor.z, env.fogAlpha };
                 cb->fogParams = { env.fogStartZ, env.fogEndZ, env.waterAlphaFactor, 0.0f };
                 cb->diffuseColor = { env.diffuseColor.x, env.diffuseColor.y, env.diffuseColor.z, 0.0f };
@@ -651,11 +665,13 @@ public:
     void RenderWater(
         const DirectX::XMMATRIX& vpTransposed,
         const DirectX::XMFLOAT3& camPos,
+        const DirectX::XMFLOAT3& camForward,
         const EvaluatedEnvironment& env,
         TerrainAssets* assets,
         ID3D11ShaderResourceView* skyEnvMapSRV,
         float bumpStrength,
-        float animTime
+        float animTime,
+        bool shadowsActive = true
     ) {
         if (!stbOpen_ || !enabled || frameDrawList_.empty() || !shadersReady_) return;
 
@@ -707,6 +723,7 @@ public:
                     cb->viewProj = vpTransposed;
                     cb->lightDir = { env.activeLightDir.x, env.activeLightDir.y, env.activeLightDir.z, 0.0f };
                     cb->camPos = { camPos.x, camPos.y, camPos.z, animTime };
+                    cb->camForward = { camForward.x, camForward.y, camForward.z, shadowsActive ? env.fadedShadowFactor : 1.0f };
                     cb->fogColor = { env.fogColor.x, env.fogColor.y, env.fogColor.z, env.fogAlpha };
                     cb->fogParams = { env.fogStartZ, env.fogEndZ, env.waterAlphaFactor, static_cast<float>(isSea) };
                     cb->diffuseColor = { env.diffuseColor.x, env.diffuseColor.y, env.diffuseColor.z, 0.0f };
@@ -759,6 +776,8 @@ private:
     std::unordered_set<int> suppressedWldMaps_;
     std::unordered_set<uint64_t> suppressedCoordKeys_;
     std::unordered_set<uint64_t> movedSuppressedCoordKeys_;
+    bool restrictToAllowedMaps_ = false;
+    std::unordered_set<int> allowedWldMaps_;
 
     std::unordered_map<uint64_t, StbCachedPatch> patchCache_;
     std::unordered_map<uint32_t, SharedGridIB> sharedGridIBs_;
@@ -1408,6 +1427,7 @@ cbuffer StbCB : register(b0) {
     matrix viewProj;
     float4 lightDir;       // xyz = dir to light, w = modeFlag (0=tex, 1=clay, 2=wire)
     float4 camPos;         // xyz = cam pos, w = animTime
+    float4 camForward;     // xyz = normalized camForward (View-Z fog), w = fadedShadowMult
     float4 fogColor;       // rgb = fog color, w = fogAlpha
     float4 fogParams;      // x = fogStartZ, y = fogEndZ, z = waterAlpha, w = isSea
     float4 diffuseColor;
@@ -1460,16 +1480,17 @@ float4 PSMain(PSIn i) : SV_TARGET {
     float3 L = normalize(lightDir.xyz);
     float ndl = saturate(dot(N, L));
     float backNdl = saturate(dot(N, -L));
-    float3 light = ambientColor.rgb + diffuseColor.rgb * (ndl * ndl) + backlightColor.rgb * backNdl;
+    float3 light = ambientColor.rgb + (diffuseColor.rgb * camForward.w) * (ndl * ndl) + backlightColor.rgb * backNdl;
 
     float3 albedo = (lightDir.w > 0.5f)
         ? float3(0.62f, 0.62f, 0.64f)
         : patchTex.Sample(sampClamp, i.uv).rgb;
 
-    float3 lit = albedo * light * 2.0f;
+    float3 lit = saturate(albedo * light * 2.0f);
 
-    float dist = length(i.world - camPos.xyz);
-    float fogT = saturate((dist - fogParams.x) / max(1.0f, fogParams.y - fogParams.x)) * fogColor.w;
+    // Exact Fable view-space Z linear fog
+    float viewZ = dot(i.world - camPos.xyz, camForward.xyz);
+    float fogT = saturate((viewZ - fogParams.x) / max(1.0f, fogParams.y - fogParams.x)) * fogColor.w;
     lit = lerp(lit, fogColor.rgb, fogT);
     return float4(lit, 1.0f);
 }
@@ -1523,9 +1544,10 @@ float3 StbSampleSkyReflect(float3 refl, float2 bumpOffset) {
 }
 
 float3 StbApplyWaterFog(float3 col, float3 worldPos) {
-    float dist = length(worldPos - camPos.xyz);
+    // Exact Fable view-space Z linear fog
+    float viewZ = dot(worldPos - camPos.xyz, camForward.xyz);
     float fogSpan = max(1.0f, fogParams.y - fogParams.x);
-    float fogT = saturate((dist - fogParams.x) / fogSpan) * fogColor.w;
+    float fogT = saturate((viewZ - fogParams.x) / fogSpan) * fogColor.w;
     return lerp(col, fogColor.rgb, fogT);
 }
 
@@ -1548,7 +1570,7 @@ float4 WaterPSMain(WaterPSIn i) : SV_TARGET {
         float3 iceCol = (waterTexFlags.z > 0.5f)
             ? iceTex.Sample(sampWrap, i.world.xz * 0.125f).rgb
             : float3(0.70f, 0.84f, 0.94f);
-        float3 litIce = saturate(iceCol * (ambientColor.rgb + diffuseColor.rgb * ndl + backlightColor.rgb * backNdl) * 2.0f);
+        float3 litIce = saturate(iceCol * (ambientColor.rgb + (diffuseColor.rgb * camForward.w) * ndl + backlightColor.rgb * backNdl) * 2.0f);
         float3 refl = reflect(-V, N);
         float3 skyRefl = StbSampleSkyReflect(refl, float2(0.0f, 0.0f));
         float fresnel = saturate(0.15f + pow(1.0f - saturate(dot(N, V)), 3.0f) * 0.55f);
@@ -1677,7 +1699,7 @@ float4 WaterPSMain(WaterPSIn i) : SV_TARGET {
         dsd.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
         g_pd3dDevice->CreateDepthStencilState(&dsd, &dsSolid_);
 
-        dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+        dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
         g_pd3dDevice->CreateDepthStencilState(&dsd, &dsWater_);
 
         D3D11_BLEND_DESC bd = {};

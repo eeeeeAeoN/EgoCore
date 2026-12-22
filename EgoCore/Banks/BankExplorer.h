@@ -185,6 +185,46 @@ inline void DrawGoldModalHeader(const char* title, float headerHeight = 58.0f) {
     ImGui::Dummy(ImVec2(0, 12));
 }
 
+// Unified EgoCore Gray & Gold Theme (single source of truth shared by Bank Editor & World Editor)
+inline void PushEgoCoreTheme() {
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.12f, 0.12f, 0.16f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.22f, 0.20f, 0.18f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.30f, 0.27f, 0.18f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.18f, 0.22f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.35f, 0.30f, 0.20f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.45f, 0.38f, 0.20f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(0.90f, 0.75f, 0.35f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.70f, 0.58f, 0.28f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0.90f, 0.75f, 0.35f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.20f, 0.20f, 0.26f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.32f, 0.28f, 0.20f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.42f, 0.36f, 0.20f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.70f, 0.30f, 0.25f));
+    ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(0.85f, 0.70f, 0.30f, 0.30f));
+    ImGui::PushStyleColor(ImGuiCol_Tab, ImVec4(0.18f, 0.18f, 0.22f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_TabHovered, ImVec4(0.35f, 0.30f, 0.20f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_TabActive, ImVec4(0.60f, 0.48f, 0.22f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_TabUnfocused, ImVec4(0.15f, 0.15f, 0.18f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_TabUnfocusedActive, ImVec4(0.40f, 0.35f, 0.20f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.10f, 0.11f, 0.15f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.15f, 0.16f, 0.22f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.07f, 0.08f, 0.11f, 0.96f));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.09f, 0.10f, 0.13f, 0.98f));
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.2f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
+}
+
+inline void PopEgoCoreTheme() {
+    ImGui::PopStyleVar(7);
+    ImGui::PopStyleColor(23);
+}
+
 // --- This must be included here to avoid compiler errors. This is what happens when you make a project out of all headers. 
 #include "ModManagerUI.h"
 #include "../Definitions/DefDecompilerUI.h"
@@ -1243,7 +1283,7 @@ static void DrawFrontendHub() {
         ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 0.90f), "AlbionSecrets");
         if (g_TitleFont) ImGui::PopFont();
 
-        const char* verStr = "16.12.26";
+        const char* verStr = "22.12.26";
         float verWidth = ImGui::CalcTextSize(verStr).x;
         float winWidth = ImGui::GetWindowWidth();
 
@@ -1535,6 +1575,7 @@ static void DrawBankExplorer() {
     DrawEnvironmentModals();
     DrawLaunchPopup();
     WADBackend::DrawWADModal();
+    WADBackend::DrawCompileWADModal();
     STBBackend::DrawSTBModal();
     DefDecompilerUI::DrawAllModals();
 
@@ -1832,7 +1873,7 @@ static void DrawBankExplorer() {
         if (g_TitleFont) ImGui::PopFont();
         ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 0.9f), "Asset Bank Editor and Mod Manager for Fable");
 
-        ImGui::TextDisabled("Version: 16.12.26");
+        ImGui::TextDisabled("Version: 22.12.26");
         ImGui::SameLine();
         ImGui::TextDisabled("|");
         ImGui::SameLine();
@@ -2323,37 +2364,7 @@ static void DrawBankExplorer() {
         });
         return;
     }
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.12f, 0.12f, 0.16f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.22f, 0.20f, 0.18f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.30f, 0.27f, 0.18f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.18f, 0.22f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.35f, 0.30f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.45f, 0.38f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(0.90f, 0.75f, 0.35f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.70f, 0.58f, 0.28f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0.90f, 0.75f, 0.35f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.20f, 0.20f, 0.26f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.32f, 0.28f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.42f, 0.36f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.70f, 0.30f, 0.25f));
-    ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(0.85f, 0.70f, 0.30f, 0.30f));
-    // ----- Tab colors (new) -----
-    ImGui::PushStyleColor(ImGuiCol_Tab, ImVec4(0.18f, 0.18f, 0.22f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_TabHovered, ImVec4(0.35f, 0.30f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_TabActive, ImVec4(0.60f, 0.48f, 0.22f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_TabUnfocused, ImVec4(0.15f, 0.15f, 0.18f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_TabUnfocusedActive, ImVec4(0.40f, 0.35f, 0.20f, 1.00f));
-    // ----- style vars (same) -----
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.2f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
-    ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.10f, 0.11f, 0.15f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.15f, 0.16f, 0.22f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.07f, 0.08f, 0.11f, 0.96f));
+    PushEgoCoreTheme();
 
     if (!ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
 
@@ -2524,13 +2535,6 @@ static void DrawBankExplorer() {
             if (ImGui::MenuItem("Load Bank (.BIG / .LUT / .LUG)")) {
                 std::string path = OpenFileDialog("Fable Banks\0*.big;*.lut;*.lug\0All Files\0*.*\0");
                 if (!path.empty()) LoadBank(path);
-            }
-            if (ImGui::MenuItem("Decompile WAD (.WAD)")) {
-                std::string path = OpenFileDialog("WAD Files\0*.wad\0All Files\0*.*\0");
-                if (!path.empty()) WADBackend::StartManualUnpack(path);
-            }
-            if (ImGui::MenuItem("Recompile Static Terrain Bank")) {
-                STBBackend::OpenRecompilePrompt(g_AppConfig.GameRootPath);
             }
             if (ImGui::MenuItem("Decompile CompiledDefs")) {
                 DefDecompilerUI::OpenFolderModal();
@@ -3008,6 +3012,5 @@ static void DrawBankExplorer() {
     if (g_CurrentAppState == EAppState::ModCreator) {
         DrawModPackageWindow();
     }
-    ImGui::PopStyleColor(22);
-    ImGui::PopStyleVar(7);
+    PopEgoCoreTheme();
 }

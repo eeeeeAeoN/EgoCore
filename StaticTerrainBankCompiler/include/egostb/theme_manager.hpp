@@ -28,6 +28,20 @@ public:
 
     bool loadFromDefFile(const std::string& path);
     const EngineThemeDef* getTheme(const std::string& name) const;
+    EngineThemeDef* getThemeMutable(const std::string& name) {
+        auto it = m_themes.find(name);
+        return (it != m_themes.end()) ? &it->second : nullptr;
+    }
+    EngineThemeDef& upsertTheme(const EngineThemeDef& def) {
+        m_themes[def.name] = def;
+        return m_themes[def.name];
+    }
+    std::vector<std::string> getAllThemeNames() const {
+        std::vector<std::string> out;
+        out.reserve(m_themes.size());
+        for (const auto& kv : m_themes) out.push_back(kv.first);
+        return out;
+    }
 
     std::vector<ThemeMaterial> buildMaterials(
         const LevData& lev,

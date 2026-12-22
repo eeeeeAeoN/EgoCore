@@ -439,6 +439,7 @@ public:
     DirectX::XMFLOAT3 pathStart = { 0.0f, 0.0f, 0.0f };
     DirectX::XMFLOAT3 pathEnd = { 0.0f, 0.0f, 0.0f };
     bool isPainting = false;
+    bool showOnScreenTooltips = true;
     bool stickToLastPoint = false;
     DirectX::XMFLOAT3 stuckPos = { 0.0f, 0.0f, 0.0f };
 
@@ -629,10 +630,12 @@ public:
                     project({ hoverPos.x, paintHeight, hoverPos.z }, tScr)) {
                     dl->AddLine(gScr, tScr, IM_COL32(95, 235, 255, 220), 2.0f);
                     dl->AddCircleFilled(tScr, 4.0f, IM_COL32(95, 235, 255, 250));
-                    char tbuf[96];
-                    snprintf(tbuf, sizeof(tbuf), "H: %.2f m -> Target: %.2f m (R: %.1f m)", hoverPos.y, paintHeight, rad);
-                    dl->AddText(ImVec2(tScr.x + 9.0f, tScr.y - 16.0f), IM_COL32(12, 16, 20, 220), tbuf);
-                    dl->AddText(ImVec2(tScr.x + 8.0f, tScr.y - 17.0f), IM_COL32(95, 235, 255, 255), tbuf);
+                    if (showOnScreenTooltips) {
+                        char tbuf[96];
+                        snprintf(tbuf, sizeof(tbuf), "H: %.2f m -> Target: %.2f m (R: %.1f m)", hoverPos.y, paintHeight, rad);
+                        dl->AddText(ImVec2(tScr.x + 9.0f, tScr.y - 16.0f), IM_COL32(12, 16, 20, 220), tbuf);
+                        dl->AddText(ImVec2(tScr.x + 8.0f, tScr.y - 17.0f), IM_COL32(95, 235, 255, 255), tbuf);
+                    }
                     drewPaintAltTooltip = true;
                 }
             }
@@ -647,7 +650,7 @@ public:
             ImVec2 cScr;
             if (project({ hoverPos.x, hoverPos.y + 0.15f, hoverPos.z }, cScr)) {
                 dl->AddCircleFilled(cScr, 3.5f, ringCol);
-                if (!drewPaintAltTooltip) {
+                if (!drewPaintAltTooltip && showOnScreenTooltips) {
                     char hbuf[64];
                     snprintf(hbuf, sizeof(hbuf), io.KeyCtrl ? "Pick H: %.2f m" : "H: %.2f m (R: %.1f m)", hoverPos.y, rad);
                     dl->AddText(ImVec2(cScr.x + 10.0f, cScr.y - 16.0f), IM_COL32(15, 15, 18, 220), hbuf);
@@ -703,6 +706,9 @@ private:
         uint8_t oldBlends[2] = { 0, 0 };
         uint8_t newThemes[3] = { 0, 0, 0 };
         uint8_t newBlends[2] = { 0, 0 };
+        bool hasOrigWater = false;
+        float origWaterAbs = 0.0f;
+        std::string origWaterGroup;
     };
     using StrokeRecord = std::vector<CellDelta>;
 
@@ -800,8 +806,8 @@ private:
             }
         }
 
-        // Floor without ever ratcheting water elevation UP: if depth rounds below 1 step, clear water instead of clamping to 1.
-        int b0 = static_cast<int>(std::floor(relWaterH * 255.0f / tierH + 0.001f));
+        // Nearest quantization step to preserve exact flat water plane; clear if below half-step
+        int b0 = static_cast<int>(std::lround(relWaterH * 255.0f / tierH));
         if (b0 <= 0) {
             return ClearCellWaterTheme(renderer, assets, ci, gx, gy);
         }
@@ -894,7 +900,8 @@ private:
         int chunkIdx, int gx, int gy,
         float newHeight,
         std::vector<DirtyBox>& dirtyBoxes,
-        bool syncWater = true)
+        bool syncWater = true,
+        bool syncAdjacentBorders = true)
     {
         auto& chunks = renderer.GetChunks();
         auto& c = chunks[chunkIdx];
@@ -909,32 +916,55 @@ private:
         // Capture old height & theme state before modifying anything
         EnsureDeltaForCell(chunkIdx, gx, gy, cell);
 
-        // Exact FableWin EditSetGroundSizeZAtBlockUndoable water-preservation rule (#8):
-        // Keep absolute water surface unchanged; remove water if ground rises above it.
+        // Exact FableWin flat lake/sea preservation: anchor to the cell's exact pre-stroke absolute water plane (#10)
+        // so multi-frame smoothing/sculpting NEVER drifts, warps, or slopes the water surface!
         const TerrainAssets* assets = renderer.GetAssets();
-        float oldRelWater = 0.0f;
-        std::string oldWaterGrp;
-        if (syncWater && assets) {
-            oldRelWater = DecodeCellRelWater(*c.lev, gx, gy);
-            if (oldRelWater > 0.001f) {
-                oldWaterGrp = DecodeCellWaterGroup(*c.lev, *assets, gx, gy);
+        auto& deltaRef = activeStroke_[activeStrokeIndex_[CellKey(chunkIdx, gx, gy)]];
+        if (syncWater && assets && !deltaRef.hasOrigWater) {
+            float curRel = DecodeCellRelWater(*c.lev, gx, gy);
+            if (curRel > 0.001f) {
+                deltaRef.hasOrigWater = true;
+                deltaRef.origWaterAbs = oldH + curRel;
+                deltaRef.origWaterGroup = DecodeCellWaterGroup(*c.lev, *assets, gx, gy);
             }
         }
 
         cell.height = qNew;
-        activeStroke_[activeStrokeIndex_[CellKey(chunkIdx, gx, gy)]].newH = qNew;
+        deltaRef.newH = qNew;
         dirtyBoxes[chunkIdx].Add(gx, gy);
 
-        if (syncWater && assets && oldRelWater > 0.001f) {
-            float newRel = (oldH + oldRelWater) - qNew;
-            if (newRel > 0.001f && !oldWaterGrp.empty()) {
-                if (EncodeCellRelWater(renderer, *assets, chunkIdx, gx, gy, newRel, oldWaterGrp)) {
+        if (syncWater && assets && deltaRef.hasOrigWater) {
+            float newRel = deltaRef.origWaterAbs - qNew;
+            if (newRel > 0.008f && !deltaRef.origWaterGroup.empty()) {
+                if (EncodeCellRelWater(renderer, *assets, chunkIdx, gx, gy, newRel, deltaRef.origWaterGroup)) {
                     dirtyBoxes[chunkIdx].themesDirty = true;
                 }
             }
-            else if (newRel <= 0.001f) {
+            else {
                 if (ClearCellWaterTheme(renderer, *assets, chunkIdx, gx, gy)) {
                     dirtyBoxes[chunkIdx].themesDirty = true;
+                }
+            }
+        }
+
+        // Keep shared border cells on adjacent loaded chunks in sync (preserving their water elevation too #2)
+        if (syncAdjacentBorders && chunks.size() > 1 &&
+            (gx == 0 || gy == 0 || gx == c.width - 1 || gy == c.height - 1)) {
+            float wx = c.baseX + gx * c.stepX;
+            float wz = c.baseZ + gy * c.stepZ;
+            for (int oci = 0; oci < static_cast<int>(chunks.size()); ++oci) {
+                if (oci == chunkIdx || !chunks[oci].lev) continue;
+                const auto& oc = chunks[oci];
+                float sx = (std::fabs(oc.stepX) > 1e-5f) ? oc.stepX : 1.0f;
+                float sz = (std::fabs(oc.stepZ) > 1e-5f) ? oc.stepZ : 1.0f;
+                float fx = (wx - oc.baseX) / sx;
+                float fz = (wz - oc.baseZ) / sz;
+                int ox = static_cast<int>(std::llround(fx));
+                int oz = static_cast<int>(std::llround(fz));
+                if (ox >= 0 && oz >= 0 && ox < oc.width && oz < oc.height &&
+                    std::fabs(fx - static_cast<float>(ox)) <= 0.05f &&
+                    std::fabs(fz - static_cast<float>(oz)) <= 0.05f) {
+                    RecordAndSetCell(renderer, oci, ox, oz, qNew, dirtyBoxes, syncWater, false);
                 }
             }
         }
@@ -991,18 +1021,63 @@ private:
                 int spillCount = 0;
                 std::string spillGrp;
 
-                for (int k = 0; k < 8; ++k) {
-                    int nx = gx + kOff8[k][0];
-                    int ny = gy + kOff8[k][1];
-                    if (nx < 0 || ny < 0 || nx >= c.width || ny >= c.height) continue;
-                    float nRel = DecodeCellRelWater(lev, nx, ny);
-                    if (nRel <= 0.001f) continue;
-                    float nAbs = lev.getCell(nx, ny).height + nRel;
+                auto sampleWetNeighbor = [&](int ciTarget, int nx, int ny) {
+                    const auto& nc = chunks[ciTarget];
+                    if (!nc.lev || nx < 0 || ny < 0 || nx >= nc.width || ny >= nc.height) return;
+                    float nRel = DecodeCellRelWater(*nc.lev, nx, ny);
+                    if (nRel <= 0.001f) return;
+                    float nAbs = nc.lev->getCell(nx, ny).height + nRel;
                     if (nAbs > gh + 0.001f) {
                         spillSum += nAbs;
                         ++spillCount;
                         if (spillGrp.empty()) {
-                            spillGrp = DecodeCellWaterGroup(lev, *assets, nx, ny);
+                            spillGrp = DecodeCellWaterGroup(*nc.lev, *assets, nx, ny);
+                        }
+                    }
+                };
+
+                for (int k = 0; k < 8; ++k) {
+                    int nx = gx + kOff8[k][0];
+                    int ny = gy + kOff8[k][1];
+                    if (nx >= 0 && ny >= 0 && nx < c.width && ny < c.height) {
+                        sampleWetNeighbor(ci, nx, ny);
+                    }
+                    else if (chunks.size() > 1) {
+                        // Cross-map water spillage: sample adjacent loaded chunk across map boundary (#3)
+                        float wx = c.baseX + nx * c.stepX;
+                        float wz = c.baseZ + ny * c.stepZ;
+                        for (int oci = 0; oci < static_cast<int>(chunks.size()); ++oci) {
+                            if (oci == ci || !chunks[oci].lev) continue;
+                            const auto& oc = chunks[oci];
+                            float sx = (std::fabs(oc.stepX) > 1e-5f) ? oc.stepX : 1.0f;
+                            float sz = (std::fabs(oc.stepZ) > 1e-5f) ? oc.stepZ : 1.0f;
+                            int ox = static_cast<int>(std::llround((wx - oc.baseX) / sx));
+                            int oz = static_cast<int>(std::llround((wz - oc.baseZ) / sz));
+                            if (ox >= 0 && oz >= 0 && ox < oc.width && oz < oc.height) {
+                                sampleWetNeighbor(oci, ox, oz);
+                                break;
+                            }
+                        }
+                    }
+                }
+                // If this cell sits on a map border, also check the coincident border cell on any adjacent loaded map (#3)
+                if (spillCount == 0 && chunks.size() > 1 &&
+                    (gx == 0 || gy == 0 || gx == c.width - 1 || gy == c.height - 1)) {
+                    float wx = c.baseX + gx * c.stepX;
+                    float wz = c.baseZ + gy * c.stepZ;
+                    for (int oci = 0; oci < static_cast<int>(chunks.size()); ++oci) {
+                        if (oci == ci || !chunks[oci].lev) continue;
+                        const auto& oc = chunks[oci];
+                        float sx = (std::fabs(oc.stepX) > 1e-5f) ? oc.stepX : 1.0f;
+                        float sz = (std::fabs(oc.stepZ) > 1e-5f) ? oc.stepZ : 1.0f;
+                        float fx = (wx - oc.baseX) / sx;
+                        float fz = (wz - oc.baseZ) / sz;
+                        int ox = static_cast<int>(std::llround(fx));
+                        int oz = static_cast<int>(std::llround(fz));
+                        if (ox >= 0 && oz >= 0 && ox < oc.width && oz < oc.height &&
+                            std::fabs(fx - static_cast<float>(ox)) <= 0.05f &&
+                            std::fabs(fz - static_cast<float>(oz)) <= 0.05f) {
+                            sampleWetNeighbor(oci, ox, oz);
                         }
                     }
                 }

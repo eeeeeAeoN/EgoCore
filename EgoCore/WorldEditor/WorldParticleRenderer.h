@@ -32,6 +32,7 @@ namespace WorldEditor {
 
 class WorldParticleRenderer {
 public:
+    float maxRadius = 250.0f; // global particle render radius (m), set from Options
     std::string lastError;
     bool effectsBankLoaded = false;
 
@@ -80,8 +81,10 @@ public:
         meshDrawList_.clear();
         preWaterBatches_.clear();
         postWaterBatches_.clear();
+        dispBatches_.clear();
         preWaterVerts_.clear();
         postWaterVerts_.clear();
+        dispVerts_.clear();
         totalEmitters_ = 0;
         visibleEmitters_ = 0;
         activeParticleCount_ = 0;
@@ -237,13 +240,26 @@ public:
     const std::vector<std::string>& GetAllEffectNames() const { return sortedEffectNames_; }
 
     // Builds live emitter instances from all ObjectRenderer particle spawns (.tng, CREATEPARTICLE, .def attachers/chimneys)
+    // Preserves any active runtime Cutscene effects (CreateEffect / DummyEffect) across scene rebuilds.
     void BuildForSpawns(const std::vector<WorldParticleEmitterSpawn>& spawns, TerrainAssets* assets) {
+        std::vector<RuntimeEmitter> preservedRuntime;
+        for (auto& e : emitters_) {
+            if (e.isCutsceneRuntime) preservedRuntime.push_back(std::move(e));
+        }
         ClearInstances();
         lastAssets_ = assets;
-        if (!effectsBankLoaded || spawns.empty() || !g_pd3dDevice) return;
-        if (!EnsureInitialized()) return;
+        if (!effectsBankLoaded || !g_pd3dDevice || !EnsureInitialized()) {
+            for (auto& pe : preservedRuntime) emitters_.push_back(std::move(pe));
+            totalEmitters_ = static_cast<uint32_t>(emitters_.size());
+            return;
+        }
+        if (spawns.empty()) {
+            for (auto& pe : preservedRuntime) emitters_.push_back(std::move(pe));
+            totalEmitters_ = static_cast<uint32_t>(emitters_.size());
+            return;
+        }
 
-        emitters_.reserve(spawns.size());
+        emitters_.reserve(spawns.size() + preservedRuntime.size());
         uint32_t seedCounter = 0x13579BDFu;
         for (const auto& sp : spawns) {
             const CParticleEmitter* def = GetOrLoadEmitterDef(sp.particleName);
@@ -251,8 +267,8 @@ public:
                 missingEffectCount_++;
                 continue;
             }
-            // Skip 2D HUD effects and screen-space refraction displacement normal-map effects in 3D main pass
-            if (def->Emitter2D || def->IsScreenDisplacement) continue;
+            // Skip 2D HUD effects; keep 3D screen-space displacement emitters for Phase 5 heat-haze refraction pass
+            if (def->Emitter2D) continue;
 
             RuntimeEmitter em;
             em.spawn = sp;
@@ -317,6 +333,110 @@ public:
             emitters_.push_back(std::move(em));
         }
 
+        for (auto& pe : preservedRuntime) {
+            emitters_.push_back(std::move(pe));
+        }
+
+        totalEmitters_ = static_cast<uint32_t>(emitters_.size());
+    }
+
+    // Spawns a live runtime particle effect during Cutscene playback (CreateEffect / DummyEffect #8)
+    bool AddRuntimeEffect(const std::string& effectName, const DirectX::XMFLOAT3& worldPosDX, const std::string& tag, TerrainAssets* assets) {
+        if (assets) lastAssets_ = assets;
+        if (!effectsBankLoaded && assets) LoadEffectsBank(assets->GetGameRoot());
+        if (!effectsBankLoaded || !g_pd3dDevice || !EnsureInitialized()) return false;
+        const CParticleEmitter* def = GetOrLoadEmitterDef(effectName);
+        if (!def || def->Emitter2D) return false;
+
+        WorldParticleEmitterSpawn sp;
+        sp.thingIndex = -1;
+        sp.sectionIndex = 0;
+        sp.particleName = effectName;
+        // DX (X, Y_up, Z) -> Fable (X, Y, Z_up)
+        sp.posFable = { worldPosDX.x, worldPosDX.z, worldPosDX.y };
+        sp.fwdFable = { 0.0f, 1.0f, 0.0f };
+        sp.upFable = { 0.0f, 0.0f, 1.0f };
+        sp.scale = 1.0f;
+        sp.fadeDistance = 160.0f;
+
+        RuntimeEmitter em;
+        em.spawn = sp;
+        em.runtimeTag = tag.empty() ? "__CUTSCENE_UNTAGGED__" : tag;
+        em.isCutsceneRuntime = true;
+        em.def = def;
+        em.rngState = static_cast<uint32_t>(emitters_.size() * 2654435761u + 0x13579BDFu);
+        BuildEmitterBasis(sp, em);
+        em.systems.reserve(def->Systems.size());
+        float initExtent = 3.0f;
+        for (const auto& sDef : def->Systems) {
+            if (!sDef.Enabled) continue;
+            RuntimeSystem rs;
+            rs.def = &sDef;
+            for (const auto& c : sDef.Components) {
+                if (!c || !c->Enabled) continue;
+                if (c->ClassName == "CPSCEmitterGeneric") rs.emitterComp = static_cast<const CPSCEmitterGeneric*>(c.get());
+                else if (c->ClassName == "CPSCUpdateNormal") rs.updateComp = static_cast<const CPSCUpdateNormal*>(c.get());
+                else if (c->ClassName == "CPSCRenderSprite") rs.spriteComp = static_cast<const CPSCRenderSprite*>(c.get());
+                else if (c->ClassName == "CPSCSingleSprite") rs.singleSpriteComp = static_cast<const CPSCSingleSprite*>(c.get());
+                else if (c->ClassName == "CPSCRenderMesh") rs.meshComp = static_cast<const CPSCRenderMesh*>(c.get());
+                else if (c->ClassName == "CPSCLight") rs.lightComp = static_cast<const CPSCLight*>(c.get());
+                else if (c->ClassName == "CPSCOrbit") rs.orbitComp = static_cast<const CPSCOrbit*>(c.get());
+                else if (c->ClassName == "CPSCSpline") rs.splineComp = static_cast<const CPSCSpline*>(c.get());
+                else if (c->ClassName == "CPSCAttractor") rs.attractorComp = static_cast<const CPSCAttractor*>(c.get());
+            }
+            if (rs.spriteComp) {
+                float ssz = (std::max)(rs.spriteComp->StartRenderSize, rs.spriteComp->EndRenderSize);
+                initExtent = (std::max)(initExtent, ssz * 1.5f + 1.5f);
+            }
+            if (rs.lightComp) {
+                float lr = (std::max)(rs.lightComp->LightStartRenderWorldRadius, rs.lightComp->LightEndRenderWorldRadius);
+                initExtent = (std::max)(initExtent, lr + 1.0f);
+            }
+            if (rs.emitterComp || rs.singleSpriteComp || rs.lightComp) {
+                InitSystemState(rs, em);
+                em.systems.push_back(std::move(rs));
+            }
+        }
+        if (em.systems.empty()) return false;
+        em.baseExtent = std::clamp(initExtent, 3.0f, 40.0f);
+        ResetEmitterBounds(em);
+        if (def->ContinuousEmitter) {
+            for (int w = 0; w < 10; ++w) TickEmitter(em, nullptr);
+            RecomputeEmitterBounds(em);
+        }
+        emitters_.push_back(std::move(em));
+        totalEmitters_ = static_cast<uint32_t>(emitters_.size());
+        return true;
+    }
+
+    bool UpdateRuntimeEffectPosition(const std::string& tag, const DirectX::XMFLOAT3& worldPosDX) {
+        bool updated = false;
+        for (auto& em : emitters_) {
+            if (em.isCutsceneRuntime && em.runtimeTag == tag) {
+                em.spawn.posFable = { worldPosDX.x, worldPosDX.z, worldPosDX.y };
+                BuildEmitterBasis(em.spawn, em);
+                ResetEmitterBounds(em);
+                updated = true;
+            }
+        }
+        return updated;
+    }
+
+    void RemoveRuntimeEffect(const std::string& tag) {
+        emitters_.erase(
+            std::remove_if(emitters_.begin(), emitters_.end(), [&](const RuntimeEmitter& e) {
+                return e.isCutsceneRuntime && e.runtimeTag == tag;
+            }),
+            emitters_.end());
+        totalEmitters_ = static_cast<uint32_t>(emitters_.size());
+    }
+
+    void ClearRuntimeEffects() {
+        emitters_.erase(
+            std::remove_if(emitters_.begin(), emitters_.end(), [](const RuntimeEmitter& e) {
+                return e.isCutsceneRuntime;
+            }),
+            emitters_.end());
         totalEmitters_ = static_cast<uint32_t>(emitters_.size());
     }
 
@@ -335,8 +455,10 @@ public:
         meshDrawList_.clear();
         preWaterBatches_.clear();
         postWaterBatches_.clear();
+        dispBatches_.clear();
         preWaterVerts_.clear();
         postWaterVerts_.clear();
+        dispVerts_.clear();
         visibleEmitters_ = 0;
         activeParticleCount_ = 0;
         drawnQuadCount_ = 0;
@@ -365,8 +487,10 @@ public:
         };
         std::vector<PendingQuad> pendingPre;
         std::vector<PendingQuad> pendingPost;
+        std::vector<PendingQuad> pendingDisp;
         pendingPre.reserve(512);
         pendingPost.reserve(4096);
+        pendingDisp.reserve(256);
 
         for (auto& em : emitters_) {
             // Section visibility check
@@ -384,6 +508,10 @@ public:
             float rawMaxDraw = (em.def->MaxDrawDistance > 1.0f) ? em.def->MaxDrawDistance : em.spawn.fadeDistance;
             // Editor free-fly camera sits farther than the hero; boost short MaxDrawDistance (e.g. SUNBEAMS 25m -> 120m)
             float maxDraw = (std::max)(rawMaxDraw * 3.0f, 120.0f) * distScale;
+
+            // User-configured global particle radius (Options -> Particle Render Radius) always applies
+            if (distSq > maxRadius * maxRadius) continue;
+            if (maxDraw > maxRadius) maxDraw = maxRadius;
 
             if (enableFrustumCull) {
                 if (distSq > maxDraw * maxDraw) continue;
@@ -421,10 +549,11 @@ public:
             float interp = std::clamp(em.tickAccum * kTickRate, 0.0f, 1.0f);
 
             // Emit render geometry & dynamic lights for each system
+            bool isDisp = em.def->IsScreenDisplacement;
             bool preWater = em.def->PreWaterEffect;
-            bool zWrite = em.def->ZBufferWriteable;
+            bool zWrite = isDisp ? false : em.def->ZBufferWriteable;
             bool readZ = em.def->ReadZBuffer;
-            auto& targetPending = preWater ? pendingPre : pendingPost;
+            auto& targetPending = isDisp ? pendingDisp : (preWater ? pendingPre : pendingPost);
 
             for (auto& sys : em.systems) {
                 activeParticleCount_ += static_cast<uint32_t>(sys.particles.size());
@@ -492,54 +621,130 @@ public:
 
         buildBatches(pendingPre, preWaterVerts_, preWaterBatches_);
         buildBatches(pendingPost, postWaterVerts_, postWaterBatches_);
+        buildBatches(pendingDisp, dispVerts_, dispBatches_);
     }
 
-    // Merges active CPSCLight particle lights into LandscapeRenderer's LightCBData before GPU upload
-    void AppendDynamicLights(const DirectX::XMFLOAT3& camPosDX, LightCBData& ioCB, float maxLightDist = 150.0f) const {
+    bool HasDisplacementParticles() const {
+        return !dispVerts_.empty() && !dispBatches_.empty();
+    }
+
+    // Phase 5: Renders IsScreenDisplacement normal-map particle quads into the displacement RT
+    void RenderDisplacement(
+        const DirectX::XMMATRIX& vpMatTransposed,
+        const DirectX::XMFLOAT3& camPosDX,
+        const DirectX::XMFLOAT3& camForwardDX,
+        const EvaluatedEnvironment& env)
+    {
+        if (!g_pd3dDeviceContext || !EnsureInitialized() || dispVerts_.empty() || dispBatches_.empty()) return;
+
+        if (!dynamicVB_ || dynamicVBCap_ < dispVerts_.size()) {
+            if (dynamicVB_) { dynamicVB_->Release(); dynamicVB_ = nullptr; }
+            dynamicVBCap_ = (std::max)(dispVerts_.size() + dispVerts_.size() / 4 + 1024, static_cast<size_t>(4096));
+            D3D11_BUFFER_DESC vbd = {};
+            vbd.ByteWidth = static_cast<UINT>(dynamicVBCap_ * sizeof(SpriteVertex));
+            vbd.Usage = D3D11_USAGE_DYNAMIC;
+            vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(g_pd3dDevice->CreateBuffer(&vbd, nullptr, &dynamicVB_))) {
+                dynamicVBCap_ = 0;
+                return;
+            }
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (FAILED(g_pd3dDeviceContext->Map(dynamicVB_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+        std::memcpy(mapped.pData, dispVerts_.data(), dispVerts_.size() * sizeof(SpriteVertex));
+        g_pd3dDeviceContext->Unmap(dynamicVB_, 0);
+
+        UINT stride = sizeof(SpriteVertex);
+        UINT offset = 0;
+        g_pd3dDeviceContext->IASetInputLayout(layoutSprite_);
+        g_pd3dDeviceContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g_pd3dDeviceContext->IASetVertexBuffers(0, 1, &dynamicVB_, &stride, &offset);
+        g_pd3dDeviceContext->VSSetShader(vsSprite_, nullptr, 0);
+        g_pd3dDeviceContext->PSSetShader(psSprite_, nullptr, 0);
+        g_pd3dDeviceContext->VSSetConstantBuffers(0, 1, &cbSprite_);
+        g_pd3dDeviceContext->PSSetConstantBuffers(0, 1, &cbSprite_);
+        g_pd3dDeviceContext->PSSetSamplers(0, 1, &samplerWrap_);
+        g_pd3dDeviceContext->RSSetState(rsNoCull_);
+        g_pd3dDeviceContext->OMSetDepthStencilState(dsReadOnly_, 0);
+
+        float bf[4] = { 0, 0, 0, 0 };
+        // Blend normal-map displacement quads with alpha blend so neutral (0.5,0.5) background stays undisturbed outside mask
+        g_pd3dDeviceContext->OMSetBlendState(blendStates_[2][0], bf, 0xFFFFFFFF);
+        for (const auto& b : dispBatches_) {
+            if (b.vertexCount == 0 || !b.srv) continue;
+            D3D11_MAPPED_SUBRESOURCE cm = {};
+            if (SUCCEEDED(g_pd3dDeviceContext->Map(cbSprite_, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm))) {
+                auto* cb = reinterpret_cast<SpriteCB*>(cm.pData);
+                cb->viewProj = vpMatTransposed;
+                cb->camPos = { camPosDX.x, camPosDX.y, camPosDX.z, 0.0f };
+                cb->camForward = { camForwardDX.x, camForwardDX.y, camForwardDX.z, 0.0f };
+                cb->fogColor = { 0.5f, 0.5f, 0.0f, 0.0f }; // No fog on normal-map displacement values!
+                cb->fogParams = { 10000.0f, 20000.0f, 2.0f, 0.0f };
+                cb->envTint = { 1.0f, 1.0f, 1.0f, 0.0f };
+                g_pd3dDeviceContext->Unmap(cbSprite_, 0);
+            }
+            g_pd3dDeviceContext->PSSetShaderResources(0, 1, &b.srv);
+            g_pd3dDeviceContext->Draw(b.vertexCount, b.startVertex);
+        }
+        g_pd3dDeviceContext->OMSetBlendState(nullptr, bf, 0xFFFFFFFF);
+        g_pd3dDeviceContext->OMSetDepthStencilState(dsReadWrite_, 0);
+        ID3D11ShaderResourceView* nullSRV = nullptr;
+        g_pd3dDeviceContext->PSSetShaderResources(0, 1, &nullSRV);
+    }
+
+    // Merges active CPSCLight particle lights into LandscapeRenderer's FableLightSpatialGrid before grid build & GPU upload
+    void AppendDynamicLights(const DirectX::XMFLOAT3& camPosDX, LightCBData& ioCB, FableLightSpatialGrid& ioGrid, float maxLightDist = 180.0f) const {
         if (activeParticleLights_.empty()) return;
-        int cur = static_cast<int>(ioCB.lightHeader.x);
-        constexpr int kMaxFrameLights = 24;
-        int cap = (std::min)(kMaxFrameLights, kMaxDynamicLights);
-        if (cur >= cap) return;
+        size_t cur = ioGrid.lights.size();
+        if (cur >= static_cast<size_t>(kMaxSceneLights)) return;
 
         std::vector<std::pair<float, size_t>> order;
         order.reserve(activeParticleLights_.size());
         for (size_t i = 0; i < activeParticleLights_.size(); ++i) {
             const auto& L = activeParticleLights_[i];
-            float dx = L.posInner.x - camPosDX.x;
-            float dy = L.posInner.y - camPosDX.y;
-            float dz = L.posInner.z - camPosDX.z;
+            float dx = L.posDX.x - camPosDX.x;
+            float dy = L.posDX.y - camPosDX.y;
+            float dz = L.posDX.z - camPosDX.z;
             float distSq = dx * dx + dy * dy + dz * dz;
-            float cullR = maxLightDist + L.colOuter.w;
+            float cullR = maxLightDist + L.outerR;
             if (distSq > cullR * cullR) continue;
             order.push_back({ distSq, i });
         }
-        size_t slots = static_cast<size_t>(cap - cur);
+        size_t slots = static_cast<size_t>(kMaxSceneLights) - cur;
         if (order.size() > slots) {
             std::partial_sort(order.begin(), order.begin() + slots, order.end());
             order.resize(slots);
         }
         for (const auto& o : order) {
-            GPUDynamicLight dst = activeParticleLights_[o.second];
-            float innerR = (std::max)(0.0f, dst.posInner.w);
-            float outerR = (std::max)(0.05f, dst.colOuter.w);
-            dst.spotFlags.z = outerR * outerR;
-            dst.spotFlags.w = 1.0f / (std::max)(0.001f, outerR - innerR);
-            ioCB.lights[cur++] = dst;
+            const auto& src = activeParticleLights_[o.second];
+            float innerR = (std::max)(0.0f, src.innerR);
+            float outerR = (std::max)(0.15f, src.outerR);
+            float invAttenDistSq = 0.0f;
+            float attenConst = 0.0f;
+            ComputeFablePointLightAtten(innerR, outerR, invAttenDistSq, attenConst);
+            ScenePointLightCPU cpu;
+            cpu.posDX = src.posDX;
+            cpu.outerR = outerR;
+            cpu.outerRSq = outerR * outerR;
+            cpu.gpu.posInvAtten = { src.posDX.x, src.posDX.y, src.posDX.z, invAttenDistSq };
+            cpu.gpu.colAttenC   = { src.col[0], src.col[1], src.col[2], attenConst };
+            ioGrid.lights.push_back(cpu);
         }
-        ioCB.lightHeader.x = static_cast<float>(cur);
+        ioCB.lightHeader.x = static_cast<float>(ioGrid.lights.size());
     }
 
     void Render(
         const DirectX::XMMATRIX& vpMatTransposed,
         const DirectX::XMFLOAT3& camPosDX,
+        const DirectX::XMFLOAT3& camForwardDX,
         const EvaluatedEnvironment& env,
         bool preWaterPass)
     {
         if (!g_pd3dDeviceContext || !EnsureInitialized()) return;
 
         // 1. Render 3D mesh particles belonging to this pass
-        RenderMeshParticles(vpMatTransposed, camPosDX, env, preWaterPass);
+        RenderMeshParticles(vpMatTransposed, camPosDX, camForwardDX, env, preWaterPass);
 
         // 2. Render sprite & trail batches belonging to this pass
         const auto& verts = preWaterPass ? preWaterVerts_ : postWaterVerts_;
@@ -606,6 +811,7 @@ public:
                 auto* cb = reinterpret_cast<SpriteCB*>(cm.pData);
                 cb->viewProj = vpMatTransposed;
                 cb->camPos = { camPosDX.x, camPosDX.y, camPosDX.z, 0.0f };
+                cb->camForward = { camForwardDX.x, camForwardDX.y, camForwardDX.z, 0.0f };
                 cb->fogColor = { env.fogColor.x, env.fogColor.y, env.fogColor.z, env.fogAlpha };
                 cb->fogParams = { env.fogStartZ, env.fogEndZ, static_cast<float>(b.blendMode), b.zWrite ? 1.0f : 0.0f };
                 float litR = b.isLit ? std::clamp(env.ambientColor.x + env.diffuseColor.x * 0.65f, 0.25f, 1.5f) : 1.0f;
@@ -723,6 +929,7 @@ private:
     struct SpriteCB {
         DirectX::XMMATRIX viewProj;
         DirectX::XMFLOAT4 camPos;
+        DirectX::XMFLOAT4 camForward; // xyz = normalized camForward (View-Z fog)
         DirectX::XMFLOAT4 fogColor;  // rgb = fogColor, w = fogAlpha
         DirectX::XMFLOAT4 fogParams; // x = fogStartZ, y = fogEndZ, z = blendMode, w = zWrite
         DirectX::XMFLOAT4 envTint;   // rgb = tint, w = isLit
@@ -734,6 +941,7 @@ private:
         DirectX::XMFLOAT4 tint;
         DirectX::XMFLOAT4 fogColor;  // rgb = fogColor, w = fogAlpha
         DirectX::XMFLOAT4 camFog;    // xyz = camPos, w = hasTex
+        DirectX::XMFLOAT4 camForward; // xyz = normalized camForward (View-Z fog)
         DirectX::XMFLOAT4 fogParams; // x = fogStartZ, y = fogEndZ, z = blendMode, w = zWrite
     };
 
@@ -807,6 +1015,8 @@ private:
 
     struct RuntimeEmitter {
         WorldParticleEmitterSpawn spawn;
+        bool isCutsceneRuntime = false;
+        std::string runtimeTag;
         const CParticleEmitter* def = nullptr;
         Vec3 origin = {};
         Vec3 axisX = { 1, 0, 0 };
@@ -1459,11 +1669,13 @@ private:
         Vec3 off = ComputeSystemExtraOffset(sys, ageSec);
         DirectX::XMFLOAT3 posDX = FableToDX(LocalToWorldPos(em, off));
 
-        GPUDynamicLight dl = {};
-        dl.posInner = { posDX.x, posDX.y, posDX.z, innerR };
-        dl.colOuter = { col.x * distFade, col.y * distFade, col.z * distFade, rad };
-        dl.dirCosIn = { 0.0f, -1.0f, 0.0f, 0.0f };
-        dl.spotFlags = { 0.0f, 0.0f, 0.0f, 0.0f };
+        PendingParticleLight dl = {};
+        dl.posDX = posDX;
+        dl.innerR = innerR;
+        dl.col[0] = col.x * distFade;
+        dl.col[1] = col.y * distFade;
+        dl.col[2] = col.z * distFade;
+        dl.outerR = rad;
         activeParticleLights_.push_back(dl);
     }
 
@@ -2038,6 +2250,7 @@ private:
     void RenderMeshParticles(
         const DirectX::XMMATRIX& vpMatTransposed,
         const DirectX::XMFLOAT3& camPosDX,
+        const DirectX::XMFLOAT3& camForwardDX,
         const EvaluatedEnvironment& env,
         bool preWaterPass)
     {
@@ -2083,6 +2296,7 @@ private:
                     cb->tint = it.color;
                     cb->fogColor = { env.fogColor.x, env.fogColor.y, env.fogColor.z, env.fogAlpha };
                     cb->camFog = { camPosDX.x, camPosDX.y, camPosDX.z, sub.srv ? 1.0f : 0.0f };
+                    cb->camForward = { camForwardDX.x, camForwardDX.y, camForwardDX.z, 0.0f };
                     cb->fogParams = { env.fogStartZ, env.fogEndZ, static_cast<float>(it.blendMode), it.zWrite ? 1.0f : 0.0f };
                     g_pd3dDeviceContext->Unmap(cbMesh_, 0);
                 }
@@ -2433,6 +2647,7 @@ private:
             cbuffer SpriteCB : register(b0) {
                 matrix ViewProj;
                 float4 CamPos;
+                float4 CamForward;
                 float4 FogColor;  // rgb = fogColor, w = fogAlpha
                 float4 FogParams; // x = fogStartZ, y = fogEndZ, z = blendMode, w = zWrite
                 float4 EnvTint;   // rgb = envTint, w = isLit
@@ -2469,9 +2684,10 @@ private:
                 outCol.rgb = tex.rgb * i.col.rgb * EnvTint.rgb;
                 outCol.a = tex.a * i.col.a;
 
-                float dist = length(i.worldPos - CamPos.xyz);
-                float fogSpan = max(180.0f, FogParams.y * 4.0f);
-                float fogF = saturate((dist - FogParams.x) / fogSpan) * FogColor.w;
+                // Exact Fable view-space Z linear fog
+                float viewZ = dot(i.worldPos - CamPos.xyz, CamForward.xyz);
+                float fogSpan = max(1.0f, FogParams.y - FogParams.x);
+                float fogF = saturate((viewZ - FogParams.x) / fogSpan) * FogColor.w;
 
                 int bm = (int)(FogParams.z + 0.5f);
                 if (FogParams.w > 0.5f) {
@@ -2500,6 +2716,7 @@ private:
                 float4 Tint;
                 float4 FogColor;  // rgb = fogColor, w = fogAlpha
                 float4 CamFog;    // xyz = camPos, w = hasTex
+                float4 CamForward;
                 float4 FogParams; // x = fogStartZ, y = fogEndZ, z = blendMode, w = zWrite
             };
 
@@ -2531,9 +2748,10 @@ private:
                 float4 tex = (CamFog.w > 0.5f) ? DiffuseTex.Sample(LinearWrap, i.uv) : float4(1, 1, 1, 1);
                 float4 col = tex * Tint;
 
-                float dist = length(i.worldPos - CamFog.xyz);
-                float fogSpan = max(180.0f, FogParams.y * 4.0f);
-                float fogF = saturate((dist - FogParams.x) / fogSpan) * FogColor.w;
+                // Exact Fable view-space Z linear fog
+                float viewZ = dot(i.worldPos - CamFog.xyz, CamForward.xyz);
+                float fogSpan = max(1.0f, FogParams.y - FogParams.x);
+                float fogF = saturate((viewZ - FogParams.x) / fogSpan) * FogColor.w;
 
                 int bm = (int)(FogParams.z + 0.5f);
                 if (FogParams.w > 0.5f) {
@@ -2726,13 +2944,22 @@ private:
     std::unordered_map<uint32_t, ParticleMeshRes> meshCache_;
     TerrainAssets* lastAssets_ = nullptr;
 
+    struct PendingParticleLight {
+        DirectX::XMFLOAT3 posDX = { 0.0f, 0.0f, 0.0f };
+        float innerR = 0.0f;
+        float col[3] = { 1.0f, 1.0f, 1.0f };
+        float outerR = 1.0f;
+    };
+
     std::vector<RuntimeEmitter> emitters_;
-    std::vector<GPUDynamicLight> activeParticleLights_;
+    std::vector<PendingParticleLight> activeParticleLights_;
     std::vector<MeshDrawItem> meshDrawList_;
     std::vector<SpriteVertex> preWaterVerts_;
     std::vector<SpriteVertex> postWaterVerts_;
+    std::vector<SpriteVertex> dispVerts_;
     std::vector<DrawBatch> preWaterBatches_;
     std::vector<DrawBatch> postWaterBatches_;
+    std::vector<DrawBatch> dispBatches_;
 
     ID3D11VertexShader* vsSprite_ = nullptr;
     ID3D11PixelShader* psSprite_ = nullptr;

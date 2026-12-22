@@ -23,6 +23,8 @@
 #include "TerrainAssets.h"
 #include "EnvironmentSystem.h"
 #include "FrustumCuller.h"
+#include "DynamicLightTypes.h"
+#include "FableShaderCommon.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -60,17 +62,27 @@ struct FloraInstanceGPU {
 
 struct FloraCB {
     DirectX::XMMATRIX viewProj;
+    DirectX::XMMATRIX lightViewProj;
     DirectX::XMFLOAT4 lightDir;       // xyz = dir to light, w = animTime
     DirectX::XMFLOAT4 camPos;         // xyz = camPos, w = distanceScale
+    DirectX::XMFLOAT4 camForward;     // xyz = normalized camForward (View-Z fog), w = shadowTexelSize
     DirectX::XMFLOAT4 fogColor;       // rgb = fogColor, w = alphaRef (0..1)
     DirectX::XMFLOAT4 diffuseColor;   // rgb = env diffuse, w = fogStartZ
     DirectX::XMFLOAT4 ambientColor;   // rgb = env ambient, w = fogEndZ
     DirectX::XMFLOAT4 backlightColor; // rgb = env backlight, w = fogAlpha
-    DirectX::XMFLOAT4 matParams;      // x = selfIllum, y = hasTex, z = windEnabled, w = unused
+    DirectX::XMFLOAT4 matParams;      // x = selfIllum, y = hasTex, z = windEnabled, w = shadowsEnabled
+    DirectX::XMFLOAT4 shadowParams;   // x = shadowFactor, y = fadedShadowFactor, z = fadeStart, w = fadeEnd
+    DirectX::XMFLOAT4 extraFlags;     // x = receivesLights (1 or 0), y/z/w = unused
 };
 
 class FloraRenderer {
 public:
+    static void ClearPlacementGridCache(const std::string& genName = "") {
+        std::lock_guard<std::mutex> lock(GetPlacementGridMutex());
+        if (genName.empty()) GetPlacementGridCache().clear();
+        else GetPlacementGridCache().erase(genName);
+    }
+
     bool windEnabled = true;
 
     ~FloraRenderer() {
@@ -186,8 +198,10 @@ public:
             }
 
             const int slotCount = static_cast<int>(slotGenerators.size());
-            for (int cy = 0; cy < lev.height; ++cy) {
-                for (int cx = 0; cx < lev.width; ++cx) {
+            const int loopW = (lev.gridWidth > 0) ? lev.gridWidth : lev.width;
+            const int loopH = (lev.gridHeight > 0) ? lev.gridHeight : lev.height;
+            for (int cy = 0; cy < loopH; ++cy) {
+                for (int cx = 0; cx < loopW; ++cx) {
                     const auto& cell = lev.getCell(cx, cy);
                     uint8_t b0 = cell.blends[0];
                     uint8_t b1 = cell.blends[1];
@@ -219,7 +233,7 @@ public:
                         do {
                             int v19 = randomSeedIndex++;
                             searchElements = false;
-                            float v22 = disp.get(cx, cy, v19) * 255.0f;
+                            float v22 = disp.get(v8, world_y, v19) * 255.0f;
                             int v28 = static_cast<int>(v22 - 0.5f);
                             if (v22 == static_cast<float>(v28 + 1.0f)) v28++;
                             int v11 = 0;
@@ -238,7 +252,7 @@ public:
                                 if (elementIndex < static_cast<int>(bucket.size())) {
                                     const auto& element = bucket[elementIndex];
                                     int vRandSlot = randomSeedIndex++;
-                                    float rPick = disp.get(cx, cy, vRandSlot) * 32.0f;
+                                    float rPick = disp.get(v8, world_y, vRandSlot) * 32.0f;
                                     int slot = static_cast<int>(rPick - 0.5f);
                                     if (rPick == static_cast<float>(slot + 1.0f)) slot++;
                                     slot = std::clamp(slot, 0, 31);
@@ -249,42 +263,32 @@ public:
                                         if (objDef.themeBlendThreshold <= static_cast<float>(blends[v11]) / 255.0f &&
                                             !objDef.mesh.empty()) {
                                             int vRandScale = randomSeedIndex++;
-                                            float rScale = disp.get(cx, cy, vRandScale);
+                                            float rScale = disp.get(v8, world_y, vRandScale);
                                             float scaleVal = (rScale * 2.0f - 1.0f) * objDef.scaleRandomElement + objDef.scale;
                                             float scale = scaleVal * 0.01f;
 
                                             float px = static_cast<float>(v8) + element.x;
                                             float py = static_cast<float>(world_y) + element.y;
 
-                                            int cell_world_y = static_cast<int>(std::nearbyint(py - 0.5f));
-                                            if (py == static_cast<float>(cell_world_y + 1.0f)) ++cell_world_y;
-                                            int cell_world_x = static_cast<int>(std::nearbyint(px - 0.5f));
-                                            if (px == static_cast<float>(cell_world_x + 1.0f)) ++cell_world_x;
-
-                                            if (cell_world_x >= m.worldX && cell_world_y >= m.worldY &&
-                                                cell_world_x < m.worldX + lev.width && cell_world_y < m.worldY + lev.height) {
+                                            // Seamless world-space ownership [worldX, worldX + width): eliminates the 0.5m-1.0m dead strip at map edges (#6)
+                                            if (px >= static_cast<float>(m.worldX) && py >= static_cast<float>(m.worldY) &&
+                                                px < static_cast<float>(m.worldX + lev.width) && py < static_cast<float>(m.worldY + lev.height)) {
+                                                int cell_world_x = static_cast<int>(std::floor(px));
+                                                int cell_world_y = static_cast<int>(std::floor(py));
                                                 float localX = px - static_cast<float>(m.worldX);
                                                 float localY = py - static_cast<float>(m.worldY);
                                                 Vec3 norm = PeekInterpolatedWorldNormal(maps, m, px, py);
 
                                                 int vRandSlope = randomSeedIndex++;
-                                                float slopeRand = disp.get(cx, cy, vRandSlope);
+                                                float slopeRand = disp.get(v8, world_y, vRandSlope);
                                                 int vRandAngle = randomSeedIndex++;
-                                                float angleDisp = disp.get(cx, cy, vRandAngle);
+                                                float angleDisp = disp.get(v8, world_y, vRandAngle);
 
+                                                // Exact vanilla FableWin AddObjectsFromLayerElement slope filter (engine_local_detail_cache.cpp:1169-1182 #4)
                                                 float slopeRef = 1.0f;
-                                                if (objDef.slopeFadeStart < objDef.slopeFadeEnd) {
+                                                if (objDef.slopeFadeEnd > objDef.slopeFadeStart) {
                                                     slopeRef = (norm.z - objDef.slopeFadeStart) / (objDef.slopeFadeEnd - objDef.slopeFadeStart);
                                                     slopeRef = std::clamp(slopeRef, 0.0f, 1.0f);
-                                                }
-                                                else if (objDef.slopeFadeStart > 0.0f) {
-                                                    slopeRef = (norm.z >= objDef.slopeFadeStart) ? 1.0f : 0.0f;
-                                                }
-                                                else if (norm.z < 0.7071f) {
-                                                    // Steep cliff face (>45 deg): fade/suppress flora where cliff texture applies
-                                                    slopeRef = objDef.tiltToSlope
-                                                        ? std::clamp((norm.z - 0.55f) / (0.7071f - 0.55f), 0.0f, 1.0f)
-                                                        : 0.0f;
                                                 }
 
                                                 float densityMult = 1.0f;
@@ -583,14 +587,27 @@ public:
         }
     }
 
+    void SetShadowContext(bool enabled, const DirectX::XMMATRIX& lightVP, float texelSize, float fadeStart, float fadeEnd) {
+        shadowsEnabled_ = enabled;
+        shadowLightVP_ = lightVP;
+        shadowTexelSize_ = texelSize;
+        shadowFadeStart_ = fadeStart;
+        shadowFadeEnd_ = fadeEnd;
+    }
+
     void Render(
         const DirectX::XMMATRIX& vpMatTransposed,
         const DirectX::XMFLOAT3& camPos,
+        const DirectX::XMFLOAT3& camForward,
         const EvaluatedEnvironment& env,
         float animTime,
         float distanceScale,
         const FrustumCuller& frustum,
-        bool enableCull = true)
+        bool enableCull = true,
+        ID3D11Buffer* lightCB = nullptr,
+        const FableLightSpatialGrid* lightGrid = nullptr,
+        ID3D11ShaderResourceView* sceneLightsSRV = nullptr,
+        ID3D11ShaderResourceView* lightGridSRV = nullptr)
     {
         visibleInstances_ = 0;
         culledInstances_ = 0;
@@ -598,13 +615,17 @@ public:
 
         float distScale = (std::max)(0.25f, distanceScale);
         bool pipelineBound = false;
-        std::vector<const FloraTileRange*> visibleTiles;
-        visibleTiles.reserve(128);
+        const bool hasSceneLights = (lightCB && lightGrid && (!lightGrid->lights.empty() || lightGrid->HasPrimarySpot()));
+        std::vector<const FloraTileRange*> unlitTiles;
+        std::vector<const FloraTileRange*> litTiles;
+        unlitTiles.reserve(128);
+        litTiles.reserve(32);
 
         for (const auto& dg : groups_) {
             if (!dg.mesh || !dg.instanceVB || dg.instanceCount == 0) continue;
 
-            visibleTiles.clear();
+            unlitTiles.clear();
+            litTiles.clear();
             for (const auto& tile : dg.tiles) {
                 if (enableCull) {
                     float cx = std::clamp(camPos.x, tile.bmin.x, tile.bmax.x);
@@ -617,11 +638,12 @@ public:
                         continue;
                     }
                 }
-                visibleTiles.push_back(&tile);
+                if (hasSceneLights && lightGrid->HasAnyLightInAABB(tile.bmin, tile.bmax)) litTiles.push_back(&tile);
+                else unlitTiles.push_back(&tile);
                 visibleInstances_ += tile.instanceCount;
             }
 
-            if (visibleTiles.empty()) continue;
+            if (unlitTiles.empty() && litTiles.empty()) continue;
 
             if (!pipelineBound) {
                 g_pd3dDeviceContext->IASetInputLayout(layout_);
@@ -630,7 +652,16 @@ public:
                 g_pd3dDeviceContext->PSSetShader(ps_, nullptr, 0);
                 g_pd3dDeviceContext->VSSetConstantBuffers(0, 1, &cb_);
                 g_pd3dDeviceContext->PSSetConstantBuffers(0, 1, &cb_);
+                if (lightCB) {
+                    g_pd3dDeviceContext->PSSetConstantBuffers(2, 1, &lightCB);
+                }
+                g_pd3dDeviceContext->PSSetShaderResources(9, 1, &sceneLightsSRV);
+                g_pd3dDeviceContext->PSSetShaderResources(11, 1, &lightGridSRV);
+                ID3D11ShaderResourceView* stippleSRV = FableStippleTexture::Instance().GetSRV();
+                ID3D11SamplerState* stippleSamp = FableStippleTexture::Instance().GetSampler();
                 g_pd3dDeviceContext->PSSetSamplers(0, 1, &sampler_);
+                g_pd3dDeviceContext->PSSetSamplers(1, 1, &stippleSamp);
+                g_pd3dDeviceContext->PSSetShaderResources(1, 1, &stippleSRV);
                 g_pd3dDeviceContext->RSSetState(rs_);
                 g_pd3dDeviceContext->OMSetDepthStencilState(ds_, 0);
                 g_pd3dDeviceContext->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
@@ -646,30 +677,45 @@ public:
             for (const auto& sub : dg.mesh->submeshes) {
                 if (sub.indexCount == 0) continue;
 
-                D3D11_MAPPED_SUBRESOURCE mapped = {};
-                if (SUCCEEDED(g_pd3dDeviceContext->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-                    auto* cb = reinterpret_cast<FloraCB*>(mapped.pData);
-                    cb->viewProj = vpMatTransposed;
-                    cb->lightDir = { env.activeLightDir.x, env.activeLightDir.y, env.activeLightDir.z, animTime };
-                    cb->camPos = { camPos.x, camPos.y, camPos.z, distScale };
-                    cb->fogColor = { env.fogColor.x, env.fogColor.y, env.fogColor.z, dg.alphaRef };
-                    cb->diffuseColor = { env.diffuseColor.x, env.diffuseColor.y, env.diffuseColor.z, env.fogStartZ };
-                    cb->ambientColor = { env.ambientColor.x, env.ambientColor.y, env.ambientColor.z, env.fogEndZ };
-                    cb->backlightColor = { env.backlightColor.x, env.backlightColor.y, env.backlightColor.z, env.fogAlpha };
-                    cb->matParams = { sub.selfIllum, sub.diffuseSRV ? 1.0f : 0.0f, windEnabled ? 1.0f : 0.0f, 0.0f };
-                    g_pd3dDeviceContext->Unmap(cb_, 0);
-                }
+                auto writeFloraCB = [&](bool withLights) {
+                    D3D11_MAPPED_SUBRESOURCE mapped = {};
+                    if (SUCCEEDED(g_pd3dDeviceContext->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                        auto* cb = reinterpret_cast<FloraCB*>(mapped.pData);
+                        cb->viewProj = vpMatTransposed;
+                        cb->lightViewProj = shadowLightVP_;
+                        cb->lightDir = { env.activeLightDir.x, env.activeLightDir.y, env.activeLightDir.z, animTime };
+                        cb->camPos = { camPos.x, camPos.y, camPos.z, distScale };
+                        cb->camForward = { camForward.x, camForward.y, camForward.z, shadowTexelSize_ };
+                        cb->fogColor = { env.fogColor.x, env.fogColor.y, env.fogColor.z, dg.alphaRef };
+                        cb->diffuseColor = { env.diffuseColor.x, env.diffuseColor.y, env.diffuseColor.z, env.fogStartZ };
+                        cb->ambientColor = { env.ambientColor.x, env.ambientColor.y, env.ambientColor.z, env.fogEndZ };
+                        cb->backlightColor = { env.backlightColor.x, env.backlightColor.y, env.backlightColor.z, env.fogAlpha };
+                        cb->matParams = { sub.selfIllum, sub.diffuseSRV ? 1.0f : 0.0f, windEnabled ? 1.0f : 0.0f, shadowsEnabled_ ? 1.0f : 0.0f };
+                        cb->shadowParams = { env.shadowFactor, env.fadedShadowFactor, shadowFadeStart_, shadowFadeEnd_ };
+                        cb->extraFlags = { withLights ? 1.0f : 0.0f, env.spotlightShadowMode ? 1.0f : 0.0f, 0.0f, 0.0f };
+                        g_pd3dDeviceContext->Unmap(cb_, 0);
+                    }
+                };
 
                 g_pd3dDeviceContext->PSSetShaderResources(0, 1, &sub.diffuseSRV);
-                for (const auto* tile : visibleTiles) {
-                    g_pd3dDeviceContext->DrawIndexedInstanced(sub.indexCount, tile->instanceCount, sub.indexStart, 0, tile->startInstance);
+                if (!unlitTiles.empty()) {
+                    writeFloraCB(false);
+                    for (const auto* tile : unlitTiles) {
+                        g_pd3dDeviceContext->DrawIndexedInstanced(sub.indexCount, tile->instanceCount, sub.indexStart, 0, tile->startInstance);
+                    }
+                }
+                if (!litTiles.empty()) {
+                    writeFloraCB(true);
+                    for (const auto* tile : litTiles) {
+                        g_pd3dDeviceContext->DrawIndexedInstanced(sub.indexCount, tile->instanceCount, sub.indexStart, 0, tile->startInstance);
+                    }
                 }
             }
         }
 
         if (pipelineBound) {
-            ID3D11ShaderResourceView* nullSRV = nullptr;
-            g_pd3dDeviceContext->PSSetShaderResources(0, 1, &nullSRV);
+            ID3D11ShaderResourceView* nullSRVs[2] = { nullptr, nullptr };
+            g_pd3dDeviceContext->PSSetShaderResources(0, 2, nullSRVs);
         }
     }
 
@@ -859,12 +905,21 @@ private:
         }
     };
 
+    static std::mutex& GetPlacementGridMutex() {
+        static std::mutex s_mutex;
+        return s_mutex;
+    }
+    static std::unordered_map<std::string, std::vector<std::shared_ptr<PlacementGrid>>>& GetPlacementGridCache() {
+        static std::unordered_map<std::string, std::vector<std::shared_ptr<PlacementGrid>>> s_cache;
+        return s_cache;
+    }
+
     static std::vector<std::shared_ptr<PlacementGrid>> GetOrBuildGeneratorGrids(
         const std::string& genName,
         const egostb::LocalDetailGeneratorRuntime& runtime)
     {
-        static std::mutex s_mutex;
-        static std::unordered_map<std::string, std::vector<std::shared_ptr<PlacementGrid>>> s_cache;
+        auto& s_mutex = GetPlacementGridMutex();
+        auto& s_cache = GetPlacementGridCache();
 
         {
             std::lock_guard<std::mutex> lock(s_mutex);
@@ -1197,7 +1252,7 @@ private:
                 }
                 if (matIdx >= 0 && matIdx < static_cast<int32_t>(parsed.Materials.size()) && assets) {
                     const auto& mat = parsed.Materials[matIdx];
-                    sm.selfIllum = std::clamp(static_cast<float>(mat.SelfIllumination) / 255.0f, 0.0f, 1.0f);
+                    sm.selfIllum = std::clamp(static_cast<float>(mat.SelfIllumination) / 100.0f, 0.0f, 1.0f);
                     if (mat.DiffuseMapID > 0) {
                         sm.diffuseSRV = assets->GetOrCreateStandaloneTextureSRVById(static_cast<uint32_t>(mat.DiffuseMapID));
                     }
@@ -1278,20 +1333,51 @@ private:
         if (initialized_) return true;
         if (!g_pd3dDevice) return false;
 
-        static const char* kFloraShaderSrc = R"(
+        static const std::string kFloraShaderSrcStr = std::string(R"(
             cbuffer FloraCB : register(b0) {
                 matrix ViewProj;
+                matrix LightViewProj;
                 float4 LightDir;       // xyz = dir to light, w = animTime
                 float4 CamPos;         // xyz = camPos, w = distScale
+                float4 CamForward;     // xyz = normalized camForward (View-Z fog), w = shadowTexelSize
                 float4 FogColor;       // rgb = fogColor, w = alphaRef
                 float4 DiffuseColor;   // rgb = diffuse, w = fogStartZ
                 float4 AmbientColor;   // rgb = ambient, w = fogEndZ
                 float4 BacklightColor; // rgb = backlight, w = fogAlpha
-                float4 MatParams;      // x = selfIllum, y = hasTex, z = windEnabled
+                float4 MatParams;      // x = selfIllum, y = hasTex, z = windEnabled, w = shadowsEnabled
+                float4 ShadowParams;   // x = shadowFactor, y = fadedShadowFactor, z = fadeStart, w = fadeEnd
+                float4 ExtraFlags;     // x = receivesLights, y/z/w = unused
+            };
+
+            struct GPUPointLight {
+                float4 posInvAtten; // xyz = posDX, w = invAttenDistSq
+                float4 colAttenC;   // rgb = color, w = attenConst
+            };
+
+            struct LightGridCell {
+                uint idx[5];
+                uint count;
+                uint pad0;
+                uint pad1;
+            };
+
+            cbuffer LightCB : register(b2) {
+                float4 LightHeader; // x = sceneLightCount, y = spotShadowMode, z = primarySpotActive, w = spotAttenSq
+                float4 SpotPos;     // xyz = spotPosDX, w = invOuterR
+                float4 SpotCol;     // rgb = spotCol, w = boundR^2
+                float4 SpotDir;     // xyz = spotDirDX, w = invConeR
+                float4 GridOrigin;  // xy = originXZ, z = gridDim, w = invCellSize
             };
 
             Texture2D DiffuseTex : register(t0);
+            Texture2D StippleTex : register(t1);
+            StructuredBuffer<GPUPointLight> SceneLights : register(t9);
+            Texture2D ShadowMapTex : register(t10);
+            StructuredBuffer<LightGridCell> LightGrid : register(t11);
             SamplerState LinearWrap : register(s0);
+            SamplerState StippleSamp : register(s1);
+            SamplerComparisonState ShadowSampler : register(s10);
+        )") + GetFableShadowPCF19HLSL() + R"(
 
             struct VSIn {
                 float3 pos         : POSITION;
@@ -1367,10 +1453,16 @@ private:
             }
 
             float4 FloraPS(PSIn i) : SV_TARGET {
+                // Exact Fable 32x32 screen-door stipple fade (22/24_PSHADER_REPEATED_MESH_*_STIPPLE_ALPHA)
+                if (i.fade < 0.995f) {
+                    if (i.fade <= 0.002f) discard;
+                    float stip = StippleTex.Sample(StippleSamp, i.svPos.xy * (1.0f / 32.0f)).r;
+                    clip(stip + i.fade - 1.0f);
+                }
+
                 float4 tex = (MatParams.y > 0.5f) ? DiffuseTex.Sample(LinearWrap, i.uv) : float4(0.35f, 0.48f, 0.25f, 1.0f);
                 float baseRef = clamp(FogColor.w, 0.08f, 0.90f);
-                float dynRef = lerp(0.95f, baseRef, saturate(i.fade));
-                clip(tex.a - dynRef);
+                clip(tex.a - baseRef);
 
                 float3 n = normalize(i.normal);
                 float3 l = normalize(LightDir.xyz);
@@ -1379,17 +1471,61 @@ private:
                 ndl = ndl * ndl;
                 float backNdl = max(0.0f, -d);
 
-                float3 lightTerm = AmbientColor.rgb + DiffuseColor.rgb * ndl + BacklightColor.rgb * backNdl;
-                float si = MatParams.x;
-                float3 lit = saturate(tex.rgb * max(lightTerm, float3(si, si, si)) * 2.0f);
+                // Exact Fable quadratic self-illumination ambient boost
+                float si = saturate(MatParams.x);
+                float3 effAmb = saturate(sqrt(AmbientColor.rgb * AmbientColor.rgb + si * si));
 
-                float dist = length(i.worldPos - CamPos.xyz);
+                float distCam = length(i.worldPos - CamPos.xyz);
+                float shadowFade = saturate((ShadowParams.w - distCam) / max(0.001f, ShadowParams.w - ShadowParams.z));
+                bool spotShadowMode = (ExtraFlags.y > 0.5f);
+                bool dirShadowOn = (MatParams.w > 0.5f) && !spotShadowMode;
+                bool spotShadowOn = (MatParams.w > 0.5f) && spotShadowMode;
+                float3 lightTerm;
+                if (dirShadowOn) {
+                    // Exact 23/24_PSHADER_REPEATED_MESH_SHADOWED (early-out 19-tap PCF outside fade/backface!)
+                    float pcf = (shadowFade > 0.001f && ndl > 0.001f) ? SampleFableShadowPCF19(i.worldPos, LightViewProj, CamForward.w, 0.0008f) : 1.0f;
+                    float sf = 1.0f - ShadowParams.x;
+                    float stdFactor = 1.0f - ShadowParams.y - sf;
+                    float baseDiff = shadowFade * stdFactor + ShadowParams.y;
+                    float shadDiff = shadowFade * sf;
+                    lightTerm = effAmb + BacklightColor.rgb * backNdl + DiffuseColor.rgb * ndl * (baseDiff + shadDiff * pcf);
+                } else {
+                    lightTerm = effAmb + DiffuseColor.rgb * ndl + BacklightColor.rgb * backNdl;
+                }
+
+                // Exact retail Fable max 5 point lights per 16x16m cell + 1 dedicated primary spotlight
+                if (ExtraFlags.x > 0.5f) {
+                    if (LightHeader.z > 0.5f) {
+                        lightTerm += EvalFablePrimarySpotLight(
+                            i.worldPos, n, LightHeader, SpotPos, SpotCol, SpotDir,
+                            spotShadowOn, shadowFade, LightViewProj, CamForward.w, 0.0008f);
+                    }
+                    int2 gcell = (int2)floor((i.worldPos.xz - GridOrigin.xy) * GridOrigin.w);
+                    int gdim = (int)GridOrigin.z;
+                    if (gcell.x >= 0 && gcell.y >= 0 && gcell.x < gdim && gcell.y < gdim) {
+                        LightGridCell cell = LightGrid[gcell.y * gdim + gcell.x];
+                        uint lCount = min(cell.count, 5u);
+                        [loop]
+                        for (uint k = 0u; k < lCount; ++k) {
+                            GPUPointLight L = SceneLights[cell.idx[k]];
+                            lightTerm += EvalFablePointLight(i.worldPos, n, L.posInvAtten, L.colAttenC);
+                        }
+                    }
+                }
+                // Exact Fable add_sat before *2.0 overbright
+                lightTerm = saturate(lightTerm);
+
+                float3 lit = saturate(tex.rgb * lightTerm * 2.0f);
+
+                // Exact Fable view-space Z linear fog
+                float viewZ = dot(i.worldPos - CamPos.xyz, CamForward.xyz);
                 float fogSpan = max(1.0f, AmbientColor.w - DiffuseColor.w);
-                float fogFactor = saturate((dist - DiffuseColor.w) / fogSpan) * BacklightColor.w;
+                float fogFactor = saturate((viewZ - DiffuseColor.w) / fogSpan) * BacklightColor.w;
                 float3 finalCol = lerp(lit, FogColor.rgb, fogFactor);
                 return float4(finalCol, 1.0f);
             }
         )";
+        const char* kFloraShaderSrc = kFloraShaderSrcStr.c_str();
 
         ID3DBlob* vsBlob = nullptr;
         ID3DBlob* psBlob = nullptr;
@@ -1480,6 +1616,12 @@ private:
     uint32_t totalInstances_ = 0;
     uint32_t visibleInstances_ = 0;
     uint32_t culledInstances_ = 0;
+
+    bool shadowsEnabled_ = false;
+    DirectX::XMMATRIX shadowLightVP_ = DirectX::XMMatrixIdentity();
+    float shadowTexelSize_ = 1.0f / 1024.0f;
+    float shadowFadeStart_ = 8.0f;
+    float shadowFadeEnd_ = 32.0f;
 };
 
 } // namespace WorldEditor

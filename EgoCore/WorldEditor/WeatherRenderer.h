@@ -8,28 +8,31 @@
 #include <cstring>
 #include "EnvironmentSystem.h"
 #include "TerrainAssets.h"
+#include "ObjectRenderer.h"
 
 extern ID3D11Device* g_pd3dDevice;
 extern ID3D11DeviceContext* g_pd3dDeviceContext;
 
 namespace WorldEditor {
 
-// 1:1 Retail FableWin Weather Renderer matching CEngineWeatherRenderer (engine_weather_renderer.cpp):
-//  - Rain: World-aligned 8x8x8m boxes around camera (FadeStart=10m, FadeEnd=15m), up to 128*strength quads/box,
-//          0.5m wide x 0.2..0.5m tall, RainMaxAlpha=0.20, sampling WEATHER_RAIN_PC from textures.big.
+// 1:1 Retail FableWin Volumetric Weather Renderer matching CEngineWeatherRenderer (engine_weather_renderer.cpp):
+//  - Rain: World-aligned 8x8x8m boxes around camera (FadeStart=10m, FadeEnd=15m), RainMaxAlpha=0.20,
+//          true 3D ID3D11Texture3D WEATHER_RAIN_PC volume texture with 2_VSHADER_WEATHER_RAIN depth selection
+//          (w = rainSpeed * horizDot^2 * 0.6) + WeatherMask OBB/AABB clipping.
 //  - Snow: Same 8x8x8m world boxes (FadeStart=0m, FadeEnd=35m), SnowMaxAlpha=0.50, slow drift (0.2x),
-//          sampling WEATHER_SNOW from textures.big.
-//  - Mist: Fullscreen depth-disabled 4-layer scrolling quad (MistVertexSpan 5/7/8/9, MistTextureSpan=0.1,
-//          MIRROR UV wrap), tinted by MistEffectColour with alpha = MistMaxAlpha * 0.40, sampling MIST_ALPHA_PC.
+//          WEATHER_SNOW + WeatherMask clipping.
+//  - Mist: Fullscreen depth-disabled 4-layer volumetric mist (1_VSHADER_MIST + 96_PSHADER_MIST) sampling
+//          true 3D ID3D11Texture3D MIST_ALPHA_PC with MIRROR U/V/W, MistVertexSpan 5/7/8/9, MistTextureSpan=0.1.
 class WeatherRenderer {
 public:
     ~WeatherRenderer() { Shutdown(); }
 
     void Shutdown() {
         auto rel = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
-        rel(vs_); rel(psParticle_); rel(vsMist_); rel(psMist_);
+        rel(vs_); rel(psParticle2D_); rel(psRain3D_);
+        rel(vsMist_); rel(psMist3D_); rel(psMist2D_);
         rel(layout_); rel(cb_); rel(mistCB_); rel(vb_);
-        rel(sampWrap_); rel(sampMirror_);
+        rel(sampWrap_); rel(sampRain3D_); rel(sampMirror_);
         rel(rs_); rel(dsReadOnly_); rel(dsOff_); rel(blendAlpha_);
         initialized_ = false;
     }
@@ -65,7 +68,8 @@ public:
         const DirectX::XMFLOAT3& camUp,
         const EvaluatedEnvironment& env,
         TerrainAssets* assets,
-        float animTime)
+        float animTime,
+        const std::vector<WeatherMaskBox>* weatherMasks = nullptr)
     {
         bool hasRain = env.rainStrength > 0.01f;
         bool hasSnow = env.snowStrength > 0.01f;
@@ -79,13 +83,37 @@ public:
             return static_cast<float>(s & 0xFFFFu) / 65535.0f;
         };
 
+        // Pre-filter weather masks near camera for fast O(k) rain/snow drop clipping
+        std::vector<WeatherMaskBox> nearMasks;
+        if (weatherMasks && !weatherMasks->empty() && (hasRain || hasSnow)) {
+            const float maskRange = hasSnow ? 38.0f : 20.0f;
+            for (const auto& m : *weatherMasks) {
+                float cx = std::clamp(camPos.x, m.worldMin.x, m.worldMax.x) - camPos.x;
+                float cy = std::clamp(camPos.y, m.worldMin.y, m.worldMax.y) - camPos.y;
+                float cz = std::clamp(camPos.z, m.worldMin.z, m.worldMax.z) - camPos.z;
+                if (cx * cx + cy * cy + cz * cz <= maskRange * maskRange) {
+                    nearMasks.push_back(m);
+                }
+            }
+        }
+        auto isMasked = [&](const DirectX::XMFLOAT3& p) -> bool {
+            for (const auto& m : nearMasks) {
+                if (p.x >= m.worldMin.x && p.x <= m.worldMax.x &&
+                    p.y >= m.worldMin.y && p.y <= m.worldMax.y &&
+                    p.z >= m.worldMin.z && p.z <= m.worldMax.z) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         struct WeatherVert {
             DirectX::XMFLOAT3 pos;
-            DirectX::XMFLOAT2 uv;
+            DirectX::XMFLOAT3 uvw;
             DirectX::XMFLOAT4 col;
         };
 
-        auto drawParticleBatch = [&](const std::vector<WeatherVert>& verts, ID3D11ShaderResourceView* texSRV) {
+        auto drawParticleBatch = [&](const std::vector<WeatherVert>& verts, ID3D11ShaderResourceView* texSRV, bool isVolume3D) {
             if (verts.empty()) return;
             UINT needBytes = static_cast<UINT>(verts.size() * sizeof(WeatherVert));
             if (!vb_ || vbCapBytes_ < needBytes) {
@@ -96,61 +124,72 @@ public:
                 vbd.Usage = D3D11_USAGE_DYNAMIC;
                 vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
                 vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-                g_pd3dDevice->CreateBuffer(&vbd, nullptr, &vb_);
+                if (FAILED(g_pd3dDevice->CreateBuffer(&vbd, nullptr, &vb_))) { vbCapBytes_ = 0; return; }
             }
-            if (!vb_) return;
-
             D3D11_MAPPED_SUBRESOURCE mv = {};
-            if (SUCCEEDED(g_pd3dDeviceContext->Map(vb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv))) {
-                std::memcpy(mv.pData, verts.data(), needBytes);
-                g_pd3dDeviceContext->Unmap(vb_, 0);
-            }
-            struct ParticleCB { DirectX::XMMATRIX vp; DirectX::XMFLOAT4 flags; };
+            if (FAILED(g_pd3dDeviceContext->Map(vb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv))) return;
+            std::memcpy(mv.pData, verts.data(), needBytes);
+            g_pd3dDeviceContext->Unmap(vb_, 0);
+
+            struct ParticleCB {
+                DirectX::XMMATRIX vp;
+                float flags[4]; // x = hasTex
+            };
             D3D11_MAPPED_SUBRESOURCE mc = {};
             if (SUCCEEDED(g_pd3dDeviceContext->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mc))) {
                 auto* c = reinterpret_cast<ParticleCB*>(mc.pData);
                 c->vp = vpTransposed;
-                c->flags = { texSRV ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+                c->flags[0] = texSRV ? 1.0f : 0.0f;
+                c->flags[1] = c->flags[2] = c->flags[3] = 0.0f;
                 g_pd3dDeviceContext->Unmap(cb_, 0);
             }
 
-            UINT stride = sizeof(WeatherVert), off = 0;
+            UINT stride = sizeof(WeatherVert), offset = 0;
             g_pd3dDeviceContext->IASetInputLayout(layout_);
             g_pd3dDeviceContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            g_pd3dDeviceContext->IASetVertexBuffers(0, 1, &vb_, &stride, &off);
+            g_pd3dDeviceContext->IASetVertexBuffers(0, 1, &vb_, &stride, &offset);
             g_pd3dDeviceContext->VSSetShader(vs_, nullptr, 0);
-            g_pd3dDeviceContext->PSSetShader(psParticle_, nullptr, 0);
+            g_pd3dDeviceContext->PSSetShader((isVolume3D && texSRV) ? psRain3D_ : psParticle2D_, nullptr, 0);
             g_pd3dDeviceContext->VSSetConstantBuffers(0, 1, &cb_);
             g_pd3dDeviceContext->PSSetConstantBuffers(0, 1, &cb_);
-            g_pd3dDeviceContext->PSSetSamplers(0, 1, &sampWrap_);
-            g_pd3dDeviceContext->PSSetShaderResources(0, 1, &texSRV);
+            ID3D11SamplerState* samp = (isVolume3D && texSRV) ? sampRain3D_ : sampWrap_;
+            g_pd3dDeviceContext->PSSetSamplers(0, 1, &samp);
+            ID3D11ShaderResourceView* srvs[2] = {
+                isVolume3D ? nullptr : texSRV,
+                isVolume3D ? texSRV : nullptr
+            };
+            g_pd3dDeviceContext->PSSetShaderResources(0, 2, srvs);
             g_pd3dDeviceContext->RSSetState(rs_);
             g_pd3dDeviceContext->OMSetDepthStencilState(dsReadOnly_, 0);
             float bf[4] = { 0, 0, 0, 0 };
             g_pd3dDeviceContext->OMSetBlendState(blendAlpha_, bf, 0xFFFFFFFF);
             g_pd3dDeviceContext->Draw(static_cast<UINT>(verts.size()), 0);
-            ID3D11ShaderResourceView* nullSRV = nullptr;
-            g_pd3dDeviceContext->PSSetShaderResources(0, 1, &nullSRV);
+            ID3D11ShaderResourceView* nullSRVs[2] = {};
+            g_pd3dDeviceContext->PSSetShaderResources(0, 2, nullSRVs);
+            g_pd3dDeviceContext->OMSetBlendState(nullptr, bf, 0xFFFFFFFF);
         };
 
         auto emitQuad = [](std::vector<WeatherVert>& verts, const DirectX::XMFLOAT3& c,
-                           const DirectX::XMFLOAT3& rVec, const DirectX::XMFLOAT3& uVec,
-                           const DirectX::XMFLOAT4& col) {
-            DirectX::XMFLOAT3 p0 = { c.x - rVec.x - uVec.x, c.y - rVec.y - uVec.y, c.z - rVec.z - uVec.z };
-            DirectX::XMFLOAT3 p1 = { c.x + rVec.x - uVec.x, c.y + rVec.y - uVec.y, c.z + rVec.z - uVec.z };
-            DirectX::XMFLOAT3 p2 = { c.x + rVec.x + uVec.x, c.y + rVec.y + uVec.y, c.z + rVec.z + uVec.z };
-            DirectX::XMFLOAT3 p3 = { c.x - rVec.x + uVec.x, c.y - rVec.y + uVec.y, c.z - rVec.z + uVec.z };
-            verts.push_back({ p0, { 0, 1 }, col });
-            verts.push_back({ p1, { 1, 1 }, col });
-            verts.push_back({ p2, { 1, 0 }, col });
-            verts.push_back({ p0, { 0, 1 }, col });
-            verts.push_back({ p2, { 1, 0 }, col });
-            verts.push_back({ p3, { 0, 0 }, col });
+                           const DirectX::XMFLOAT3& rightVec, const DirectX::XMFLOAT3& upVec,
+                           float wCoord, const DirectX::XMFLOAT4& col) {
+            DirectX::XMFLOAT3 p0 = { c.x - rightVec.x - upVec.x, c.y - rightVec.y - upVec.y, c.z - rightVec.z - upVec.z };
+            DirectX::XMFLOAT3 p1 = { c.x + rightVec.x - upVec.x, c.y + rightVec.y - upVec.y, c.z + rightVec.z - upVec.z };
+            DirectX::XMFLOAT3 p2 = { c.x + rightVec.x + upVec.x, c.y + rightVec.y + upVec.y, c.z + rightVec.z + upVec.z };
+            DirectX::XMFLOAT3 p3 = { c.x - rightVec.x + upVec.x, c.y - rightVec.y + upVec.y, c.z - rightVec.z + upVec.z };
+            verts.push_back({ p0, { 0, 1, wCoord }, col });
+            verts.push_back({ p1, { 1, 1, wCoord }, col });
+            verts.push_back({ p2, { 1, 0, wCoord }, col });
+            verts.push_back({ p0, { 0, 1, wCoord }, col });
+            verts.push_back({ p2, { 1, 0, wCoord }, col });
+            verts.push_back({ p3, { 0, 0, wCoord }, col });
         };
 
-        // 1. Retail Rain (8x8x8m world boxes, FadeStart=10m..FadeEnd=15m, DropSize 0.5 x 0.2..0.5, RainMaxAlpha=0.20)
+        // 1. Retail 3D Volumetric Rain (2_VSHADER_WEATHER_RAIN + 94_PSHADER_WEATHER_RAIN)
         if (hasRain) {
-            ID3D11ShaderResourceView* rainSRV = assets ? assets->GetOrCreateStandaloneTextureSRV("WEATHER_RAIN_PC") : nullptr;
+            ID3D11ShaderResourceView* rainVolSRV = assets ? assets->GetOrCreateVolumeTextureSRV("WEATHER_RAIN_PC") : nullptr;
+            ID3D11ShaderResourceView* rainSRV = rainVolSRV;
+            bool isVol3D = (rainVolSRV != nullptr);
+            if (!rainSRV && assets) rainSRV = assets->GetOrCreateStandaloneTextureSRV("WEATHER_RAIN_PC");
             if (!rainSRV && assets) rainSRV = assets->GetOrCreateStandaloneTextureSRV("WEATHER_RAIN");
 
             const float boxSpan = 8.0f;
@@ -158,9 +197,8 @@ public:
             const float fadeEnd = 15.0f;
             const float maxAlpha = 0.20f;
             const float str = std::clamp(env.rainStrength, 0.0f, 1.0f);
-            const int perBox = (std::max)(1, static_cast<int>(str * 80.0f));
-            // Thin screen-aligned rain streaks matching 2_VSHADER_WEATHER_RAIN + 94_PSHADER_WEATHER_RAIN
-            const float halfW = 0.032f;
+            const int perBox = (std::max)(1, static_cast<int>(str * 96.0f));
+            const float halfW = isVol3D ? 0.25f : 0.032f; // Retail RainDropSize.X = 0.5m (radius 0.25) when using 3D rain volume
             const float halfH = 0.35f + 0.45f * str;
 
             int bx0 = static_cast<int>(std::floor(camPos.x / boxSpan));
@@ -190,19 +228,32 @@ public:
                     ly -= boxSpan * 0.5f;
 
                     DirectX::XMFLOAT3 p = { cx + lx, cy + ly, cz + lz };
-                    float dist = std::sqrt((p.x - camPos.x) * (p.x - camPos.x) + (p.y - camPos.y) * (p.y - camPos.y) + (p.z - camPos.z) * (p.z - camPos.z));
-                    if (dist >= fadeEnd || dist < 0.6f) continue;
+                    float vx = camPos.x - p.x;
+                    float vy = camPos.y - p.y;
+                    float vz = camPos.z - p.z;
+                    float distSq = vx * vx + vy * vy + vz * vz;
+                    if (distSq >= fadeEnd * fadeEnd || distSq < 0.36f) continue;
+                    if (!nearMasks.empty() && isMasked(p)) continue;
+
+                    float dist = std::sqrt(distSq);
                     float fade = 1.0f - std::clamp((dist - fadeStart) / (fadeEnd - fadeStart), 0.0f, 1.0f);
-                    DirectX::XMFLOAT4 col = { 0.85f, 0.88f, 0.92f, maxAlpha * fade };
+
+                    // Exact 2_VSHADER_WEATHER_RAIN.txt lines 56-71 volume depth selector:
+                    // w = |vel| * (dot(viewDir, horizViewDir)^2) * RainVolumeDepthSelectMultiplier (0.6)
+                    float horizLen = std::sqrt(vx * vx + vz * vz);
+                    float horizDot = (dist > 1e-4f) ? (horizLen / dist) : 1.0f;
+                    float wCoord = std::clamp(kRainSpd[bkt] * horizDot * horizDot * 0.6f, 0.0f, 1.0f);
+
+                    DirectX::XMFLOAT4 col = { 0.88f, 0.91f, 0.95f, maxAlpha * fade };
                     DirectX::XMFLOAT3 rv = { camRight.x * halfW, camRight.y * halfW, camRight.z * halfW };
                     DirectX::XMFLOAT3 uv = { 0.0f, halfH, 0.0f };
-                    emitQuad(verts, p, rv, uv, col);
+                    emitQuad(verts, p, rv, uv, wCoord, col);
                 }
             }
-            drawParticleBatch(verts, rainSRV);
+            drawParticleBatch(verts, rainSRV, isVol3D);
         }
 
-        // 2. Retail Snow (8x8x8m world boxes, FadeStart=0..FadeEnd=35m, SnowMaxAlpha=0.50, WEATHER_SNOW)
+        // 2. Retail Snow (8x8x8m world boxes, FadeStart=0..FadeEnd=35m, SnowMaxAlpha=0.50, WEATHER_SNOW + WeatherMasks)
         if (hasSnow) {
             ID3D11ShaderResourceView* snowSRV = assets ? assets->GetOrCreateStandaloneTextureSRV("WEATHER_SNOW") : nullptr;
 
@@ -237,24 +288,29 @@ public:
                     ly -= boxSpan * 0.5f;
 
                     DirectX::XMFLOAT3 p = { cx + lx, cy + ly, cz + lz };
-                    float dist = std::sqrt((p.x - camPos.x) * (p.x - camPos.x) + (p.y - camPos.y) * (p.y - camPos.y) + (p.z - camPos.z) * (p.z - camPos.z));
-                    if (dist >= fadeEnd || dist < 0.8f) continue;
+                    float distSq = (p.x - camPos.x) * (p.x - camPos.x) + (p.y - camPos.y) * (p.y - camPos.y) + (p.z - camPos.z) * (p.z - camPos.z);
+                    if (distSq >= fadeEnd * fadeEnd || distSq < 0.64f) continue;
+                    if (!nearMasks.empty() && isMasked(p)) continue;
+                    float dist = std::sqrt(distSq);
                     float fade = 1.0f - std::clamp(dist / fadeEnd, 0.0f, 1.0f);
                     float sz = 0.045f + 0.025f * hash01(i * 997u + 5u);
                     DirectX::XMFLOAT4 col = { 0.96f, 0.97f, 1.0f, maxAlpha * fade };
                     DirectX::XMFLOAT3 rv = { camRight.x * sz, camRight.y * sz, camRight.z * sz };
                     DirectX::XMFLOAT3 uv = { camUp.x * sz, camUp.y * sz, camUp.z * sz };
-                    emitQuad(verts, p, rv, uv, col);
+                    emitQuad(verts, p, rv, uv, 0.0f, col);
                 }
             }
-            drawParticleBatch(verts, snowSRV);
+            drawParticleBatch(verts, snowSRV, false);
         }
 
-        // 3. Exact Retail Mist (1_VSHADER_MIST + 96_PSHADER_MIST):
-        //    Projects fullscreen quad through InvView into 3D world space at 4 scales (5, 7, 8, 9 * 0.1),
-        //    then hierarchically lerps all 4 layers using the BLUE (.b / .z) channel for both blend & alpha!
+        // 3. Exact Retail 3D Volumetric Mist (1_VSHADER_MIST + 96_PSHADER_MIST):
+        //    Samples true 3D ID3D11Texture3D MIST_ALPHA_PC at 4 depth-projected layers (5, 7, 8, 9 * 0.1),
+        //    hierarchically lerping all 4 layers using the BLUE (.b / .z) channel!
         if (hasMist) {
-            ID3D11ShaderResourceView* mistSRV = assets ? assets->GetOrCreateStandaloneTextureSRV("MIST_ALPHA_PC") : nullptr;
+            ID3D11ShaderResourceView* mistVolSRV = assets ? assets->GetOrCreateVolumeTextureSRV("MIST_ALPHA_PC") : nullptr;
+            bool isVol3D = (mistVolSRV != nullptr);
+            ID3D11ShaderResourceView* mistSRV = mistVolSRV;
+            if (!mistSRV && assets) mistSRV = assets->GetOrCreateStandaloneTextureSRV("MIST_ALPHA_PC");
             if (!mistSRV && assets) mistSRV = assets->GetOrCreateStandaloneTextureSRV("MIST_ALPHA");
 
             struct MistCB {
@@ -279,18 +335,22 @@ public:
             g_pd3dDeviceContext->IASetInputLayout(nullptr);
             g_pd3dDeviceContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             g_pd3dDeviceContext->VSSetShader(vsMist_, nullptr, 0);
-            g_pd3dDeviceContext->PSSetShader(psMist_, nullptr, 0);
+            g_pd3dDeviceContext->PSSetShader(isVol3D ? psMist3D_ : psMist2D_, nullptr, 0);
             g_pd3dDeviceContext->VSSetConstantBuffers(0, 1, &mistCB_);
             g_pd3dDeviceContext->PSSetConstantBuffers(0, 1, &mistCB_);
             g_pd3dDeviceContext->PSSetSamplers(0, 1, &sampMirror_);
-            g_pd3dDeviceContext->PSSetShaderResources(0, 1, &mistSRV);
+            ID3D11ShaderResourceView* mistSrvs[2] = {
+                isVol3D ? mistSRV : nullptr,
+                isVol3D ? nullptr : mistSRV
+            };
+            g_pd3dDeviceContext->PSSetShaderResources(0, 2, mistSrvs);
             g_pd3dDeviceContext->RSSetState(rs_);
             g_pd3dDeviceContext->OMSetDepthStencilState(dsOff_, 0);
             float bf[4] = { 0, 0, 0, 0 };
             g_pd3dDeviceContext->OMSetBlendState(blendAlpha_, bf, 0xFFFFFFFF);
             g_pd3dDeviceContext->Draw(3, 0);
-            ID3D11ShaderResourceView* nullSRV = nullptr;
-            g_pd3dDeviceContext->PSSetShaderResources(0, 1, &nullSRV);
+            ID3D11ShaderResourceView* nullMistSrvs[2] = {};
+            g_pd3dDeviceContext->PSSetShaderResources(0, 2, nullMistSrvs);
             g_pd3dDeviceContext->OMSetBlendState(nullptr, bf, 0xFFFFFFFF);
         }
     }
@@ -302,29 +362,37 @@ private:
 
         static const char* kParticleHLSL = R"(
             cbuffer ParticleCB : register(b0) { matrix ViewProj; float4 Flags; };
-            Texture2D ParticleTex : register(t0);
-            SamplerState LinearWrap : register(s0);
-            struct VSIn { float3 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };
-            struct PSIn { float4 svPos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };
+            Texture2D ParticleTex2D : register(t0);
+            Texture3D RainVolTex3D  : register(t1);
+            SamplerState LinearSamp : register(s0);
+            struct VSIn { float3 pos : POSITION; float3 uvw : TEXCOORD0; float4 col : COLOR0; };
+            struct PSIn { float4 svPos : SV_POSITION; float3 uvw : TEXCOORD0; float4 col : COLOR0; };
             PSIn VSMain(VSIn i) {
                 PSIn o;
                 o.svPos = mul(float4(i.pos, 1.0f), ViewProj);
-                o.uv = i.uv;
+                o.uvw = i.uvw;
                 o.col = i.col;
                 return o;
             }
-            float4 PSMain(PSIn i) : SV_TARGET {
+            float4 PS2D(PSIn i) : SV_TARGET {
                 if (Flags.x > 0.5f) {
-                    float4 t = ParticleTex.Sample(LinearWrap, i.uv);
-                    // Handle both RGBA alpha-channel textures (WEATHER_SNOW) and DXT1 grayscale streaks (WEATHER_RAIN_PC)
+                    float4 t = ParticleTex2D.Sample(LinearSamp, i.uvw.xy);
                     float texAlpha = (t.a < 0.98f) ? t.a : max(t.r, max(t.g, t.b));
                     float a = texAlpha * i.col.a;
                     clip(a - 0.004f);
                     return float4(t.rgb * i.col.rgb, a);
                 }
-                float2 d = i.uv * 2.0f - 1.0f;
+                float2 d = i.uvw.xy * 2.0f - 1.0f;
                 float soft = saturate(1.0f - dot(d, d));
                 return float4(i.col.rgb, i.col.a * soft * soft);
+            }
+            // Exact 94_PSHADER_WEATHER_RAIN sampling true 3D WEATHER_RAIN_PC volume
+            float4 PSRain3D(PSIn i) : SV_TARGET {
+                float4 t = RainVolTex3D.Sample(LinearSamp, i.uvw);
+                float texAlpha = (t.a < 0.98f) ? t.a : max(t.r, max(t.g, t.b));
+                float a = texAlpha * i.col.a;
+                clip(a - 0.004f);
+                return float4(t.rgb * i.col.rgb, a);
             }
         )";
 
@@ -334,7 +402,8 @@ private:
                 float4 MistColor; // rgb = MistEffectColour, a = MistMaxAlpha * 0.40
                 float4 Scroll;    // xyz = wind scroll, w = hasTex
             };
-            Texture2D MistTex : register(t0);
+            Texture3D MistVolTex : register(t0);
+            Texture2D MistTex2D  : register(t1);
             SamplerState MirrorSamp : register(s0);
             struct VSOut {
                 float4 pos : SV_POSITION;
@@ -347,28 +416,35 @@ private:
                 o.pos = float4(o.ndc, 0.0f, 1.0f);
                 return o;
             }
-            float4 SampleMistLayer(float2 ndc, float3 span) {
-                // Exact 1_VSHADER_MIST: project (ndc.x*span.x, ndc.y*span.y, span.z) through InvView into world space * 0.1
-                // Scroll strictly horizontally (u along horizontal view/world axis, v along world Y with zero vertical drift).
+            // Exact 1_VSHADER_MIST projection into 3D world space * MistTextureSpan(0.1)
+            float3 ComputeMistUVW(float2 ndc, float3 span) {
                 float4 viewPt = float4(ndc.x * span.x, ndc.y * span.y, 1.0f + span.z * 8.0f, 1.0f);
                 float3 wp = mul(viewPt, InvView).xyz;
-                float2 camRightXZ = float2(InvView._m00, InvView._m02);
-                float rLen = length(camRightXZ);
-                camRightXZ = (rLen > 1e-4f) ? (camRightXZ / rLen) : float2(1.0f, 0.0f);
-                float horiz = dot(wp.xz, camRightXZ) + Scroll.x * (1.0f + span.z * 0.75f) + span.z * 11.0f;
-                float vert  = wp.y + span.z * 3.0f;
-                float2 uv = float2(horiz, vert) * 0.1f;
-                return MistTex.Sample(MirrorSamp, uv);
+                // Fable Z-up volume coords (X, Z_fable->Y_dx, Y_fable->Z_dx) + wind drift * 0.1
+                return float3(wp.x + Scroll.x, wp.z + Scroll.z, wp.y + span.z * 3.0f) * 0.1f;
             }
-            float4 PSMist(VSOut i) : SV_TARGET {
-                // Exact 96_PSHADER_MIST: 4-layer hierarchical lerp driven by BLUE (.z / .b) channel!
-                if (Scroll.w < 0.5f) {
-                    return float4(MistColor.rgb, MistColor.a * 0.35f);
-                }
-                float4 t0 = SampleMistLayer(i.ndc, float3(5.0f, 5.0f, 0.0f));
-                float4 t1 = SampleMistLayer(i.ndc, float3(7.0f, 7.0f, 0.1f));
-                float4 t2 = SampleMistLayer(i.ndc, float3(8.0f, 8.0f, 0.2f));
-                float4 t3 = SampleMistLayer(i.ndc, float3(9.0f, 9.0f, 0.3f));
+            float4 PSMist3D(VSOut i) : SV_TARGET {
+                if (Scroll.w < 0.5f) return float4(MistColor.rgb, MistColor.a * 0.35f);
+                float4 t0 = MistVolTex.Sample(MirrorSamp, ComputeMistUVW(i.ndc, float3(5.0f, 5.0f, 0.0f)));
+                float4 t1 = MistVolTex.Sample(MirrorSamp, ComputeMistUVW(i.ndc, float3(7.0f, 7.0f, 0.1f)));
+                float4 t2 = MistVolTex.Sample(MirrorSamp, ComputeMistUVW(i.ndc, float3(8.0f, 8.0f, 0.2f)));
+                float4 t3 = MistVolTex.Sample(MirrorSamp, ComputeMistUVW(i.ndc, float3(9.0f, 9.0f, 0.3f)));
+                // Exact 96_PSHADER_MIST hierarchical lerp driven by .b (.z)
+                float4 r0 = lerp(t1, t0, saturate(t0.b));
+                r0 = lerp(t2, r0, saturate(r0.b));
+                r0 = lerp(t3, r0, saturate(r0.b));
+                return float4(MistColor.rgb * r0.rgb, saturate(MistColor.a * r0.b));
+            }
+            float4 SampleMist2D(float2 ndc, float3 span) {
+                float3 uvw = ComputeMistUVW(ndc, span);
+                return MistTex2D.Sample(MirrorSamp, float2(uvw.x + uvw.y * 0.35f, uvw.z));
+            }
+            float4 PSMist2D(VSOut i) : SV_TARGET {
+                if (Scroll.w < 0.5f) return float4(MistColor.rgb, MistColor.a * 0.35f);
+                float4 t0 = SampleMist2D(i.ndc, float3(5.0f, 5.0f, 0.0f));
+                float4 t1 = SampleMist2D(i.ndc, float3(7.0f, 7.0f, 0.1f));
+                float4 t2 = SampleMist2D(i.ndc, float3(8.0f, 8.0f, 0.2f));
+                float4 t3 = SampleMist2D(i.ndc, float3(9.0f, 9.0f, 0.3f));
                 float4 r0 = lerp(t1, t0, saturate(t0.b));
                 r0 = lerp(t2, r0, saturate(r0.b));
                 r0 = lerp(t3, r0, saturate(r0.b));
@@ -383,26 +459,33 @@ private:
             return SUCCEEDED(hr);
         };
 
-        ID3DBlob* bVS = nullptr, *bPS = nullptr, *bMVS = nullptr, *bMPS = nullptr;
+        ID3DBlob* bVS = nullptr, *bPS2D = nullptr, *bPS3D = nullptr;
+        ID3DBlob* bMVS = nullptr, *bMPS3D = nullptr, *bMPS2D = nullptr;
         if (!compile(kParticleHLSL, "VSMain", "vs_4_0", &bVS) ||
-            !compile(kParticleHLSL, "PSMain", "ps_4_0", &bPS) ||
+            !compile(kParticleHLSL, "PS2D", "ps_4_0", &bPS2D) ||
+            !compile(kParticleHLSL, "PSRain3D", "ps_4_0", &bPS3D) ||
             !compile(kMistHLSL, "VSMist", "vs_4_0", &bMVS) ||
-            !compile(kMistHLSL, "PSMist", "ps_4_0", &bMPS)) {
-            if (bVS) bVS->Release(); if (bPS) bPS->Release(); if (bMVS) bMVS->Release(); if (bMPS) bMPS->Release();
+            !compile(kMistHLSL, "PSMist3D", "ps_4_0", &bMPS3D) ||
+            !compile(kMistHLSL, "PSMist2D", "ps_4_0", &bMPS2D)) {
+            if (bVS) bVS->Release(); if (bPS2D) bPS2D->Release(); if (bPS3D) bPS3D->Release();
+            if (bMVS) bMVS->Release(); if (bMPS3D) bMPS3D->Release(); if (bMPS2D) bMPS2D->Release();
             return false;
         }
         g_pd3dDevice->CreateVertexShader(bVS->GetBufferPointer(), bVS->GetBufferSize(), nullptr, &vs_);
-        g_pd3dDevice->CreatePixelShader(bPS->GetBufferPointer(), bPS->GetBufferSize(), nullptr, &psParticle_);
+        g_pd3dDevice->CreatePixelShader(bPS2D->GetBufferPointer(), bPS2D->GetBufferSize(), nullptr, &psParticle2D_);
+        g_pd3dDevice->CreatePixelShader(bPS3D->GetBufferPointer(), bPS3D->GetBufferSize(), nullptr, &psRain3D_);
         g_pd3dDevice->CreateVertexShader(bMVS->GetBufferPointer(), bMVS->GetBufferSize(), nullptr, &vsMist_);
-        g_pd3dDevice->CreatePixelShader(bMPS->GetBufferPointer(), bMPS->GetBufferSize(), nullptr, &psMist_);
+        g_pd3dDevice->CreatePixelShader(bMPS3D->GetBufferPointer(), bMPS3D->GetBufferSize(), nullptr, &psMist3D_);
+        g_pd3dDevice->CreatePixelShader(bMPS2D->GetBufferPointer(), bMPS2D->GetBufferSize(), nullptr, &psMist2D_);
 
         D3D11_INPUT_ELEMENT_DESC il[3] = {
-            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
-            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
-            { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0 }
+            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            { "TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0 }
         };
         g_pd3dDevice->CreateInputLayout(il, 3, bVS->GetBufferPointer(), bVS->GetBufferSize(), &layout_);
-        bVS->Release(); bPS->Release(); bMVS->Release(); bMPS->Release();
+        bVS->Release(); bPS2D->Release(); bPS3D->Release();
+        bMVS->Release(); bMPS3D->Release(); bMPS2D->Release();
 
         D3D11_BUFFER_DESC cbd = {};
         cbd.ByteWidth = sizeof(DirectX::XMMATRIX) + 16;
@@ -418,6 +501,14 @@ private:
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
         g_pd3dDevice->CreateSamplerState(&sd, &sampWrap_);
+
+        // Retail rain volume sampler: WRAP on U/V, CLAMP on W (engine_weather_renderer.cpp:861-863)
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        g_pd3dDevice->CreateSamplerState(&sd, &sampRain3D_);
+
+        // Retail mist volume sampler: MIRROR on U/V/W (engine_weather_renderer.cpp:881-883)
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_MIRROR;
         g_pd3dDevice->CreateSamplerState(&sd, &sampMirror_);
 
@@ -446,21 +537,24 @@ private:
         bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         g_pd3dDevice->CreateBlendState(&bd, &blendAlpha_);
 
-        initialized_ = (vs_ && psParticle_ && vsMist_ && psMist_ && layout_ && cb_ && mistCB_);
+        initialized_ = (vs_ && psParticle2D_ && psRain3D_ && vsMist_ && psMist3D_ && psMist2D_ && layout_ && cb_ && mistCB_);
         return initialized_;
     }
 
     bool initialized_ = false;
     ID3D11VertexShader* vs_ = nullptr;
-    ID3D11PixelShader* psParticle_ = nullptr;
+    ID3D11PixelShader* psParticle2D_ = nullptr;
+    ID3D11PixelShader* psRain3D_ = nullptr;
     ID3D11VertexShader* vsMist_ = nullptr;
-    ID3D11PixelShader* psMist_ = nullptr;
+    ID3D11PixelShader* psMist3D_ = nullptr;
+    ID3D11PixelShader* psMist2D_ = nullptr;
     ID3D11InputLayout* layout_ = nullptr;
     ID3D11Buffer* cb_ = nullptr;
     ID3D11Buffer* mistCB_ = nullptr;
     ID3D11Buffer* vb_ = nullptr;
     UINT vbCapBytes_ = 0;
     ID3D11SamplerState* sampWrap_ = nullptr;
+    ID3D11SamplerState* sampRain3D_ = nullptr;
     ID3D11SamplerState* sampMirror_ = nullptr;
     ID3D11RasterizerState* rs_ = nullptr;
     ID3D11DepthStencilState* dsReadOnly_ = nullptr;

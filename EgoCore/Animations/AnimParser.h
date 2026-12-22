@@ -102,6 +102,7 @@ public:
         Data.BoneMaskBits.clear();
         Data.AnrtHeaderData.clear();
         Data.AobjHeaderData.clear();
+        const float subHeaderDuration = Data.Duration;
         Data.Duration = 0.0f;
         Data.HasHelper = false;
         UncompressedData.clear();
@@ -139,6 +140,7 @@ public:
         }
 
         ParseChunkBlock(UncompressedData.data(), cursor, UncompressedData.size(), false);
+        if (Data.Duration <= 0.0f && subHeaderDuration > 0.0f) Data.Duration = subHeaderDuration;
         Data.IsParsed = true;
         return true;
     }

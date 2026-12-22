@@ -24,6 +24,13 @@ namespace WorldEditor {
 
 namespace fs = std::filesystem;
 
+struct SkyFlareElement {
+    float radius = 6000.0f;
+    float position = 0.0f;
+    DirectX::XMFLOAT3 color = { 1.0f, 1.0f, 1.0f };
+    std::string texture;
+};
+
 struct SkyDefConfig {
     float sunRadius = 100.0f;
     std::string sunTexture = "GRAPHIC_ATMOSPHERIC_SUN";
@@ -31,6 +38,13 @@ struct SkyDefConfig {
     std::string moonTexture = "GRAPHIC_ATMOSPHERIC_MOON";
     float sunFlareRadius = 32000.0f;
     std::string sunFlareTexture = "GRAPHIC_ATMOSPHERIC_SUN_FLARE";
+    std::string starTexture = "GRAPHIC_ATMOSPHERIC_STAR";
+    float starSize = 22.0f;
+    float twinkleInterval = 10.0f;
+    float twinkleSpeed = 2.0f;
+    float twinkleMin = 0.25f;
+    float twinkleMax = 1.0f;
+    std::vector<SkyFlareElement> flareElements;
 };
 
 struct EnvTimeKeyframe {
@@ -166,6 +180,12 @@ struct EvaluatedEnvironment {
     float moonLitBlend = 0.0f;
     bool moonLit = false;
 
+    // Retail Fable light attenuator & region spotlight shadow mode state
+    float timeOfDay = 12.0f; // 0..24 hours (used by CTCLight DaylightAttenuator)
+    float sunlightAttenuatorAngleFadeStart = 0.0f;
+    float sunlightAttenuatorAngleFadeEnd = 1.0f;
+    bool spotlightShadowMode = false; // CRegionDef::EnableSpotlightShadowMode (interiors without sun shadows)
+
     std::string skyTex0 = "GRAPHIC_ATMOSPHERIC_SKY_MIDDAY";
     std::string skyTex1;
     float skyTex1Blend = 0.0f;
@@ -182,11 +202,21 @@ struct EvaluatedEnvironment {
     float sunRadius = 100.0f;
     std::string moonTex = "GRAPHIC_ATMOSPHERIC_MOON";
     float moonRadius = 300.0f;
+    std::string sunFlareTex = "GRAPHIC_ATMOSPHERIC_SUN_FLARE";
+    float sunFlareRadius = 32000.0f;
+    std::string starTex = "GRAPHIC_ATMOSPHERIC_STAR";
+    float starSize = 22.0f;
+    float twinkleInterval = 10.0f;
+    float twinkleSpeed = 2.0f;
+    float twinkleMin = 0.25f;
+    float twinkleMax = 1.0f;
+    std::vector<SkyFlareElement> flareElements;
     std::string waterBumpTex = "WATER_BUMP_PC";
     std::string waterBumpBigTex = "WATER_BUMP_BIG";
     std::string waterBumpSmallTex = "WATER_BUMP_SMALL";
     std::string waterEdgeAlphaTex = "WATER_EDGE_ALPHA";
     std::string waterSurfTex = "WATER_SURF";
+    std::string waterEnvMapOverlayTex;
     std::string iceTex = "ICE_TEXTURE";
     std::string iceBumpTex = "ICE_BUMP_PC";
 
@@ -236,12 +266,15 @@ public:
     int glowBloomRow = 20;
 
     float diffuseClampAngle = 0.16f;
+    float sunlightAttenuatorAngleFadeStart = 0.0f;
+    float sunlightAttenuatorAngleFadeEnd = 1.0f;
 
     std::string waterBumpMapPC = "WATER_BUMP_PC";
     std::string waterBumpBig = "WATER_BUMP_BIG";
     std::string waterBumpSmall = "WATER_BUMP_SMALL";
     std::string waterEdgeAlpha = "WATER_EDGE_ALPHA";
     std::string waterSurf = "WATER_SURF";
+    std::string waterEnvMapOverlay;
     std::string iceTexture = "ICE_TEXTURE";
     std::string iceBumpMapPC = "ICE_BUMP_PC";
     float seaRadius = 10000.0f;
@@ -262,6 +295,7 @@ public:
     std::string lutPath;
     std::string envHeaderBlockRaw; // Verbatim #definition ENVIRONMENT ... #end_definition preserved on save
     std::map<std::string, std::string> regionEnvThemes;
+    std::map<std::string, bool> regionSpotlightShadowModes;
     std::vector<std::string> allRegionDefs;
     std::vector<std::string> knownSkyTextures;
     std::vector<std::string> knownCloudTextures;
@@ -765,6 +799,17 @@ public:
         return -1;
     }
 
+    int FindLightningThemeIndex() const {
+        int exact = FindThemeIndex("ENVIRONMENT_LIGHTNING");
+        if (exact >= 0) return exact;
+        for (size_t i = 0; i < themes.size(); ++i) {
+            std::string up = themes[i].name;
+            std::transform(up.begin(), up.end(), up.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (up.find("LIGHTNING") != std::string::npos) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
     int FindThemeIndex(const std::string& name) const {
         int idx = FindThemeIndexExact(name);
         if (idx >= 0) return idx;
@@ -786,6 +831,14 @@ public:
         return themes.empty() ? -1 : 0;
     }
 
+    bool GetSpotlightShadowModeForRegionDef(const std::string& regionDefName) const {
+        if (regionDefName.empty()) return false;
+        std::string key = regionDefName;
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        auto it = regionSpotlightShadowModes.find(key);
+        return (it != regionSpotlightShadowModes.end()) ? it->second : false;
+    }
+
     // Exact column + row lookup matching CEnvironmentTheme::BuildFromSource(..., day_set.ColourLookupColumn + n)
     DirectX::XMFLOAT3 SamplePixel(int col, int row, DirectX::XMFLOAT3 fallback) const {
         if (!lutLoaded || lutWidth_ <= 0 || lutHeight_ <= 0) return fallback;
@@ -803,16 +856,29 @@ public:
         EvaluatedEnvironment out;
         float tod = std::fmod(timeOfDay, 24.0f);
         if (tod < 0.0f) tod += 24.0f;
+        out.timeOfDay = tod;
+        out.sunlightAttenuatorAngleFadeStart = sunlightAttenuatorAngleFadeStart;
+        out.sunlightAttenuatorAngleFadeEnd = sunlightAttenuatorAngleFadeEnd;
 
         out.sunTex = skyDef.sunTexture;
         out.sunRadius = skyDef.sunRadius;
         out.moonTex = skyDef.moonTexture;
         out.moonRadius = skyDef.moonRadius;
+        out.sunFlareTex = skyDef.sunFlareTexture;
+        out.sunFlareRadius = skyDef.sunFlareRadius;
+        out.starTex = skyDef.starTexture;
+        out.starSize = skyDef.starSize;
+        out.twinkleInterval = skyDef.twinkleInterval;
+        out.twinkleSpeed = skyDef.twinkleSpeed;
+        out.twinkleMin = skyDef.twinkleMin;
+        out.twinkleMax = skyDef.twinkleMax;
+        out.flareElements = skyDef.flareElements;
         out.waterBumpTex = waterBumpMapPC;
         out.waterBumpBigTex = waterBumpBig;
         out.waterBumpSmallTex = waterBumpSmall;
         out.waterEdgeAlphaTex = waterEdgeAlpha;
         out.waterSurfTex = waterSurf;
+        out.waterEnvMapOverlayTex = waterEnvMapOverlay;
         out.iceTex = iceTexture;
         out.iceBumpTex = iceBumpMapPC;
         out.seaRadius = seaRadius;
@@ -840,23 +906,33 @@ public:
             size_t idx1 = 0;
 
             if (kfs.size() > 1) {
-                bool found = false;
-                for (size_t i = 0; i + 1 < kfs.size(); ++i) {
-                    if (tod >= kfs[i].timeOfDay && tod <= kfs[i + 1].timeOfDay) {
-                        idx0 = i;
-                        idx1 = i + 1;
-                        float span = (std::max)(0.001f, kfs[idx1].timeOfDay - kfs[idx0].timeOfDay);
-                        blend = std::clamp((tod - kfs[idx0].timeOfDay) / span, 0.0f, 1.0f);
-                        found = true;
+                // Guard static themes where every keyframe shares the same TimeOfDay (e.g. 0 on cutscene/cave themes)
+                bool hasDistinctTimes = false;
+                for (size_t i = 1; i < kfs.size(); ++i) {
+                    if (std::fabs(kfs[i].timeOfDay - kfs[0].timeOfDay) > 0.001f) {
+                        hasDistinctTimes = true;
                         break;
                     }
                 }
-                if (!found) {
-                    idx0 = kfs.size() - 1;
-                    idx1 = 0;
-                    float span = (24.0f - kfs[idx0].timeOfDay) + kfs[idx1].timeOfDay;
-                    float dist = (tod >= kfs[idx0].timeOfDay) ? (tod - kfs[idx0].timeOfDay) : ((24.0f - kfs[idx0].timeOfDay) + tod);
-                    blend = (span > 0.001f) ? std::clamp(dist / span, 0.0f, 1.0f) : 0.0f;
+                if (hasDistinctTimes) {
+                    bool found = false;
+                    for (size_t i = 0; i + 1 < kfs.size(); ++i) {
+                        if (tod >= kfs[i].timeOfDay && tod <= kfs[i + 1].timeOfDay) {
+                            idx0 = i;
+                            idx1 = i + 1;
+                            float span = kfs[idx1].timeOfDay - kfs[idx0].timeOfDay;
+                            blend = (span > 0.001f) ? std::clamp((tod - kfs[idx0].timeOfDay) / span, 0.0f, 1.0f) : 0.0f;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        idx0 = kfs.size() - 1;
+                        idx1 = 0;
+                        float span = (24.0f - kfs[idx0].timeOfDay) + kfs[idx1].timeOfDay;
+                        float dist = (tod >= kfs[idx0].timeOfDay) ? (tod - kfs[idx0].timeOfDay) : ((24.0f - kfs[idx0].timeOfDay) + tod);
+                        blend = (span > 0.001f) ? std::clamp(dist / span, 0.0f, 1.0f) : 0.0f;
+                    }
                 }
             }
 
@@ -1033,6 +1109,7 @@ private:
         std::ifstream f(path);
         if (!f.is_open()) return;
         allRegionDefs.clear();
+        regionSpotlightShadowModes.clear();
         std::string line, curRegion;
         while (std::getline(f, line)) {
             size_t cpos = line.find("//");
@@ -1064,6 +1141,14 @@ private:
                 std::getline(iss, val);
                 val = StripQuotes(val);
                 if (!val.empty()) regionEnvThemes[curRegion] = val;
+            }
+            else if (!curRegion.empty() && tok == "EnableSpotlightShadowMode") {
+                std::string val;
+                std::getline(iss, val);
+                val = StripQuotes(val);
+                std::string up = val;
+                std::transform(up.begin(), up.end(), up.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                regionSpotlightShadowModes[curRegion] = (up == "TRUE" || up == "1");
             }
         }
         std::sort(allRegionDefs.begin(), allRegionDefs.end());
@@ -1099,6 +1184,38 @@ private:
                 else if (tok == "MoonTexture") skyDef.moonTexture = val;
                 else if (tok == "SunFlareRadius") { try { skyDef.sunFlareRadius = std::stof(val); } catch (...) {} }
                 else if (tok == "SunFlareTexture") skyDef.sunFlareTexture = val;
+                else if (tok == "StarTexture") skyDef.starTexture = val;
+                else if (tok == "StarSize") { try { skyDef.starSize = std::stof(val); } catch (...) {} }
+                else if (tok == "TwinkleInterval") { try { skyDef.twinkleInterval = std::stof(val); } catch (...) {} }
+                else if (tok == "TwinkleSpeed") { try { skyDef.twinkleSpeed = std::stof(val); } catch (...) {} }
+                else if (tok == "TwinkleMin") { try { skyDef.twinkleMin = std::stof(val); } catch (...) {} }
+                else if (tok == "TwinkleMax") { try { skyDef.twinkleMax = std::stof(val); } catch (...) {} }
+                else if (tok.rfind("FlareElements[", 0) == 0) {
+                    size_t lb = tok.find('['), rb = tok.find(']');
+                    if (lb != std::string::npos && rb != std::string::npos && rb > lb + 1) {
+                        try {
+                            size_t idx = static_cast<size_t>(std::stoul(tok.substr(lb + 1, rb - lb - 1)));
+                            if (idx < 32) {
+                                if (skyDef.flareElements.size() <= idx) skyDef.flareElements.resize(idx + 1);
+                                auto& fe = skyDef.flareElements[idx];
+                                std::string field = (rb + 2 <= tok.size()) ? tok.substr(rb + 2) : "";
+                                if (field == "Radius") fe.radius = std::stof(val);
+                                else if (field == "Position") fe.position = std::stof(val);
+                                else if (field == "Texture") fe.texture = val;
+                                else if (field == "Colour" || field == "Color") {
+                                    uint32_t hex = 0xFFFFFFFFu;
+                                    if (val.rfind("0x", 0) == 0 || val.rfind("0X", 0) == 0) hex = std::stoul(val, nullptr, 16);
+                                    else hex = std::stoul(val, nullptr, 10);
+                                    fe.color = {
+                                        static_cast<float>((hex >> 16) & 0xFFu) / 255.0f,
+                                        static_cast<float>((hex >> 8)  & 0xFFu) / 255.0f,
+                                        static_cast<float>( hex        & 0xFFu) / 255.0f
+                                    };
+                                }
+                            }
+                        } catch (...) {}
+                    }
+                }
             }
         }
         return true;
@@ -1191,11 +1308,14 @@ private:
                 else if (tok == "GlowThresholdColourLookupRow") { try { glowThresholdRow = std::stoi(val); } catch (...) {} }
                 else if (tok == "GlowBloomColourLookupRow") { try { glowBloomRow = std::stoi(val); } catch (...) {} }
                 else if (tok == "DiffuseClampAngle") { try { diffuseClampAngle = std::stof(val); } catch (...) {} }
+                else if (tok == "SunlightAttenuatorAngleFadeStart") { try { sunlightAttenuatorAngleFadeStart = std::stof(val); } catch (...) {} }
+                else if (tok == "SunlightAttenuatorAngleFadeEnd") { try { sunlightAttenuatorAngleFadeEnd = std::stof(val); } catch (...) {} }
                 else if (tok == "WaterBumpMapPC") waterBumpMapPC = val;
                 else if (tok == "WaterBumpMap") waterBumpBig = val;
                 else if (tok == "WaterBumpMap2") waterBumpSmall = val;
                 else if (tok == "WaterEdgeAlphaMap") waterEdgeAlpha = val;
                 else if (tok == "WaterSurfMap") waterSurf = val;
+                else if (tok == "WaterEnvMapOverlayTexture") waterEnvMapOverlay = val;
                 else if (tok == "IceTexture") iceTexture = val;
                 else if (tok == "IceBumpMapPC") iceBumpMapPC = val;
                 else if (tok == "SeaRadius") { try { seaRadius = std::stof(val); } catch (...) {} }

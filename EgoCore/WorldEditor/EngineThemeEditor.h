@@ -62,6 +62,7 @@ public:
     DirectX::XMFLOAT3 hoverPos = { 0.0f, 0.0f, 0.0f };
     std::string hoveredThemeName;
     bool isPainting = false;
+    bool showOnScreenTooltips = true;
 
     float GetBrushRadius() const {
         return std::pow(2.0f, std::clamp(brushSizeExp, -2.0f, 6.0f));
@@ -307,8 +308,10 @@ public:
                     snprintf(buf, sizeof(buf), "R: %.2f m | %s",
                         rad, hoveredThemeName.empty() ? "(none)" : hoveredThemeName.c_str());
                 }
-                dl->AddText(ImVec2(cScr.x + 11.0f, cScr.y - 16.0f), IM_COL32(12, 12, 16, 230), buf);
-                dl->AddText(ImVec2(cScr.x + 10.0f, cScr.y - 17.0f), ringCol, buf);
+                if (showOnScreenTooltips) {
+                    dl->AddText(ImVec2(cScr.x + 11.0f, cScr.y - 16.0f), IM_COL32(12, 12, 16, 230), buf);
+                    dl->AddText(ImVec2(cScr.x + 10.0f, cScr.y - 17.0f), ringCol, buf);
+                }
             }
         }
     }

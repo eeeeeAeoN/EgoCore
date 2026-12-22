@@ -341,11 +341,11 @@ public:
                 : ImGui::IsMouseDown(ImGuiMouseButton_Left);
 
             auto& th = things[selectedThingIdx];
-            bool ctrlSnapMagnet = io.KeyCtrl;
+            bool ctrlSlow = io.KeyCtrl;
             bool shiftAngleSnap = io.KeyShift;
-            float effGridSnap = (gridSnap > 0.001f) ? gridSnap : (ctrlSnapMagnet ? 0.5f : 0.0f);
-            float effAngleSnap = (angleSnapDeg > 0.1f) ? angleSnapDeg : ((shiftAngleSnap || ctrlSnapMagnet) ? 15.0f : 0.0f);
-            bool effStickGround = autoStickToGround || ctrlSnapMagnet;
+            float effGridSnap = ctrlSlow ? 0.0f : gridSnap;
+            float effAngleSnap = (angleSnapDeg > 0.1f) ? angleSnapDeg : (shiftAngleSnap ? 15.0f : 0.0f);
+            bool effStickGround = autoStickToGround;
 
             if (buttonDown) {
                 if (dragMode_ == EDragMode::TranslateAxis) {
@@ -354,10 +354,12 @@ public:
                     float sy = axisEnd.y - sOrigin.y;
                     float sLen = std::hypot(sx, sy);
                     if (sLen > 4.0f) {
-                        float mx = io.MousePos.x - dragStartMouse_.x;
-                        float my = io.MousePos.y - dragStartMouse_.y;
-                        float projPx = (mx * sx + my * sy) / sLen;
-                        float worldDelta = (projPx / sLen) * gizmoLen;
+                        float dmx = io.MousePos.x - dragLastMouse_.x;
+                        float dmy = io.MousePos.y - dragLastMouse_.y;
+                        float projStep = (dmx * sx + dmy * sy) / sLen;
+                        float speedMul = ctrlSlow ? 0.15f : 1.0f;
+                        dragAccumDelta_ += (projStep / sLen) * gizmoLen * speedMul;
+                        float worldDelta = dragAccumDelta_;
                         if (effGridSnap > 0.001f) {
                             worldDelta = std::round(worldDelta / effGridSnap) * effGridSnap;
                         }
@@ -387,15 +389,23 @@ public:
                             AlignThingToGroundSlope(objs, selectedThingIdx, renderer);
                         }
                     }
+                    dragLastMouse_ = io.MousePos;
                 }
                 else if (dragMode_ == EDragMode::GroundSlide) {
-                    DirectX::XMFLOAT3 ro, rd;
+                    DirectX::XMFLOAT3 ro, rd, pro, prd;
                     screenToRay(io.MousePos, ro, rd);
-                    if (std::fabs(rd.y) > 1e-4f) {
-                        float t = (dragPlaneY_ - ro.y) / rd.y;
-                        if (t > 0.0f && t < 4000.0f) {
-                            float wx = ro.x + rd.x * t;
-                            float wz = ro.z + rd.z * t;
+                    screenToRay(dragLastMouse_, pro, prd);
+                    if (std::fabs(rd.y) > 1e-4f && std::fabs(prd.y) > 1e-4f) {
+                        float tCur = (dragPlaneY_ - ro.y) / rd.y;
+                        float tPrev = (dragPlaneY_ - pro.y) / prd.y;
+                        if (tCur > 0.0f && tCur < 4000.0f && tPrev > 0.0f && tPrev < 4000.0f) {
+                            float speedMul = ctrlSlow ? 0.15f : 1.0f;
+                            float dxW = ((ro.x + rd.x * tCur) - (pro.x + prd.x * tPrev)) * speedMul;
+                            float dzW = ((ro.z + rd.z * tCur) - (pro.z + prd.z * tPrev)) * speedMul;
+                            dragAccumGroundX_ += dxW;
+                            dragAccumGroundZ_ += dzW;
+                            float wx = dragStartPos_.x + dragAccumGroundX_;
+                            float wz = dragStartPos_.z + dragAccumGroundZ_;
                             if (effGridSnap > 0.001f) {
                                 wx = std::round(wx / effGridSnap) * effGridSnap;
                                 wz = std::round(wz / effGridSnap) * effGridSnap;
@@ -404,7 +414,7 @@ public:
                             th.worldPos.z = wz;
                             float gh = 0.0f;
                             if (renderer.SampleTerrainHeight(wx, wz, gh)) {
-                                th.worldPos.y = gh + (ctrlSnapMagnet ? 0.0f : dragGroundOffset_);
+                                th.worldPos.y = gh + dragGroundOffset_;
                             }
                             objs.UpdateSingleThingTransform(selectedThingIdx);
                             if (magnetSnap) {
@@ -422,6 +432,7 @@ public:
                             }
                         }
                     }
+                    dragLastMouse_ = io.MousePos;
                 }
                 else if (dragMode_ == EDragMode::RotateAxis) {
                     float dxPx = io.MousePos.x - dragStartMouse_.x;
@@ -566,7 +577,7 @@ public:
                 const char* modeTxt = (dragMode_ == EDragMode::GroundSlide) ? "GROUND SLIDE" : "MOVING";
                 char tipBuf[160];
                 snprintf(tipBuf, sizeof(tipBuf), "%s%s | (%.2f, %.2f, %.2f)",
-                    modeTxt, io.KeyCtrl ? " [SNAP/MAGNET]" : "",
+                    modeTxt, io.KeyCtrl ? " [SLOW]" : "",
                     th.worldPos.x, th.worldPos.y, th.worldPos.z);
                 dl->AddText(ImVec2(sOrigin.x + 14.0f, sOrigin.y + 12.0f), IM_COL32(255, 235, 120, 255), tipBuf);
             }
@@ -577,6 +588,10 @@ private:
     void BeginDragSnapshot(int idx, const ObjectRenderer::SceneThing& th, const LandscapeRenderer& renderer, ImVec2 mousePos) {
         (void)idx;
         dragStartMouse_ = mousePos;
+        dragLastMouse_ = mousePos;
+        dragAccumDelta_ = 0.0f;
+        dragAccumGroundX_ = 0.0f;
+        dragAccumGroundZ_ = 0.0f;
         dragStartPos_ = th.worldPos;
         dragStartFwd_ = th.fwd;
         dragStartUp_ = th.up;
@@ -597,6 +612,10 @@ private:
     EAxis hoveredAxis_ = EAxis::None;
     float lastRotateRad_ = 0.0f;
     ImVec2 dragStartMouse_ = { 0, 0 };
+    ImVec2 dragLastMouse_ = { 0, 0 };
+    float dragAccumDelta_ = 0.0f;
+    float dragAccumGroundX_ = 0.0f;
+    float dragAccumGroundZ_ = 0.0f;
     DirectX::XMFLOAT3 dragStartPos_ = {};
     DirectX::XMFLOAT3 dragStartFwd_ = {};
     DirectX::XMFLOAT3 dragStartUp_ = {};

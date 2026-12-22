@@ -28,6 +28,7 @@
 #include "EnvironmentSystem.h"
 #include "SkyRenderer.h"
 #include "FloraRenderer.h"
+#include "../Utilities/InputManager.h"
 #include "WaterRenderer.h"
 #include "ObjectRenderer.h"
 #include "WorldParticleRenderer.h"
@@ -37,6 +38,7 @@
 #include "WeatherRenderer.h"
 #include "OverlayData.h"
 #include "FrustumCuller.h"
+#include "FableShaderCommon.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -136,6 +138,7 @@ struct TerrainCB {
     DirectX::XMMATRIX lightViewProj;  // Shadow map projection
     DirectX::XMFLOAT4 lightDir;       // xyz = normalized dir to light, w = animTime
     DirectX::XMFLOAT4 camPos;         // xyz = camera world pos, w = receivesLights
+    DirectX::XMFLOAT4 camForward;     // xyz = normalized camForward (View-Z fog), w = unused
     DirectX::XMFLOAT4 fogColor;       // rgb = fog/sky color, w = modeFlag (0=tex, 1=vcol, 2=clay, 3=wire)
     DirectX::XMFLOAT4 params;         // x = gridW, y = gridH, z = uvTileScale, w = fogStartZ
     DirectX::XMFLOAT4 diffuseColor;   // rgb = env diffuse, w = fogEndZ
@@ -146,6 +149,7 @@ struct TerrainCB {
     DirectX::XMFLOAT4 skyGradTop;     // rgb = env sky top, w = shadowsEnabled (1.0 or 0.0)
     DirectX::XMFLOAT4 skyGradBottom;  // rgb = env sky bottom, w = overlayIntensity
     DirectX::XMFLOAT4 shadowParams;   // x = shadowFactor, y = fadedShadowFactor, z = shadowFadeStart, w = shadowFadeEnd
+    DirectX::XMFLOAT4 terrainParams;  // x = bgFadeStart, y = bgFadeSpan, z = 0, w = 0
 };
 
 struct PaletteCBData {
@@ -174,6 +178,7 @@ public:
     std::vector<UncompiledMapQuad> uncompiledMapQuads; // Populated ONLY in World Mode (#16)
 
     float floraDistanceScale = 1.5f;
+    float particleRadius = 250.0f; // max camera distance (m) at which particle emitters simulate/draw
     bool showObjects = true;
     bool showCreatures = true;
     bool showMarkers = true;
@@ -181,8 +186,12 @@ public:
     bool showParticles = true;
     bool showShadows = true;
     bool showBloom = true;
+    bool showScreenDisplacement = true;
+    ScreenColourFilterSettings screenColourFilter;
     bool showWeather = true;
     bool showFog = true;
+    bool showSunFlare = true;
+    float terrainBgFadeStart = 48.0f; // Configurable distance (m) where 8m foreground terrain fades to 64m background (#9)
     int shadowResolution = 1024;
     float shadowDistanceMult = 1.0f;
     bool showStbBackdrop = true;
@@ -265,9 +274,16 @@ public:
 
     int msaaSamples = 4; // 1 = Off, 2 = 2x MSAA, 4 = 4x MSAA
     bool showWireframe = false;
-    bool wireframeOnly = false;
+    bool wireframeOnly = false; // Kept false (Wireframe Only option removed)
     float uvTileScale = 0.125f;
     float animTime = 0.0f;
+
+    // 3D Camera Navigation options (synced with egocore_config.ini)
+    int navMode = 0;              // 0 = Standard (Free-Fly), 1 = Unreal (RMB Fly), 2 = Orbit (Blender/Maya)
+    bool flatMovement = false;    // Horizontal XZ plane forward/back
+    bool invertMouseY = false;
+    bool rmbWheelSpeed = true;    // Scroll wheel adjusts fly speed while holding RMB
+    float mouseSensitivity = 1.0f;
 
     std::string loadedLabel;
     std::string lastError;
@@ -299,6 +315,10 @@ public:
         if (uncompiledQuadVB_) { uncompiledQuadVB_->Release(); uncompiledQuadVB_ = nullptr; uncompiledQuadCap_ = 0; }
         if (cb_) { cb_->Release(); cb_ = nullptr; }
         if (lightCB_) { lightCB_->Release(); lightCB_ = nullptr; }
+        if (sceneLightsSRV_) { sceneLightsSRV_->Release(); sceneLightsSRV_ = nullptr; }
+        if (sceneLightsBuf_) { sceneLightsBuf_->Release(); sceneLightsBuf_ = nullptr; }
+        if (lightGridSRV_) { lightGridSRV_->Release(); lightGridSRV_ = nullptr; }
+        if (lightGridBuf_) { lightGridBuf_->Release(); lightGridBuf_ = nullptr; }
         if (sampler_) { sampler_->Release(); sampler_ = nullptr; }
         if (rsSolid_) { rsSolid_->Release(); rsSolid_ = nullptr; }
         if (rsWire_) { rsWire_->Release(); rsWire_ = nullptr; }
@@ -432,6 +452,10 @@ public:
         auto& tm = egostb::ThemeManager::instance();
         PaletteCBData palData = {};
         for (size_t i = 0; i < (std::min)(c.lev->themePalette.size(), size_t(256)); ++i) {
+            palData.entries[i].bgBaseSlice = -1;
+            palData.entries[i].bgCliffSlice = -1;
+            palData.entries[i].baseBumpSlice = -1;
+            palData.entries[i].cliffBumpSlice = -1;
             const auto& slotName = c.lev->themePalette[i].name;
             if (assets_ && assets_->themesLoaded && !slotName.empty()) {
                 if (const auto* def = tm.getTheme(slotName)) {
@@ -441,6 +465,10 @@ public:
                     palData.entries[i].cliffSlice = cTex.empty() ? palData.entries[i].baseSlice : assets_->GetTextureSlice(cTex);
                     palData.entries[i].baseSelfIllum = def->baseSelfIllumination;
                     palData.entries[i].cliffSelfIllum = def->cliffSelfIllumination;
+                    if (!def->backgroundTexture.empty()) palData.entries[i].bgBaseSlice = assets_->GetTextureSlice(def->backgroundTexture);
+                    if (!def->cliffBackgroundTexture.empty()) palData.entries[i].bgCliffSlice = assets_->GetTextureSlice(def->cliffBackgroundTexture);
+                    if (!def->baseBumpMap.empty()) palData.entries[i].baseBumpSlice = assets_->GetTextureSlice(def->baseBumpMap);
+                    if (!def->cliffBumpMap.empty()) palData.entries[i].cliffBumpSlice = assets_->GetTextureSlice(def->cliffBumpMap);
                 }
             }
         }
@@ -500,6 +528,10 @@ public:
                 const std::string& cTex = !def->cliffBaseTexture.empty() ? def->cliffBaseTexture : def->cliffBackgroundTexture;
                 if (!bTex.empty()) extra.push_back(bTex);
                 if (!cTex.empty()) extra.push_back(cTex);
+                if (!def->backgroundTexture.empty()) extra.push_back(def->backgroundTexture);
+                if (!def->cliffBackgroundTexture.empty()) extra.push_back(def->cliffBackgroundTexture);
+                if (!def->baseBumpMap.empty()) extra.push_back(def->baseBumpMap);
+                if (!def->cliffBumpMap.empty()) extra.push_back(def->cliffBumpMap);
                 if (!extra.empty()) {
                     rebuiltTexArray = assets_->EnsureTextureNamesInArray(extra);
                 }
@@ -1374,22 +1406,24 @@ public:
             return false;
         }
 
-        static const char* kTerrainShaderSrc = R"(
+        static const std::string kTerrainShaderSrc = std::string(R"(
             cbuffer TerrainCB : register(b0) {
                 matrix ViewProj;
                 matrix LightViewProj;
                 float4 LightDir;       // xyz = light dir, w = animTime
                 float4 CamPos;         // xyz = cam pos, w = receivesLights
+                float4 CamForward;     // xyz = normalized camForward (View-Z fog), w = unused
                 float4 FogColor;       // rgb = fog color, w = mode (0=tex, 1=vcol, 2=clay, 3=wire)
                 float4 Params;         // x = gridW, y = gridH, z = uvTileScale, w = fogStartZ
                 float4 DiffuseColor;   // rgb = env diffuse, w = fogEndZ
-                float4 AmbientColor;   // rgb = env ambient, w = retailFogFlag
+                float4 AmbientColor;   // rgb = env ambient, w = shadowTexelSize
                 float4 BacklightColor; // rgb = env backlight, w = fogAlpha
                 float4 WaterColor;     // rgb = env water color, w = waterAlphaFactor
                 float4 SeaColor;       // rgb = env sea color, w = waterSpecFactor
                 float4 SkyGradTop;     // rgb = env sky top, w = shadowsEnabled
                 float4 SkyGradBottom;  // rgb = env sky bottom, w = overlayIntensity
                 float4 ShadowParams;   // x = shadowFactor, y = fadedShadowFactor, z = fadeStart, w = fadeEnd
+                float4 TerrainParams;  // x = bgFadeStart, y = bgFadeSpan, z = unused, w = unused
             };
 
             struct PaletteEntry {
@@ -1397,55 +1431,46 @@ public:
                 int cliffSlice;
                 float baseSelfIllum;
                 float cliffSelfIllum;
+                int bgBaseSlice;
+                int bgCliffSlice;
+                int baseBumpSlice;
+                int cliffBumpSlice;
             };
 
             cbuffer PaletteCB : register(b1) {
                 PaletteEntry Palette[256];
             };
 
-            struct DynLight {
-                float4 posInner;  // xyz = pos, w = innerRadius
-                float4 colOuter;  // rgb = color, w = outerRadius
-                float4 dirCosIn;  // xyz = spotDir, w = cosInner
-                float4 spotFlags; // x = isSpot, y = cosOuter
+            struct GPUPointLight {
+                float4 posInvAtten; // xyz = posDX, w = invAttenDistSq
+                float4 colAttenC;   // rgb = color, w = attenConst
+            };
+
+            struct LightGridCell {
+                uint idx[5];
+                uint count;
+                uint pad0;
+                uint pad1;
             };
 
             cbuffer LightCB : register(b2) {
-                float4 LightHeader; // x = count
-                DynLight DynLights[64];
+                float4 LightHeader; // x = sceneLightCount, y = spotShadowMode, z = primarySpotActive, w = spotAttenSq
+                float4 SpotPos;     // xyz = spotPosDX, w = invOuterR
+                float4 SpotCol;     // rgb = spotCol, w = boundR^2
+                float4 SpotDir;     // xyz = spotDirDX, w = invConeR
+                float4 GridOrigin;  // xy = originXZ, z = gridDim, w = invCellSize
             };
 
             Texture2DArray TexArray : register(t0);
             Texture2D<uint4> CellThemeTex : register(t1);
             Texture2D<float2> CellBlendTex : register(t2);
             Texture2D<float4> OverlayTex : register(t3);
+            StructuredBuffer<GPUPointLight> SceneLights : register(t9);
             Texture2D ShadowMapTex : register(t10);
+            StructuredBuffer<LightGridCell> LightGrid : register(t11);
             SamplerState LinearSampler : register(s0);
             SamplerComparisonState ShadowSampler : register(s10);
-
-            float SampleShadowPCF(float3 worldPos) {
-                float4 lp = mul(float4(worldPos, 1.0f), LightViewProj);
-                float3 ndc = lp.xyz / max(lp.w, 1e-5f);
-                float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
-                if (uv.x <= 0.01f || uv.x >= 0.99f || uv.y <= 0.01f || uv.y >= 0.99f || ndc.z >= 1.0f || ndc.z <= 0.0f) {
-                    return 1.0f;
-                }
-                float texel = max(0.0002f, AmbientColor.w);
-                float z = ndc.z - 0.0005f;
-                static const float2 kOff[9] = {
-                    float2( 0.0f,  0.0f),
-                    float2(-1.2f, -0.8f), float2( 1.2f, -0.8f),
-                    float2(-1.2f,  0.8f), float2( 1.2f,  0.8f),
-                    float2( 0.0f, -1.6f), float2( 0.0f,  1.6f),
-                    float2(-1.6f,  0.0f), float2( 1.6f,  0.0f)
-                };
-                float sum = 0.0f;
-                [unroll]
-                for (int k = 0; k < 9; ++k) {
-                    sum += ShadowMapTex.SampleCmpLevelZero(ShadowSampler, uv + kOff[k] * texel, z);
-                }
-                return sum / 9.0f;
-            }
+        )") + GetFableShadowPCF19HLSL() + R"(
 
             struct VSIn {
                 float3 pos         : POSITION;
@@ -1484,7 +1509,9 @@ public:
                 float2 uvFB,  float2 ddxFB,  float2 ddyFB,
                 float2 uvLR,  float2 ddxLR,  float2 ddyLR,
                 float topness, float wFB, float wLR,
-                out float outIllum)
+                float bgBlend, float bumpFade,
+                out float outIllum,
+                out float3 outBumpOffset)
             {
                 int maxX = max(0, (int)Params.x - 1);
                 int maxY = max(0, (int)Params.y - 1);
@@ -1502,6 +1529,12 @@ public:
 
                 float3 accum = float3(0.0f, 0.0f, 0.0f);
                 float illum = 0.0f;
+                float3 bumpAcc = float3(0.0f, 0.0f, 0.0f);
+
+                // 64m background UV scale = 1/8 of 8m foreground UV (0.015625 vs 0.125)
+                float2 bgUvTop = uvTop * 0.125f, bgDdxTop = ddxTop * 0.125f, bgDdyTop = ddyTop * 0.125f;
+                float2 bgUvFB  = uvFB  * 0.125f, bgDdxFB  = ddxFB  * 0.125f, bgDdyFB  = ddyFB  * 0.125f;
+                float2 bgUvLR  = uvLR  * 0.125f, bgDdxLR  = ddxLR  * 0.125f, bgDdyLR  = ddyLR  * 0.125f;
 
                 uint indices[3] = { th.x & 255u, th.y & 255u, th.z & 255u };
                 float weights[3] = { w0, w1, w2 };
@@ -1513,21 +1546,51 @@ public:
                         PaletteEntry pe = Palette[indices[k]];
                         float3 baseC = float3(0.0f, 0.0f, 0.0f);
                         if (topness > 0.001f) {
-                            baseC = TexArray.SampleGrad(LinearSampler, float3(uvTop, (float)pe.baseSlice), ddxTop, ddyTop).rgb;
+                            float3 fgB = (bgBlend < 0.999f || pe.bgBaseSlice < 0)
+                                ? TexArray.SampleGrad(LinearSampler, float3(uvTop, (float)pe.baseSlice), ddxTop, ddyTop).rgb
+                                : float3(0.0f, 0.0f, 0.0f);
+                            if (bgBlend > 0.001f && pe.bgBaseSlice >= 0) {
+                                float3 bgB = TexArray.SampleGrad(LinearSampler, float3(bgUvTop, (float)pe.bgBaseSlice), bgDdxTop, bgDdyTop).rgb;
+                                baseC = lerp(fgB, bgB, bgBlend);
+                            } else {
+                                baseC = fgB;
+                            }
+                            if (bumpFade > 0.01f && pe.baseBumpSlice >= 0) {
+                                float2 bm = TexArray.SampleGrad(LinearSampler, float3(uvTop, (float)pe.baseBumpSlice), ddxTop, ddyTop).rg * 2.0f - 1.0f;
+                                bumpAcc += float3(bm.x, 0.0f, bm.y) * (topness * w * bumpFade * 0.45f);
+                            }
                         }
                         float3 cliffC = baseC;
                         if (topness < 0.999f) {
-                            float3 cFB = (wFB > 0.001f) ? TexArray.SampleGrad(LinearSampler, float3(uvFB, (float)pe.cliffSlice), ddxFB, ddyFB).rgb : float3(0.0f, 0.0f, 0.0f);
-                            float3 cLR = (wLR > 0.001f) ? TexArray.SampleGrad(LinearSampler, float3(uvLR, (float)pe.cliffSlice), ddxLR, ddyLR).rgb : float3(0.0f, 0.0f, 0.0f);
-                            cliffC = cFB * wFB + cLR * wLR;
+                            float3 fgC = float3(0.0f, 0.0f, 0.0f);
+                            if (bgBlend < 0.999f || pe.bgCliffSlice < 0) {
+                                float3 cFB = (wFB > 0.001f) ? TexArray.SampleGrad(LinearSampler, float3(uvFB, (float)pe.cliffSlice), ddxFB, ddyFB).rgb : float3(0.0f, 0.0f, 0.0f);
+                                float3 cLR = (wLR > 0.001f) ? TexArray.SampleGrad(LinearSampler, float3(uvLR, (float)pe.cliffSlice), ddxLR, ddyLR).rgb : float3(0.0f, 0.0f, 0.0f);
+                                fgC = cFB * wFB + cLR * wLR;
+                            }
+                            if (bgBlend > 0.001f && pe.bgCliffSlice >= 0) {
+                                float3 bgFB = (wFB > 0.001f) ? TexArray.SampleGrad(LinearSampler, float3(bgUvFB, (float)pe.bgCliffSlice), bgDdxFB, bgDdyFB).rgb : float3(0.0f, 0.0f, 0.0f);
+                                float3 bgLR = (wLR > 0.001f) ? TexArray.SampleGrad(LinearSampler, float3(bgUvLR, (float)pe.bgCliffSlice), bgDdxLR, bgDdyLR).rgb : float3(0.0f, 0.0f, 0.0f);
+                                cliffC = lerp(fgC, bgFB * wFB + bgLR * wLR, bgBlend);
+                            } else {
+                                cliffC = fgC;
+                            }
+                            if (bumpFade > 0.01f && pe.cliffBumpSlice >= 0) {
+                                float2 bmFB = (wFB > 0.001f) ? (TexArray.SampleGrad(LinearSampler, float3(uvFB, (float)pe.cliffBumpSlice), ddxFB, ddyFB).rg * 2.0f - 1.0f) : float2(0.0f, 0.0f);
+                                float2 bmLR = (wLR > 0.001f) ? (TexArray.SampleGrad(LinearSampler, float3(uvLR, (float)pe.cliffBumpSlice), ddxLR, ddyLR).rg * 2.0f - 1.0f) : float2(0.0f, 0.0f);
+                                float3 cBump = float3(bmFB.x * wFB, -(bmFB.y * wFB + bmLR.y * wLR), bmLR.x * wLR);
+                                bumpAcc += cBump * ((1.0f - topness) * w * bumpFade * 0.55f);
+                            }
                         }
                         accum += lerp(cliffC, baseC, topness) * w;
                         illum += lerp(pe.cliffSelfIllum, pe.baseSelfIllum, topness) * w;
                     }
                 }
                 outIllum = illum;
+                outBumpOffset = bumpAcc;
                 return float4(accum, 1.0f);
             }
+        )" + R"(
 
             float4 PSMain(PSIn i) : SV_TARGET {
                 if (FogColor.w > 2.5f) {
@@ -1536,14 +1599,16 @@ public:
 
                 float3 n = normalize(i.normal);
                 float3 l = normalize(LightDir.xyz);
-                float d = dot(n, l);
-                float ndl = max(0.0f, d);
-                ndl = ndl * ndl; // Fable VSHADER squared Lambertian
-                float backNdl = max(0.0f, -d);
 
                 float3 baseCol = i.color.rgb;
                 float selfIllum = 0.0f;
+                float3 bumpOffset = float3(0.0f, 0.0f, 0.0f);
                 float dist = length(i.worldPos - CamPos.xyz);
+                // Configurable foreground (8m) -> background (64m) transition distance (default vanilla 48m..64m #9)
+                float bgStart = max(8.0f, TerrainParams.x);
+                float bgSpan  = max(8.0f, TerrainParams.y);
+                float bgBlend = saturate((dist - bgStart) / bgSpan);
+                float bumpFade = saturate((bgStart - dist) / max(12.0f, bgStart * 0.5f));
 
                 if (FogColor.w < 0.5f) {
                     // Exact Fable CEngineLandscapeMeshBuilder::GetMappingDirectionBlend triplanar weights
@@ -1591,7 +1656,7 @@ public:
                         // Fast distant terrain LOD path: single-cell theme lookup (4x fewer texture fetches)
                         int cx = (int)floor(gc.x + 0.5f);
                         int cy = (int)floor(gc.y + 0.5f);
-                        baseCol = SampleThemeCell(cx, cy, uvTop, ddxTop, ddyTop, uvFB, ddxFB, ddyFB, uvLR, ddxLR, ddyLR, topness, wFB, wLR, selfIllum).rgb;
+                        baseCol = SampleThemeCell(cx, cy, uvTop, ddxTop, ddyTop, uvFB, ddxFB, ddyFB, uvLR, ddxLR, ddyLR, topness, wFB, wLR, bgBlend, 0.0f, selfIllum, bumpOffset).rgb;
                     }
                     else {
                         int x0 = (int)floor(gc.x);
@@ -1600,10 +1665,11 @@ public:
                         float fy = saturate(gc.y - (float)y0);
 
                         float il00, il10, il01, il11;
-                        float3 c00 = SampleThemeCell(x0,     y0,     uvTop, ddxTop, ddyTop, uvFB, ddxFB, ddyFB, uvLR, ddxLR, ddyLR, topness, wFB, wLR, il00).rgb;
-                        float3 c10 = SampleThemeCell(x0 + 1, y0,     uvTop, ddxTop, ddyTop, uvFB, ddxFB, ddyFB, uvLR, ddxLR, ddyLR, topness, wFB, wLR, il10).rgb;
-                        float3 c01 = SampleThemeCell(x0,     y0 + 1, uvTop, ddxTop, ddyTop, uvFB, ddxFB, ddyFB, uvLR, ddxLR, ddyLR, topness, wFB, wLR, il01).rgb;
-                        float3 c11 = SampleThemeCell(x0 + 1, y0 + 1, uvTop, ddxTop, ddyTop, uvFB, ddxFB, ddyFB, uvLR, ddxLR, ddyLR, topness, wFB, wLR, il11).rgb;
+                        float3 bm00, bm10, bm01, bm11;
+                        float3 c00 = SampleThemeCell(x0,     y0,     uvTop, ddxTop, ddyTop, uvFB, ddxFB, ddyFB, uvLR, ddxLR, ddyLR, topness, wFB, wLR, bgBlend, bumpFade, il00, bm00).rgb;
+                        float3 c10 = SampleThemeCell(x0 + 1, y0,     uvTop, ddxTop, ddyTop, uvFB, ddxFB, ddyFB, uvLR, ddxLR, ddyLR, topness, wFB, wLR, bgBlend, bumpFade, il10, bm10).rgb;
+                        float3 c01 = SampleThemeCell(x0,     y0 + 1, uvTop, ddxTop, ddyTop, uvFB, ddxFB, ddyFB, uvLR, ddxLR, ddyLR, topness, wFB, wLR, bgBlend, bumpFade, il01, bm01).rgb;
+                        float3 c11 = SampleThemeCell(x0 + 1, y0 + 1, uvTop, ddxTop, ddyTop, uvFB, ddxFB, ddyFB, uvLR, ddxLR, ddyLR, topness, wFB, wLR, bgBlend, bumpFade, il11, bm11).rgb;
 
                         float3 c0 = lerp(c00, c10, fx);
                         float3 c1 = lerp(c01, c11, fx);
@@ -1612,53 +1678,72 @@ public:
                         float i0 = lerp(il00, il10, fx);
                         float i1 = lerp(il01, il11, fx);
                         selfIllum = lerp(i0, i1, fy);
+
+                        float3 b0 = lerp(bm00, bm10, fx);
+                        float3 b1 = lerp(bm01, bm11, fx);
+                        bumpOffset = lerp(b0, b1, fy);
                     }
                 }
                 else if (FogColor.w > 1.5f) {
                     baseCol = float3(0.72f, 0.70f, 0.66f);
                 }
 
+                // Phase 3: Exact Fable 32_PSHADER_LANDSCAPE_FOREGROUND_BUMP_SHADOWED lighting split:
+                // Base vertex normal drives ambient, backlight & point lights; DP3 bumped normal drives directional sun/moon diffuse!
+                float3 nBump = normalize(n + bumpOffset);
+                float dBase = dot(n, l);
+                float backNdl = max(0.0f, -dBase);
+                float ndl = max(0.0f, dot(nBump, l));
+                ndl = ndl * ndl; // Fable VSHADER/PSHADER squared Lambertian
+
+                // Exact Fable quadratic self-illumination ambient boost (engine_lighting.cpp:1597)
+                float si = saturate(selfIllum);
+                float3 effAmb = saturate(sqrt(AmbientColor.rgb * AmbientColor.rgb + si * si));
+
+                float shadowFade = saturate((ShadowParams.w - dist) / max(0.001f, ShadowParams.w - ShadowParams.z));
+                bool spotShadowMode = (LightHeader.y > 0.5f);
+                bool dirShadowOn = (SkyGradTop.w > 0.5f) && !spotShadowMode;
+                bool spotShadowOn = (SkyGradTop.w > 0.5f) && spotShadowMode;
                 float3 lightTerm;
-                if (SkyGradTop.w > 0.5f) {
-                    float pcf = SampleShadowPCF(i.worldPos);
-                    float shadowFade = saturate((ShadowParams.w - dist) / max(0.001f, ShadowParams.w - ShadowParams.z));
+                if (dirShadowOn) {
+                    float pcf = (shadowFade > 0.001f && ndl > 0.001f) ? SampleFableShadowPCF19(i.worldPos, LightViewProj, AmbientColor.w, 0.0005f) : 1.0f;
                     float sf = 1.0f - ShadowParams.x;
                     float stdFactor = 1.0f - ShadowParams.y - sf;
                     float baseDiff = shadowFade * stdFactor + ShadowParams.y;
                     float shadDiff = shadowFade * sf;
-                    lightTerm = AmbientColor.rgb + BacklightColor.rgb * backNdl + DiffuseColor.rgb * ndl * (baseDiff + shadDiff * pcf);
+                    lightTerm = effAmb + BacklightColor.rgb * backNdl + DiffuseColor.rgb * ndl * (baseDiff + shadDiff * pcf);
                 } else {
-                    lightTerm = AmbientColor.rgb + DiffuseColor.rgb * ndl + BacklightColor.rgb * backNdl;
+                    lightTerm = effAmb + DiffuseColor.rgb * ndl + BacklightColor.rgb * backNdl;
                 }
 
+                // Exact retail Fable max 5 point lights per 16x16m landscape patch + 1 dedicated primary spotlight
                 if (CamPos.w > 0.5f) {
-                    int numL = (int)LightHeader.x;
-                    [loop]
-                    for (int li = 0; li < numL; ++li) {
-                        float3 toL = DynLights[li].posInner.xyz - i.worldPos;
-                        float distSq = dot(toL, toL);
-                        if (distSq < DynLights[li].spotFlags.z) {
-                            float ldist = sqrt(max(distSq, 1e-8f));
-                            float innerR = DynLights[li].posInner.w;
-                            float atten = 1.0f - saturate((ldist - innerR) * DynLights[li].spotFlags.w);
-                            float3 lDir = toL / ldist;
-                            float pNdl = saturate(dot(n, lDir));
-                            if (DynLights[li].spotFlags.x > 0.5f) {
-                                float cosA = dot(-lDir, DynLights[li].dirCosIn.xyz);
-                                float cone = smoothstep(DynLights[li].spotFlags.y, DynLights[li].dirCosIn.w, cosA);
-                                atten *= cone;
-                            }
-                            lightTerm += DynLights[li].colOuter.rgb * (atten * (0.25f + 0.75f * pNdl));
+                    if (LightHeader.z > 0.5f) {
+                        lightTerm += EvalFablePrimarySpotLight(
+                            i.worldPos, n, LightHeader, SpotPos, SpotCol, SpotDir,
+                            spotShadowOn, shadowFade, LightViewProj, AmbientColor.w, 0.0005f);
+                    }
+                    int2 gcell = (int2)floor((i.worldPos.xz - GridOrigin.xy) * GridOrigin.w);
+                    int gdim = (int)GridOrigin.z;
+                    if (gcell.x >= 0 && gcell.y >= 0 && gcell.x < gdim && gcell.y < gdim) {
+                        LightGridCell cell = LightGrid[gcell.y * gdim + gcell.x];
+                        uint lCount = min(cell.count, 5u);
+                        [loop]
+                        for (uint k = 0u; k < lCount; ++k) {
+                            GPUPointLight L = SceneLights[cell.idx[k]];
+                            lightTerm += EvalFablePointLight(i.worldPos, n, L.posInvAtten, L.colAttenC);
                         }
                     }
                 }
-                lightTerm = max(lightTerm, float3(0.0f, 0.0f, 0.0f));
+                // Exact Fable 9_PSHADER_TEXTURE_DIFFUSE_FOG_SHADOW add_sat before *2.0 overbright
+                lightTerm = saturate(lightTerm);
 
-                float3 lit = saturate(baseCol * max(lightTerm, float3(selfIllum, selfIllum, selfIllum)) * 2.0f);
+                float3 lit = saturate(baseCol * lightTerm * 2.0f);
 
-                // Exact retail Fable linear fog (always enabled to match game look #8)
+                // Exact retail Fable view-space Z linear fog (engine_lighting.cpp:752)
+                float viewZ = dot(i.worldPos - CamPos.xyz, CamForward.xyz);
                 float fogSpan = max(1.0f, DiffuseColor.w - Params.w);
-                float fogFactor = saturate((dist - Params.w) / fogSpan) * BacklightColor.w;
+                float fogFactor = saturate((viewZ - Params.w) / fogSpan) * BacklightColor.w;
                 // Vanilla editor viewing-mode overlay (SkyGradBottom.w = intensity, 0 = off)
                 if (SkyGradBottom.w > 0.0f) {
                     int2 oc = int2(clamp((int)floor(i.gridUV.x), 0, (int)Params.x - 1),
@@ -1685,8 +1770,8 @@ public:
 
         ID3DBlob* vsBlob = nullptr;
         ID3DBlob* psBlob = nullptr;
-        if (!compileShader(kTerrainShaderSrc, "VSMain", "vs_4_0", &vsBlob)) return false;
-        if (!compileShader(kTerrainShaderSrc, "PSMain", "ps_4_0", &psBlob)) { vsBlob->Release(); return false; }
+        if (!compileShader(kTerrainShaderSrc.c_str(), "VSMain", "vs_4_0", &vsBlob)) return false;
+        if (!compileShader(kTerrainShaderSrc.c_str(), "PSMain", "ps_4_0", &psBlob)) { vsBlob->Release(); return false; }
 
         g_pd3dDevice->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs_);
         g_pd3dDevice->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps_);
@@ -1716,6 +1801,41 @@ public:
         lcbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         lcbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         g_pd3dDevice->CreateBuffer(&lcbd, nullptr, &lightCB_);
+
+        // Dynamic StructuredBuffers for 256 scene point lights (t9) and 32x32 16x16m 5-light spatial grid (t11)
+        {
+            D3D11_BUFFER_DESC sbd = {};
+            sbd.ByteWidth = static_cast<UINT>(sizeof(GPUPointLight) * kMaxSceneLights);
+            sbd.Usage = D3D11_USAGE_DYNAMIC;
+            sbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            sbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            sbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            sbd.StructureByteStride = sizeof(GPUPointLight);
+            if (SUCCEEDED(g_pd3dDevice->CreateBuffer(&sbd, nullptr, &sceneLightsBuf_))) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+                srvd.Format = DXGI_FORMAT_UNKNOWN;
+                srvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+                srvd.Buffer.FirstElement = 0;
+                srvd.Buffer.NumElements = kMaxSceneLights;
+                g_pd3dDevice->CreateShaderResourceView(sceneLightsBuf_, &srvd, &sceneLightsSRV_);
+            }
+
+            D3D11_BUFFER_DESC gbd = {};
+            gbd.ByteWidth = static_cast<UINT>(sizeof(LightGridCellGPU) * kLightGridDim * kLightGridDim);
+            gbd.Usage = D3D11_USAGE_DYNAMIC;
+            gbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            gbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            gbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            gbd.StructureByteStride = sizeof(LightGridCellGPU);
+            if (SUCCEEDED(g_pd3dDevice->CreateBuffer(&gbd, nullptr, &lightGridBuf_))) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+                srvd.Format = DXGI_FORMAT_UNKNOWN;
+                srvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+                srvd.Buffer.FirstElement = 0;
+                srvd.Buffer.NumElements = kLightGridDim * kLightGridDim;
+                g_pd3dDevice->CreateShaderResourceView(lightGridBuf_, &srvd, &lightGridSRV_);
+            }
+        }
 
         D3D11_SAMPLER_DESC sd = {};
         sd.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -1968,6 +2088,10 @@ public:
                         if (const auto* def = tm.getTheme(slotName)) {
                             pushTexName(!def->baseTexture.empty() ? def->baseTexture : def->backgroundTexture);
                             pushTexName(!def->cliffBaseTexture.empty() ? def->cliffBaseTexture : def->cliffBackgroundTexture);
+                            if (!def->backgroundTexture.empty()) pushTexName(def->backgroundTexture);
+                            if (!def->cliffBackgroundTexture.empty()) pushTexName(def->cliffBackgroundTexture);
+                            if (!def->baseBumpMap.empty()) pushTexName(def->baseBumpMap);
+                            if (!def->cliffBumpMap.empty()) pushTexName(def->cliffBumpMap);
                         }
                     }
                 }
@@ -2282,6 +2406,10 @@ public:
 
             PaletteCBData palData = {};
             for (size_t i = 0; i < (std::min)(pm.lev.themePalette.size(), size_t(256)); ++i) {
+                palData.entries[i].bgBaseSlice = -1;
+                palData.entries[i].bgCliffSlice = -1;
+                palData.entries[i].baseBumpSlice = -1;
+                palData.entries[i].cliffBumpSlice = -1;
                 const auto& slotName = pm.lev.themePalette[i].name;
                 if (assets_ && assets_->themesLoaded && !slotName.empty()) {
                     if (const auto* def = tm.getTheme(slotName)) {
@@ -2291,6 +2419,10 @@ public:
                         palData.entries[i].cliffSlice = cTex.empty() ? palData.entries[i].baseSlice : assets_->GetTextureSlice(cTex);
                         palData.entries[i].baseSelfIllum = def->baseSelfIllumination;
                         palData.entries[i].cliffSelfIllum = def->cliffSelfIllumination;
+                        if (!def->backgroundTexture.empty()) palData.entries[i].bgBaseSlice = assets_->GetTextureSlice(def->backgroundTexture);
+                        if (!def->cliffBackgroundTexture.empty()) palData.entries[i].bgCliffSlice = assets_->GetTextureSlice(def->cliffBackgroundTexture);
+                        if (!def->baseBumpMap.empty()) palData.entries[i].baseBumpSlice = assets_->GetTextureSlice(def->baseBumpMap);
+                        if (!def->cliffBumpMap.empty()) palData.entries[i].cliffBumpSlice = assets_->GetTextureSlice(def->cliffBumpMap);
                     }
                 }
             }
@@ -2359,6 +2491,7 @@ public:
                 if (!pm.entry || !pm.entry->tngExistsOnDisk || pm.entry->resolvedTngPath.empty()) continue;
                 ObjectMapInput oi;
                 oi.tngPath = pm.entry->resolvedTngPath;
+                oi.mapUID = static_cast<uint32_t>(pm.entry->mapUID);
                 oi.baseX = pm.baseX;
                 oi.baseZ = pm.baseZ;
                 oi.stepX = pm.stepX;
@@ -2382,6 +2515,194 @@ public:
         loadedLabel = label;
         if (!preserveCamera) {
             FrameBounds();
+        }
+        return true;
+    }
+
+    // Builds a compact 32x32 synthetic preview map (mostly flat + a small hill/cliff) for Flora Builder Mode (#10)
+    bool LoadSyntheticPreviewMap(const std::string& themeName, float hillHeight, TerrainAssets* assets, bool resetCamera = false) {
+        if (!EnsureInitialized() || !g_pd3dDevice || !assets) return false;
+        assets_ = assets;
+        ClearChunks();
+        showStbBackdrop = false;
+
+        constexpr int kSize = 32;
+        constexpr int kGrid = kSize + 1;
+        auto lev = std::make_shared<egostb::LevData>();
+        lev->width = kSize;
+        lev->height = kSize;
+        lev->gridWidth = kGrid;
+        lev->gridHeight = kGrid;
+        lev->themePalette.resize(256);
+        lev->themePalette[0].name = "";
+        lev->themePalette[0].used = 0;
+        lev->themePalette[1].name = themeName;
+        lev->themePalette[1].used = 1;
+        lev->cells.resize(static_cast<size_t>(kGrid) * kGrid);
+
+        for (int y = 0; y < kGrid; ++y) {
+            for (int x = 0; x < kGrid; ++x) {
+                float dx = static_cast<float>(x) - 22.0f;
+                float dy = static_cast<float>(y) - 21.0f;
+                float d = std::sqrt(dx * dx + dy * dy);
+                float h = 4.0f;
+                if (hillHeight > 0.05f && d < 9.5f) {
+                    float t = std::clamp(1.0f - d / 9.5f, 0.0f, 1.0f);
+                    // Smooth hill with a steeper flank on the +X side to showcase cliff textures & slope fade
+                    float smoothT = t * t * (3.0f - 2.0f * t);
+                    float steepBoost = (dx > 0.0f) ? (1.0f + 0.25f * std::clamp(dx / 6.0f, 0.0f, 1.0f)) : 1.0f;
+                    h += hillHeight * smoothT * steepBoost;
+                }
+                auto& cell = lev->cells[static_cast<size_t>(y) * kGrid + x];
+                cell.height = h;
+                // Clean 100% theme fill with zero invalid-texture stripe (#10)
+                cell.themes[0] = 1; cell.themes[1] = 0; cell.themes[2] = 0;
+                cell.blends[0] = 255; cell.blends[1] = 0;
+            }
+        }
+
+        // Ensure all textures referenced by this theme are loaded into the shared texture array
+        if (const auto* def = egostb::ThemeManager::instance().getTheme(themeName)) {
+            std::vector<std::string> texNames;
+            auto push = [&](const std::string& n) { if (!n.empty()) texNames.push_back(n); };
+            push(def->baseTexture);
+            push(def->backgroundTexture);
+            push(def->baseBumpMap);
+            push(def->cliffBaseTexture);
+            push(def->cliffBackgroundTexture);
+            push(def->cliffBumpMap);
+            if (!texNames.empty()) {
+                if (assets_->GetTextureArraySRV() == nullptr) {
+                    assets_->BuildTextureArrayForNames(texNames);
+                }
+                else {
+                    assets_->EnsureTextureNamesInArray(texNames);
+                }
+            }
+        }
+
+        LoadedTerrainChunk chunk;
+        chunk.name = "FloraPreview";
+        chunk.lev = lev;
+        chunk.mapX = 0;
+        chunk.mapY = 0;
+        chunk.width = kGrid;
+        chunk.height = kGrid;
+        chunk.baseX = -16.0f;
+        chunk.baseZ = -16.0f;
+        chunk.stepX = 1.0f;
+        chunk.stepZ = 1.0f;
+        chunk.gridVertCount = static_cast<uint32_t>(kGrid * kGrid);
+        chunk.verts.resize(chunk.gridVertCount);
+        chunk.bmin = {  1e9f,  1e9f,  1e9f };
+        chunk.bmax = { -1e9f, -1e9f, -1e9f };
+
+        for (int y = 0; y < kGrid; ++y) {
+            for (int x = 0; x < kGrid; ++x) {
+                float wx = chunk.baseX + x * chunk.stepX;
+                float wz = chunk.baseZ + y * chunk.stepZ;
+                float wy = lev->getCell(x, y).height;
+                auto& v = chunk.verts[static_cast<size_t>(y) * kGrid + x];
+                v.pos = { wx, wy, wz };
+                v.normal = ComputeFableMapNormal(*lev, x, y);
+                v.cliffNormal = ComputeFableCliffNormal(*lev, x, y);
+                v.color = { 0.45f, 0.55f, 0.35f, 1.0f };
+                v.gridUV = { static_cast<float>(x), static_cast<float>(y) };
+                v.worldUV = { static_cast<float>(x), static_cast<float>(y) };
+                chunk.bmin.x = (std::min)(chunk.bmin.x, wx); chunk.bmin.y = (std::min)(chunk.bmin.y, wy); chunk.bmin.z = (std::min)(chunk.bmin.z, wz);
+                chunk.bmax.x = (std::max)(chunk.bmax.x, wx); chunk.bmax.y = (std::max)(chunk.bmax.y, wy); chunk.bmax.z = (std::max)(chunk.bmax.z, wz);
+            }
+        }
+
+        std::vector<uint32_t> inds;
+        inds.reserve(kSize * kSize * 6);
+        for (int y = 0; y < kSize; ++y) {
+            for (int x = 0; x < kSize; ++x) {
+                uint32_t i00 = static_cast<uint32_t>(y * kGrid + x);
+                uint32_t i10 = i00 + 1;
+                uint32_t i01 = i00 + kGrid;
+                uint32_t i11 = i01 + 1;
+                inds.push_back(i00); inds.push_back(i01); inds.push_back(i10);
+                inds.push_back(i10); inds.push_back(i01); inds.push_back(i11);
+            }
+        }
+        TerrainPatch tp;
+        tp.x0 = 0; tp.y0 = 0; tp.x1 = kSize; tp.y1 = kSize;
+        tp.bmin = chunk.bmin; tp.bmax = chunk.bmax;
+        for (int l = 0; l < 3; ++l) {
+            tp.startIdx[l] = 0;
+            tp.countIdx[l] = static_cast<uint32_t>(inds.size());
+        }
+        chunk.patches.push_back(tp);
+        chunk.indexCount = static_cast<uint32_t>(inds.size());
+
+        D3D11_BUFFER_DESC vbd = {};
+        vbd.ByteWidth = static_cast<UINT>(chunk.verts.size() * sizeof(TerrainVertex));
+        vbd.Usage = D3D11_USAGE_DYNAMIC;
+        vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        D3D11_SUBRESOURCE_DATA vinit = { chunk.verts.data(), 0, 0 };
+        g_pd3dDevice->CreateBuffer(&vbd, &vinit, &chunk.vb);
+
+        for (int l = 0; l < 3; ++l) {
+            D3D11_BUFFER_DESC ibd = {};
+            ibd.ByteWidth = static_cast<UINT>(inds.size() * sizeof(uint32_t));
+            ibd.Usage = D3D11_USAGE_IMMUTABLE;
+            ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+            D3D11_SUBRESOURCE_DATA iinit = { inds.data(), 0, 0 };
+            g_pd3dDevice->CreateBuffer(&ibd, &iinit, &chunk.ibLOD[l]);
+        }
+
+        std::vector<uint8_t> themeRGBA(static_cast<size_t>(kGrid) * kGrid * 4, 0);
+        std::vector<uint8_t> blendRG(static_cast<size_t>(kGrid) * kGrid * 2, 0);
+        for (size_t i = 0; i < static_cast<size_t>(kGrid) * kGrid; ++i) {
+            themeRGBA[i * 4 + 0] = lev->cells[i].themes[0];
+            themeRGBA[i * 4 + 1] = lev->cells[i].themes[1];
+            themeRGBA[i * 4 + 2] = lev->cells[i].themes[2];
+            blendRG[i * 2 + 0] = lev->cells[i].blends[0];
+            blendRG[i * 2 + 1] = lev->cells[i].blends[1];
+        }
+        D3D11_TEXTURE2D_DESC ctd = {};
+        ctd.Width = static_cast<UINT>(kGrid);
+        ctd.Height = static_cast<UINT>(kGrid);
+        ctd.MipLevels = 1;
+        ctd.ArraySize = 1;
+        ctd.SampleDesc.Count = 1;
+        ctd.Usage = D3D11_USAGE_DEFAULT;
+        ctd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ctd.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+        D3D11_SUBRESOURCE_DATA ctInit = { themeRGBA.data(), static_cast<UINT>(kGrid * 4), 0 };
+        if (SUCCEEDED(g_pd3dDevice->CreateTexture2D(&ctd, &ctInit, &chunk.cellThemeTex))) {
+            g_pd3dDevice->CreateShaderResourceView(chunk.cellThemeTex, nullptr, &chunk.cellThemeSRV);
+        }
+        ctd.Format = DXGI_FORMAT_R8G8_UNORM;
+        D3D11_SUBRESOURCE_DATA cbInit = { blendRG.data(), static_cast<UINT>(kGrid * 2), 0 };
+        if (SUCCEEDED(g_pd3dDevice->CreateTexture2D(&ctd, &cbInit, &chunk.cellBlendTex))) {
+            g_pd3dDevice->CreateShaderResourceView(chunk.cellBlendTex, nullptr, &chunk.cellBlendSRV);
+        }
+
+        PaletteCBData palData = {};
+        D3D11_BUFFER_DESC pbd = {};
+        pbd.ByteWidth = sizeof(PaletteCBData);
+        pbd.Usage = D3D11_USAGE_DEFAULT;
+        pbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA pInit = { &palData, 0, 0 };
+        g_pd3dDevice->CreateBuffer(&pbd, &pInit, &chunk.paletteCB);
+
+        chunks_.push_back(chunk);
+        RebuildChunkPaletteCB(0);
+        RebuildWater();
+        RebuildFlora();
+
+        boundsMinX = chunk.bmin.x; boundsMinY = chunk.bmin.y; boundsMinZ = chunk.bmin.z;
+        boundsMaxX = chunk.bmax.x; boundsMaxY = chunk.bmax.y; boundsMaxZ = chunk.bmax.z;
+        totalTriangles = chunk.indexCount / 3;
+        loadedLabel = "Flora Preview: " + themeName;
+
+        if (resetCamera) {
+            camPos = { -12.0f, 12.5f, -15.0f };
+            camYaw = 0.68f;
+            camPitch = -0.34f;
         }
         return true;
     }
@@ -2458,10 +2779,23 @@ public:
     void UpdateCameraFromInput(bool isHovered, float dt, float canvasX = 0.0f, float canvasY = 0.0f, float canvasW = 0.0f, float canvasH = 0.0f) {
         ImGuiIO& io = ImGui::GetIO();
 
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Middle)) orbitActive_ = false;
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Right))  shiftPanActive_ = false;
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Middle)) {
+            orbitActive_ = false;
+            mmbPanActive_ = false;
+        }
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+            shiftPanActive_ = false;
+            altZoomActive_ = false;
+        }
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            altOrbitActive_ = false;
+        }
 
-        if (!isHovered && !orbitActive_ && !shiftPanActive_) return;
+        const bool anyDragActive = orbitActive_ || altOrbitActive_ || shiftPanActive_ || mmbPanActive_ || altZoomActive_;
+        if (!isHovered && !anyDragActive) return;
+
+        const float ySign = invertMouseY ? -1.0f : 1.0f;
+        const float sens = std::clamp(mouseSensitivity, 0.25f, 3.0f);
 
         auto pickWorldPoint = [&](float mx, float my, DirectX::XMFLOAT3& outPt) -> bool {
             if (canvasW < 4.0f || canvasH < 4.0f) return false;
@@ -2496,13 +2830,7 @@ public:
             return false;
         };
 
-        // Spacebar toggles Local Detail (Flora) on/off (matches FableWin)
-        if (isHovered && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
-            showFlora = !showFlora;
-        }
-
-        // Middle Mouse Button: Orbit camera around cursor's grabbed world point (FableWin RotateViewAroundGrabbedWorldPos)
-        if (isHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+        auto beginOrbitAtCursor = [&]() {
             DirectX::XMFLOAT3 anchor = {};
             if (pickWorldPoint(io.MousePos.x, io.MousePos.y, anchor)) {
                 orbitAnchor_ = anchor;
@@ -2515,49 +2843,115 @@ public:
                 };
                 orbitAnchor_ = { camPos.x + fwd0.x * 60.0f, camPos.y + fwd0.y * 60.0f, camPos.z + fwd0.z * 60.0f };
             }
-            orbitActive_ = true;
+        };
+
+        auto applyOrbitDelta = [&](float dx, float dy) {
+            if (std::fabs(dx) <= 0.0001f && std::fabs(dy) <= 0.0001f) return;
+            float offX = camPos.x - orbitAnchor_.x;
+            float offY = camPos.y - orbitAnchor_.y;
+            float offZ = camPos.z - orbitAnchor_.z;
+            float dist = std::sqrt(offX * offX + offY * offY + offZ * offZ);
+            if (dist < 1.0f) dist = 1.0f;
+
+            float dYaw = dx * 0.0055f * sens;
+            float dPitch = -dy * 0.0055f * sens * ySign;
+            float newPitch = std::clamp(camPitch + dPitch, -1.50f, 1.50f);
+            float appliedDPitch = newPitch - camPitch;
+            camYaw += dYaw;
+            camPitch = newPitch;
+
+            DirectX::XMVECTOR offset = DirectX::XMVectorSet(offX, offY, offZ, 0.0f);
+            DirectX::XMMATRIX rotY = DirectX::XMMatrixRotationY(dYaw);
+            offset = DirectX::XMVector3TransformNormal(offset, rotY);
+
+            DirectX::XMVECTOR fwdCur = DirectX::XMVectorSet(
+                std::sin(camYaw) * std::cos(camPitch),
+                std::sin(camPitch),
+                std::cos(camYaw) * std::cos(camPitch), 0.0f);
+            DirectX::XMVECTOR rightCur = DirectX::XMVector3Normalize(
+                DirectX::XMVector3Cross(DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f), fwdCur));
+            if (std::fabs(appliedDPitch) > 1e-6f) {
+                DirectX::XMMATRIX rotP = DirectX::XMMatrixRotationAxis(rightCur, -appliedDPitch);
+                offset = DirectX::XMVector3TransformNormal(offset, rotP);
+            }
+            DirectX::XMFLOAT3 oF;
+            DirectX::XMStoreFloat3(&oF, offset);
+            camPos = { orbitAnchor_.x + oF.x, orbitAnchor_.y + oF.y, orbitAnchor_.z + oF.z };
+        };
+
+        // Rebindable Flora toggle (default Space) & Fly Speed hotkeys (default PageUp/PageDown)
+        if (isHovered && !io.WantTextInput) {
+            if (g_WEKeybinds.ToggleFlora.IsPressed()) {
+                showFlora = !showFlora;
+            }
+            if (g_WEKeybinds.SpeedUp.IsPressed()) {
+                moveSpeed = std::clamp(moveSpeed * 1.25f, 10.0f, 300.0f);
+            }
+            if (g_WEKeybinds.SpeedDown.IsPressed()) {
+                moveSpeed = std::clamp(moveSpeed / 1.25f, 10.0f, 300.0f);
+            }
+        }
+
+        // Alt + LMB Orbit (supported across all navigation modes for Maya/Unity/Blender familiarity)
+        if (isHovered && io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            beginOrbitAtCursor();
+            altOrbitActive_ = true;
+        }
+        if (altOrbitActive_ && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            applyOrbitDelta(io.MouseDelta.x, io.MouseDelta.y);
+        }
+
+        // Middle Mouse Button:
+        // - Standard (0) & Orbit (2): MMB = Orbit, Shift+MMB (or Alt+MMB) = Screen-space Pan
+        // - Unreal (1): MMB = Screen-space Pan, Shift+MMB = Orbit
+        if (isHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+            bool wantPan = (navMode == 1) ? !io.KeyShift : (io.KeyShift || io.KeyAlt);
+            if (wantPan) {
+                mmbPanActive_ = true;
+            }
+            else {
+                beginOrbitAtCursor();
+                orbitActive_ = true;
+            }
         }
         if (orbitActive_ && ImGui::IsMouseDown(ImGuiMouseButton_Middle)) {
-            float dx = io.MouseDelta.x;
-            float dy = io.MouseDelta.y;
-            if (std::fabs(dx) > 0.0001f || std::fabs(dy) > 0.0001f) {
-                float offX = camPos.x - orbitAnchor_.x;
-                float offY = camPos.y - orbitAnchor_.y;
-                float offZ = camPos.z - orbitAnchor_.z;
-                float dist = std::sqrt(offX * offX + offY * offY + offZ * offZ);
-                if (dist < 1.0f) dist = 1.0f;
-
-                float dYaw = dx * 0.0055f;
-                float dPitch = -dy * 0.0055f;
-                float newPitch = std::clamp(camPitch + dPitch, -1.50f, 1.50f);
-                float appliedDPitch = newPitch - camPitch;
-                camYaw += dYaw;
-                camPitch = newPitch;
-
-                // Rotate camera offset vector by yaw around world Y and pitch around camera right axis
-                DirectX::XMVECTOR offset = DirectX::XMVectorSet(offX, offY, offZ, 0.0f);
-                DirectX::XMMATRIX rotY = DirectX::XMMatrixRotationY(dYaw);
-                offset = DirectX::XMVector3TransformNormal(offset, rotY);
-
+            applyOrbitDelta(io.MouseDelta.x, io.MouseDelta.y);
+        }
+        if (mmbPanActive_ && ImGui::IsMouseDown(ImGuiMouseButton_Middle)) {
+            if (std::fabs(io.MouseDelta.x) > 0.0001f || std::fabs(io.MouseDelta.y) > 0.0001f) {
                 DirectX::XMVECTOR fwdCur = DirectX::XMVectorSet(
                     std::sin(camYaw) * std::cos(camPitch),
                     std::sin(camPitch),
                     std::cos(camYaw) * std::cos(camPitch), 0.0f);
-                DirectX::XMVECTOR rightCur = DirectX::XMVector3Normalize(
-                    DirectX::XMVector3Cross(DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f), fwdCur));
-                if (std::fabs(appliedDPitch) > 1e-6f) {
-                    DirectX::XMMATRIX rotP = DirectX::XMMatrixRotationAxis(rightCur, -appliedDPitch);
-                    DirectX::XMVECTOR rotOff = DirectX::XMVector3TransformNormal(offset, rotP);
-                    offset = rotOff;
-                }
-                DirectX::XMFLOAT3 oF;
-                DirectX::XMStoreFloat3(&oF, offset);
-                camPos = { orbitAnchor_.x + oF.x, orbitAnchor_.y + oF.y, orbitAnchor_.z + oF.z };
+                DirectX::XMVECTOR worldUpCur = DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+                DirectX::XMVECTOR rightCur = DirectX::XMVector3Normalize(DirectX::XMVector3Cross(worldUpCur, fwdCur));
+                DirectX::XMVECTOR upCur = DirectX::XMVector3Normalize(DirectX::XMVector3Cross(fwdCur, rightCur));
+                float panScale = moveSpeed * 0.0035f * sens;
+                DirectX::XMVECTOR posCur = DirectX::XMLoadFloat3(&camPos);
+                posCur = DirectX::XMVectorAdd(posCur, DirectX::XMVectorScale(rightCur, -io.MouseDelta.x * panScale));
+                posCur = DirectX::XMVectorAdd(posCur, DirectX::XMVectorScale(upCur, io.MouseDelta.y * panScale));
+                DirectX::XMStoreFloat3(&camPos, posCur);
             }
         }
 
+        // Alt + RMB Drag: Smooth Dolly Zoom (Maya / Unreal / Blender style)
+        if (!suppressRightDragLook && isHovered && io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+            altZoomActive_ = true;
+        }
+        if (altZoomActive_ && ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+            float dz = (io.MouseDelta.x - io.MouseDelta.y) * moveSpeed * 0.008f * sens;
+            if (std::fabs(dz) > 0.0001f) {
+                DirectX::XMVECTOR fwdCur = DirectX::XMVectorSet(
+                    std::sin(camYaw) * std::cos(camPitch),
+                    std::sin(camPitch),
+                    std::cos(camYaw) * std::cos(camPitch), 0.0f);
+                DirectX::XMVECTOR posCur = DirectX::XMLoadFloat3(&camPos);
+                posCur = DirectX::XMVectorAdd(posCur, DirectX::XMVectorScale(fwdCur, dz));
+                DirectX::XMStoreFloat3(&camPos, posCur);
+            }
+        }
         // Shift + RMB: Drag/pan across the map keeping the grabbed ground point under cursor
-        if (!suppressRightDragLook && isHovered && io.KeyShift && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        else if (!suppressRightDragLook && isHovered && io.KeyShift && !io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             DirectX::XMFLOAT3 pt = {};
             if (pickWorldPoint(io.MousePos.x, io.MousePos.y, pt)) {
                 panPlaneY_ = pt.y;
@@ -2579,14 +2973,12 @@ public:
                         float curZ = ro.z + rd.z * t;
                         float deltaX = shiftPanAnchor_.x - curX;
                         float deltaZ = shiftPanAnchor_.z - curZ;
-                        // Clamp per-frame jump when ray is near horizon
                         deltaX = std::clamp(deltaX, -120.0f, 120.0f);
                         deltaZ = std::clamp(deltaZ, -120.0f, 120.0f);
                         camPos.x += deltaX;
                         camPos.z += deltaZ;
                     }
                     else {
-                        // Horizon fallback: screen-space horizontal pan
                         float hPan = (std::max)(20.0f, std::fabs(camPos.y - panPlaneY_)) * 0.003f;
                         float rX = std::cos(camYaw), rZ = -std::sin(camYaw);
                         float fX = std::sin(camYaw), fZ =  std::cos(camYaw);
@@ -2596,18 +2988,18 @@ public:
                 }
             }
         }
-        else if (!suppressRightDragLook && !io.KeyShift && isHovered && ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f)) {
-            camYaw += io.MouseDelta.x * 0.005f;
-            camPitch = std::clamp(camPitch - io.MouseDelta.y * 0.005f, -1.52f, 1.52f);
+        else if (!suppressRightDragLook && !altZoomActive_ && !io.KeyShift && !io.KeyAlt && isHovered && ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f)) {
+            camYaw += io.MouseDelta.x * 0.005f * sens;
+            camPitch = std::clamp(camPitch - io.MouseDelta.y * 0.005f * sens * ySign, -1.52f, 1.52f);
         }
 
         if (isHovered && !io.WantTextInput) {
             float rotScale = io.KeyShift ? 2.6f : (io.KeyCtrl ? 0.35f : 1.0f);
-            float rotSpd = 1.5f * rotScale * dt;
+            float rotSpd = 1.5f * rotScale * sens * dt;
             if (ImGui::IsKeyDown(ImGuiKey_LeftArrow))  camYaw -= rotSpd;
             if (ImGui::IsKeyDown(ImGuiKey_RightArrow)) camYaw += rotSpd;
-            if (ImGui::IsKeyDown(ImGuiKey_UpArrow))    camPitch = std::clamp(camPitch + rotSpd, -1.52f, 1.52f);
-            if (ImGui::IsKeyDown(ImGuiKey_DownArrow))  camPitch = std::clamp(camPitch - rotSpd, -1.52f, 1.52f);
+            if (ImGui::IsKeyDown(ImGuiKey_UpArrow))    camPitch = std::clamp(camPitch + rotSpd * ySign, -1.52f, 1.52f);
+            if (ImGui::IsKeyDown(ImGuiKey_DownArrow))  camPitch = std::clamp(camPitch - rotSpd * ySign, -1.52f, 1.52f);
         }
 
         DirectX::XMVECTOR forward = DirectX::XMVectorSet(
@@ -2615,25 +3007,42 @@ public:
             std::sin(camPitch),
             std::cos(camYaw) * std::cos(camPitch),
             0.0f);
+        DirectX::XMVECTOR flatForward = DirectX::XMVectorSet(
+            std::sin(camYaw),
+            0.0f,
+            std::cos(camYaw),
+            0.0f);
+        DirectX::XMVECTOR moveFwd = flatMovement ? flatForward : forward;
         DirectX::XMVECTOR worldUp = DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
         DirectX::XMVECTOR right = DirectX::XMVector3Normalize(DirectX::XMVector3Cross(worldUp, forward));
 
         DirectX::XMVECTOR pos = DirectX::XMLoadFloat3(&camPos);
 
+        // Mouse wheel: if RMB is held and rmbWheelSpeed is enabled (or in Unreal mode with RMB), adjust fly speed; otherwise dolly forward
         if (isHovered && io.MouseWheel != 0.0f) {
-            float wheelScale = io.KeyShift ? 2.5f : (io.KeyCtrl ? 0.25f : 1.0f);
-            pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(forward, io.MouseWheel * moveSpeed * 0.25f * wheelScale));
+            bool adjustSpeed = (rmbWheelSpeed || navMode == 1) && ImGui::IsMouseDown(ImGuiMouseButton_Right);
+            if (adjustSpeed) {
+                moveSpeed = std::clamp(moveSpeed * std::pow(1.18f, io.MouseWheel), 10.0f, 300.0f);
+            }
+            else {
+                float wheelScale = io.KeyShift ? 2.5f : (io.KeyCtrl ? 0.25f : 1.0f);
+                pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(forward, io.MouseWheel * moveSpeed * 0.25f * wheelScale));
+            }
         }
 
-        if (isHovered && !io.WantTextInput) {
+        // Keyboard movement (rebindable via g_WEKeybinds):
+        // In Unreal mode (navMode == 1), keyboard flight activates while holding RMB so keys stay free for editing tools.
+        bool allowKeyFlight = (navMode != 1) || ImGui::IsMouseDown(ImGuiMouseButton_Right);
+        bool suppressForCtrlChord = io.KeyCtrl && (g_WEKeybinds.Save.IsPressed() || g_WEKeybinds.Undo.IsPressed() || g_WEKeybinds.Redo.IsPressed() || g_WEKeybinds.Toggle2D3D.IsPressed());
+        if (isHovered && !io.WantTextInput && allowKeyFlight && !suppressForCtrlChord) {
             float speedMul = io.KeyShift ? 3.0f : (io.KeyCtrl ? 0.25f : 1.0f); // Shift = faster, Ctrl = slower (#13)
             float spd = moveSpeed * speedMul * dt;
-            if (ImGui::IsKeyDown(ImGuiKey_W)) pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(forward, spd));
-            if (ImGui::IsKeyDown(ImGuiKey_S)) pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(forward, -spd));
-            if (ImGui::IsKeyDown(ImGuiKey_D)) pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(right, spd));
-            if (ImGui::IsKeyDown(ImGuiKey_A)) pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(right, -spd));
-            if (ImGui::IsKeyDown(ImGuiKey_E)) pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(worldUp, spd));
-            if (ImGui::IsKeyDown(ImGuiKey_Q)) pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(worldUp, -spd));
+            if (g_WEKeybinds.MoveForward.IsMoveKeyDown())  pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(moveFwd, spd));
+            if (g_WEKeybinds.MoveBackward.IsMoveKeyDown()) pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(moveFwd, -spd));
+            if (g_WEKeybinds.StrafeRight.IsMoveKeyDown())  pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(right, spd));
+            if (g_WEKeybinds.StrafeLeft.IsMoveKeyDown())   pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(right, -spd));
+            if (g_WEKeybinds.MoveUp.IsMoveKeyDown())       pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(worldUp, spd));
+            if (g_WEKeybinds.MoveDown.IsMoveKeyDown())     pos = DirectX::XMVectorAdd(pos, DirectX::XMVectorScale(worldUp, -spd));
         }
 
         DirectX::XMStoreFloat3(&camPos, pos);
@@ -2646,7 +3055,8 @@ public:
         const EvaluatedEnvironment& env,
         SkyRenderer* sky,
         bool showSkybox = true,
-        int selectedThingIdx = -1)
+        int selectedThingIdx = -1,
+        const EvaluatedEnvironment* lightningEnv = nullptr)
     {
         if (!EnsureInitialized() || !g_pd3dDeviceContext) return;
         animTime += dt;
@@ -2745,56 +3155,113 @@ public:
                 float y = 0.0f;
                 return SampleTerrainHeight(fx, fy, y) ? y : -1000.0f;
             };
+            particles_.maxRadius = particleRadius;
             particles_.Update(dt, frustum, camPos, view, objects_.GetSections(), terrainH, enableFrustumCulling, lodDistanceScale);
         }
 
-        // Upload active dynamic point/spot lights (frustum & distance culled, capped at 24 for high FPS #17)
+        // Sync shadow settings first so spotlight shadow distance links cleanly to Shadow Distance * 0.5x
+        shadows_.shadowResolution = shadowResolution;
+        shadows_.shadowDistanceMult = shadowDistanceMult;
+        const float spotShadowDist = shadows_.GetFadeEnd() * 0.5f;
+
+        // Collect active dynamic point/spot lights (up to 256 scene lights -> 16x16m spatial grid with retail 5-light cap)
         LightCBData ldata = {};
-        if (lightCB_) {
-            if (showLights) {
-                float maxLightDist = 140.0f * (std::max)(0.5f, lodDistanceScale);
-                objects_.BuildLightCB(camPos, animTime, ldata, enableFrustumCulling ? &frustum : nullptr, maxLightDist);
-                if (drawParticles) {
-                    particles_.AppendDynamicLights(camPos, ldata, maxLightDist);
-                }
+        ActiveSpotShadowInfo spotShadow;
+        lightGrid_.Clear();
+        if (showLights) {
+            float maxLightDist = 200.0f * (std::max)(0.5f, lodDistanceScale);
+            objects_.BuildLightCB(camPos, env, animTime, ldata, lightGrid_, &spotShadow, enableFrustumCulling ? &frustum : nullptr, maxLightDist, spotShadowDist);
+            if (drawParticles) {
+                particles_.AppendDynamicLights(camPos, ldata, lightGrid_, maxLightDist);
             }
-            D3D11_MAPPED_SUBRESOURCE lm = {};
-            if (SUCCEEDED(g_pd3dDeviceContext->Map(lightCB_, 0, D3D11_MAP_WRITE_DISCARD, 0, &lm))) {
-                std::memcpy(lm.pData, &ldata, sizeof(LightCBData));
-                g_pd3dDeviceContext->Unmap(lightCB_, 0);
-            }
+            lightGrid_.Build(camPos);
+            ldata.gridOrigin = { lightGrid_.originX, lightGrid_.originZ, static_cast<float>(kLightGridDim), kLightGridInvCellSize };
         }
 
-        // Prepare frustum-culled + native-LOD-bucketed objects into single dynamic instance VB
+        // Prepare frustum-culled + native-LOD-bucketed objects (with exact per-object 5-light selection!)
         objects_.PrepareFrame(
             frustum, camPos,
             showObjects && !wireframeOnly && shadingMode != 3,
             showCreatures && !wireframeOnly && shadingMode != 3,
             showMarkers && !wireframeOnly && shadingMode != 3,
             selectedThingIdx, lodDistanceScale, enableMeshLOD, enableFrustumCulling,
-            showLights ? &ldata : nullptr);
+            showLights ? &lightGrid_ : nullptr);
 
-        // 0a2. Optional Directional Shadow Map Depth Pass (Objects, Creatures & CastShadows=TRUE Flora — NO terrain self-shadowing #1, #2)
-        shadows_.shadowResolution = shadowResolution;
-        shadows_.shadowDistanceMult = shadowDistanceMult;
-        bool shadowsActive = showShadows && !wireframeOnly && shadingMode != 3 && !chunks_.empty();
+        // 0a2. Retail Fable Shadow Pass (linked to single Show Shadows toggle):
+        //  - Outdoor regions (EnableSpotlightShadowMode == FALSE): Directional sun/moon shadow map
+        //  - Interior/Spotlight regions (EnableSpotlightShadowMode == TRUE): Sun shadows auto-disabled; nearest spotlight shadow map at 0.5x Shadow Distance
+        const bool spotMode = env.spotlightShadowMode;
+        bool dirShadowsActive = !spotMode && showShadows && !wireframeOnly && shadingMode != 3 && !chunks_.empty();
+        bool spotShadowActive = spotMode && showLights && showShadows && spotShadow.active && !wireframeOnly && shadingMode != 3 && !chunks_.empty();
+        bool shadowsActive = false;
         DirectX::XMMATRIX lightVP = DirectX::XMMatrixIdentity();
-        if (shadowsActive && shadows_.EnsureInitialized()) {
+        if (dirShadowsActive && shadows_.EnsureInitialized()) {
             lightVP = shadows_.BeginShadowPass(camPos, camForward, env.activeLightDir);
-            objects_.RenderShadowDepth(lightVP, showObjects, showCreatures);
+            objects_.RenderShadowDepth(lightVP, camPos, shadows_.GetFadeEnd() * 1.4f, showObjects, showCreatures);
             if (showFlora) {
                 flora_.RenderShadowDepth(lightVP, camPos, animTime, shadows_.GetFadeEnd() * 1.4f);
             }
             g_pd3dDeviceContext->OMSetRenderTargets(1, &activeRTV, dsv_);
             g_pd3dDeviceContext->RSSetViewports(1, &vp);
-            objects_.SetShadowContext(true, lightVP, 1.0f / static_cast<float>((std::max)(512, shadows_.GetActiveResolution())), shadows_.GetFadeStart(), shadows_.GetFadeEnd());
+            float shadowTexel = 1.0f / static_cast<float>((std::max)(512, shadows_.GetActiveResolution()));
+            objects_.SetShadowContext(true, lightVP, shadowTexel, shadows_.GetFadeStart(), shadows_.GetFadeEnd());
+            flora_.SetShadowContext(true, lightVP, shadowTexel, shadows_.GetFadeStart(), shadows_.GetFadeEnd());
+            water_.SetShadowContext(true, lightVP, shadowTexel, shadows_.GetFadeStart(), shadows_.GetFadeEnd());
+            shadowsActive = true;
+        }
+        else if (spotShadowActive && shadows_.EnsureInitialized()) {
+            lightVP = shadows_.BeginSpotShadowPass(spotShadow.posDX, spotShadow.dirDX, spotShadow.outerRadius, spotShadow.coneWidth);
+            float spotCullDist = (std::max)(spotShadow.outerRadius * 1.25f, spotShadowDist);
+            objects_.RenderShadowDepth(lightVP, spotShadow.posDX, spotCullDist, showObjects, showCreatures);
+            if (showFlora) {
+                flora_.RenderShadowDepth(lightVP, spotShadow.posDX, animTime, spotCullDist);
+            }
+            g_pd3dDeviceContext->OMSetRenderTargets(1, &activeRTV, dsv_);
+            g_pd3dDeviceContext->RSSetViewports(1, &vp);
+            float shadowTexel = 1.0f / static_cast<float>((std::max)(512, shadows_.GetActiveResolution()));
+            float spotFadeStart = spotShadowDist * 0.5f;
+            float spotFadeEnd = spotShadowDist;
+            objects_.SetShadowContext(true, lightVP, shadowTexel, spotFadeStart, spotFadeEnd);
+            flora_.SetShadowContext(true, lightVP, shadowTexel, spotFadeStart, spotFadeEnd);
+            water_.SetShadowContext(false, DirectX::XMMatrixIdentity(), shadowTexel, 8.0f, 32.0f);
+            shadowsActive = true;
         }
         else {
+            dirShadowsActive = false;
+            spotShadowActive = false;
             shadowsActive = false;
             objects_.SetShadowContext(false, DirectX::XMMatrixIdentity(), 1.0f / 1024.0f, 8.0f, 32.0f);
+            flora_.SetShadowContext(false, DirectX::XMMatrixIdentity(), 1.0f / 1024.0f, 8.0f, 32.0f);
+            water_.SetShadowContext(false, DirectX::XMMatrixIdentity(), 1.0f / 1024.0f, 8.0f, 32.0f);
         }
 
-        // Step Lightning flash boost for Weather (#6) & apply Show Fog toggle (#2)
+        // Upload LightCB (b2) + SceneLights StructuredBuffer (t9) + 16x16m LightGrid StructuredBuffer (t11)
+        ldata.lightHeader.y = spotMode ? 1.0f : 0.0f;
+        if (lightCB_) {
+            D3D11_MAPPED_SUBRESOURCE lm = {};
+            if (SUCCEEDED(g_pd3dDeviceContext->Map(lightCB_, 0, D3D11_MAP_WRITE_DISCARD, 0, &lm))) {
+                std::memcpy(lm.pData, &ldata, sizeof(LightCBData));
+                g_pd3dDeviceContext->Unmap(lightCB_, 0);
+            }
+        }
+        if (sceneLightsBuf_ && showLights && !lightGrid_.lights.empty()) {
+            D3D11_MAPPED_SUBRESOURCE sm = {};
+            if (SUCCEEDED(g_pd3dDeviceContext->Map(sceneLightsBuf_, 0, D3D11_MAP_WRITE_DISCARD, 0, &sm))) {
+                auto* dst = reinterpret_cast<GPUPointLight*>(sm.pData);
+                size_t n = (std::min)(lightGrid_.lights.size(), static_cast<size_t>(kMaxSceneLights));
+                for (size_t i = 0; i < n; ++i) dst[i] = lightGrid_.lights[i].gpu;
+                g_pd3dDeviceContext->Unmap(sceneLightsBuf_, 0);
+            }
+        }
+        if (lightGridBuf_ && showLights) {
+            D3D11_MAPPED_SUBRESOURCE gm = {};
+            if (SUCCEEDED(g_pd3dDeviceContext->Map(lightGridBuf_, 0, D3D11_MAP_WRITE_DISCARD, 0, &gm))) {
+                std::memcpy(gm.pData, lightGrid_.gpuCells.data(), sizeof(LightGridCellGPU) * lightGrid_.gpuCells.size());
+                g_pd3dDeviceContext->Unmap(lightGridBuf_, 0);
+            }
+        }
+
+        // Step Lightning flash using retail Lightning Environment Theme (#4)
         EvaluatedEnvironment renderEnv = env;
         if (!showFog) {
             renderEnv.fogAlpha = 0.0f;
@@ -2802,18 +3269,24 @@ public:
         if (showWeather) {
             float flash = weather_.StepLightning(dt, env.lightningFrequency);
             if (flash > 0.01f) {
-                renderEnv.ambientColor.x = (std::min)(1.0f, renderEnv.ambientColor.x + flash * 0.65f);
-                renderEnv.ambientColor.y = (std::min)(1.0f, renderEnv.ambientColor.y + flash * 0.70f);
-                renderEnv.ambientColor.z = (std::min)(1.0f, renderEnv.ambientColor.z + flash * 0.85f);
-                renderEnv.fogColor.x     = (std::min)(1.0f, renderEnv.fogColor.x + flash * 0.55f);
-                renderEnv.fogColor.y     = (std::min)(1.0f, renderEnv.fogColor.y + flash * 0.60f);
-                renderEnv.fogColor.z     = (std::min)(1.0f, renderEnv.fogColor.z + flash * 0.75f);
+                if (lightningEnv) {
+                    renderEnv = LerpEnvironment(renderEnv, *lightningEnv, flash);
+                    if (!showFog) renderEnv.fogAlpha = 0.0f;
+                }
+                else {
+                    renderEnv.ambientColor.x = (std::min)(1.0f, renderEnv.ambientColor.x + flash * 0.65f);
+                    renderEnv.ambientColor.y = (std::min)(1.0f, renderEnv.ambientColor.y + flash * 0.70f);
+                    renderEnv.ambientColor.z = (std::min)(1.0f, renderEnv.ambientColor.z + flash * 0.85f);
+                    renderEnv.fogColor.x     = (std::min)(1.0f, renderEnv.fogColor.x + flash * 0.55f);
+                    renderEnv.fogColor.y     = (std::min)(1.0f, renderEnv.fogColor.y + flash * 0.60f);
+                    renderEnv.fogColor.z     = (std::min)(1.0f, renderEnv.fogColor.z + flash * 0.75f);
+                }
             }
         }
 
         // 0b. Render Fable Skybox (centered at camera, depth disabled)
         if (drawSky) {
-            sky->Render(camPos, viewNoTrans, projSky, env, assets_, animTime);
+            sky->Render(camPos, viewNoTrans, projSky, renderEnv, assets_, animTime);
         }
 
         terrainPatchesDrawn_ = 0;
@@ -2825,8 +3298,8 @@ public:
         // 0c. Full-world .stb Backdrop Terrain Pass (all non-locked maps, frustum-culled + streaming LOD)
         stbWorld_.enabled = showStbBackdrop;
         if (showStbBackdrop && stbWorld_.IsOpen()) {
-            stbWorld_.RenderTerrain(vpMat, camPos, renderEnv, frustum, enableFrustumCulling,
-                lodDistanceScale, shadingMode, showWireframe, wireframeOnly, animTime);
+            stbWorld_.RenderTerrain(vpMat, camPos, camForward, renderEnv, frustum, enableFrustumCulling,
+                lodDistanceScale, shadingMode, showWireframe, wireframeOnly, animTime, dirShadowsActive);
         }
 
         if (!chunks_.empty()) {
@@ -2840,18 +3313,25 @@ public:
                     auto* cb = reinterpret_cast<TerrainCB*>(mapped.pData);
                     cb->viewProj = vpMat;
                     cb->lightViewProj = lightVP;
-                    cb->lightDir = { env.activeLightDir.x, env.activeLightDir.y, env.activeLightDir.z, animTime };
+                    cb->lightDir = { renderEnv.activeLightDir.x, renderEnv.activeLightDir.y, renderEnv.activeLightDir.z, animTime };
                     cb->camPos = { camPos.x, camPos.y, camPos.z, chunkReceivesLights ? 1.0f : 0.0f };
-                    cb->fogColor = { env.fogColor.x, env.fogColor.y, env.fogColor.z, modeFlag };
-                    cb->params = { static_cast<float>(gw), static_cast<float>(gh), uvTileScale, env.fogStartZ };
-                    cb->diffuseColor = { env.diffuseColor.x, env.diffuseColor.y, env.diffuseColor.z, env.fogEndZ };
+                    cb->camForward = { camForward.x, camForward.y, camForward.z, 0.0f };
+                    cb->fogColor = { renderEnv.fogColor.x, renderEnv.fogColor.y, renderEnv.fogColor.z, modeFlag };
+                    cb->params = { static_cast<float>(gw), static_cast<float>(gh), uvTileScale, renderEnv.fogStartZ };
+                    cb->diffuseColor = { renderEnv.diffuseColor.x, renderEnv.diffuseColor.y, renderEnv.diffuseColor.z, renderEnv.fogEndZ };
                     cb->ambientColor = { renderEnv.ambientColor.x, renderEnv.ambientColor.y, renderEnv.ambientColor.z, 1.0f / static_cast<float>((std::max)(512, shadows_.GetActiveResolution())) };
                     cb->backlightColor = { renderEnv.backlightColor.x, renderEnv.backlightColor.y, renderEnv.backlightColor.z, renderEnv.fogAlpha };
                     cb->waterColor = { renderEnv.waterColor.x, renderEnv.waterColor.y, renderEnv.waterColor.z, renderEnv.waterAlphaFactor };
                     cb->seaColor = { renderEnv.seaColor.x, renderEnv.seaColor.y, renderEnv.seaColor.z, renderEnv.waterSpecFactor };
                     cb->skyGradTop = { renderEnv.skyGradTop.x, renderEnv.skyGradTop.y, renderEnv.skyGradTop.z, shadowsActive ? 1.0f : 0.0f };
                     cb->skyGradBottom = { renderEnv.skyGradBottom.x, renderEnv.skyGradBottom.y, renderEnv.skyGradBottom.z, overlayActive ? overlayIntensity : 0.0f };
-                    cb->shadowParams = { renderEnv.shadowFactor, renderEnv.fadedShadowFactor, shadows_.GetFadeStart(), shadows_.GetFadeEnd() };
+                    cb->shadowParams = {
+                        renderEnv.shadowFactor,
+                        renderEnv.fadedShadowFactor,
+                        spotShadowActive ? (spotShadowDist * 0.5f) : shadows_.GetFadeStart(),
+                        spotShadowActive ? spotShadowDist : shadows_.GetFadeEnd()
+                    };
+                    cb->terrainParams = { terrainBgFadeStart, (std::max)(16.0f, terrainBgFadeStart * 0.33f), 0.0f, 0.0f };
                     g_pd3dDeviceContext->Unmap(cb_, 0);
                 }
             };
@@ -2864,6 +3344,10 @@ public:
             g_pd3dDeviceContext->VSSetConstantBuffers(0, 1, &cb_);
             g_pd3dDeviceContext->PSSetConstantBuffers(0, 1, &cb_);
             if (lightCB_) g_pd3dDeviceContext->PSSetConstantBuffers(2, 1, &lightCB_);
+            if (showLights) {
+                g_pd3dDeviceContext->PSSetShaderResources(9, 1, &sceneLightsSRV_);
+                g_pd3dDeviceContext->PSSetShaderResources(11, 1, &lightGridSRV_);
+            }
             g_pd3dDeviceContext->PSSetSamplers(0, 1, &sampler_);
             if (shadowsActive) {
                 ID3D11ShaderResourceView* sSRV = shadows_.GetSRV();
@@ -2874,17 +3358,9 @@ public:
             g_pd3dDeviceContext->OMSetDepthStencilState(dsState_, 0);
             g_pd3dDeviceContext->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
 
-            int activeLights = showLights ? static_cast<int>(ldata.lightHeader.x) : 0;
+            const bool hasAnySceneLights = showLights && (!lightGrid_.lights.empty() || lightGrid_.HasPrimarySpot());
             auto boxHasLights = [&](const DirectX::XMFLOAT3& bmin, const DirectX::XMFLOAT3& bmax) -> bool {
-                for (int li = 0; li < activeLights; ++li) {
-                    const auto& L = ldata.lights[li];
-                    float lx = std::clamp(L.posInner.x, bmin.x, bmax.x) - L.posInner.x;
-                    float ly = std::clamp(L.posInner.y, bmin.y, bmax.y) - L.posInner.y;
-                    float lz = std::clamp(L.posInner.z, bmin.z, bmax.z) - L.posInner.z;
-                    float r = L.colOuter.w;
-                    if (lx * lx + ly * ly + lz * lz <= r * r) return true;
-                }
-                return false;
+                return hasAnySceneLights && lightGrid_.HasAnyLightInAABB(bmin, bmax);
             };
 
             auto drawTerrainPass = [&](float modeFlag, bool countStats) {
@@ -2951,26 +3427,29 @@ public:
                 drawTerrainPass(3.0f, wireframeOnly);
             }
 
-            // 1b. GPU-Instanced Flora Pass (32x32m CPU frustum + distance culled before translucent water)
+            // 1b. GPU-Instanced Flora Pass (32x32m CPU frustum + distance + per-tile 5-light grid)
             if (showFlora && !wireframeOnly && shadingMode != 3 && flora_.GetTotalInstanceCount() > 0) {
                 flora_.windEnabled = floraWindEnabled;
-                flora_.Render(vpMat, camPos, renderEnv, animTime, floraDistanceScale, frustum, enableFrustumCulling);
+                flora_.Render(vpMat, camPos, camForward, renderEnv, animTime, floraDistanceScale, frustum, enableFrustumCulling,
+                    showLights ? lightCB_ : nullptr, showLights ? &lightGrid_ : nullptr,
+                    showLights ? sceneLightsSRV_ : nullptr, showLights ? lightGridSRV_ : nullptr);
             }
 
             // 1c. GPU-Instanced .tng World Objects, Buildings & Creatures — Opaque Pass (before translucent water)
             if ((showObjects || showCreatures) && !wireframeOnly && shadingMode != 3 &&
                 objects_.GetVisibleInstanceCount() > 0) {
-                objects_.Render(vpMat, camPos, renderEnv, showObjects, showCreatures, false, false, lightCB_);
+                objects_.Render(vpMat, camPos, camForward, renderEnv, showObjects, showCreatures, false, false,
+                    lightCB_, showLights ? sceneLightsSRV_ : nullptr);
             }
 
             // 1d. Pre-Water Particles Pass (FableWin PreWaterEffect == true)
             if (drawParticles) {
-                particles_.Render(vpMat, camPos, renderEnv, true);
+                particles_.Render(vpMat, camPos, camForward, renderEnv, true);
             }
 
             // 1e. Full-world .stb Background Water Pass (before foreground water/particles/markers so they layer cleanly!)
             if (showStbBackdrop && showWater && !wireframeOnly && shadingMode != 3 && stbWorld_.IsOpen()) {
-                stbWorld_.RenderWater(vpMat, camPos, renderEnv, assets_, hasEnvMap ? envMapSRV_ : nullptr, waterBumpStrength, animTime);
+                stbWorld_.RenderWater(vpMat, camPos, camForward, renderEnv, assets_, hasEnvMap ? envMapSRV_ : nullptr, waterBumpStrength, animTime, dirShadowsActive);
             }
 
             // 2. Vanilla Water / Sea / Ice Pass (skip MSAA resolve + scene copy when no water is in frustum!)
@@ -2985,18 +3464,19 @@ public:
             // 2b. Semi-Transparent Objects/Windows Pass (alpha-blended glass after water)
             if ((showObjects || showCreatures) && !wireframeOnly && shadingMode != 3 &&
                 objects_.GetVisibleInstanceCount() > 0) {
-                objects_.Render(vpMat, camPos, renderEnv, showObjects, showCreatures, false, true, lightCB_);
+                objects_.Render(vpMat, camPos, camForward, renderEnv, showObjects, showCreatures, false, true,
+                    lightCB_, showLights ? sceneLightsSRV_ : nullptr);
             }
 
             // 2c. Post-Water Particles Pass (campfires, smoke, sunbeams, lamp glows, butterflies, mesh particles)
             if (drawParticles) {
-                particles_.Render(vpMat, camPos, renderEnv, false);
+                particles_.Render(vpMat, camPos, camForward, renderEnv, false);
             }
 
             // 3. Editor Markers & Helpers Pass (after water so markers don't pollute water reflections and stay visible over water)
             if (showMarkers && !wireframeOnly && shadingMode != 3 && objects_.GetVisibleInstanceCount() > 0) {
-                objects_.Render(vpMat, camPos, renderEnv, false, false, true, false, lightCB_);
-                objects_.Render(vpMat, camPos, renderEnv, false, false, true, true, lightCB_);
+                objects_.Render(vpMat, camPos, camForward, renderEnv, false, false, true, false, lightCB_, showLights ? sceneLightsSRV_ : nullptr);
+                objects_.Render(vpMat, camPos, camForward, renderEnv, false, false, true, true, lightCB_, showLights ? sceneLightsSRV_ : nullptr);
             }
 
             // 4. Selected Object Stencil Gold Outline Pass
@@ -3021,7 +3501,7 @@ public:
         else {
             // No live .lev chunks loaded: still render full-world .stb Background Water Pass
             if (showStbBackdrop && showWater && !wireframeOnly && shadingMode != 3 && stbWorld_.IsOpen()) {
-                stbWorld_.RenderWater(vpMat, camPos, renderEnv, assets_, hasEnvMap ? envMapSRV_ : nullptr, waterBumpStrength, animTime);
+                stbWorld_.RenderWater(vpMat, camPos, camForward, renderEnv, assets_, hasEnvMap ? envMapSRV_ : nullptr, waterBumpStrength, animTime, dirShadowsActive);
             }
         }
 
@@ -3064,6 +3544,7 @@ public:
                     cb->viewProj = vpMat;
                     cb->lightDir = { env.activeLightDir.x, env.activeLightDir.y, env.activeLightDir.z, animTime };
                     cb->camPos = { camPos.x, camPos.y, camPos.z, 0.0f };
+                    cb->camForward = { camForward.x, camForward.y, camForward.z, 0.0f };
                     cb->fogColor = { env.fogColor.x, env.fogColor.y, env.fogColor.z, 1.0f }; // modeFlag=1: vertex color
                     cb->params = { 1.0f, 1.0f, 1.0f, env.fogStartZ };
                     cb->diffuseColor = { env.diffuseColor.x, env.diffuseColor.y, env.diffuseColor.z, env.fogEndZ };
@@ -3092,22 +3573,41 @@ public:
             DirectX::XMFLOAT3 camRight = { std::cos(camYaw), 0.0f, -std::sin(camYaw) };
             DirectX::XMFLOAT3 camUpV = { 0.0f, 1.0f, 0.0f };
             DirectX::XMMATRIX invView = DirectX::XMMatrixInverse(nullptr, view);
-            weather_.Render(vpMat, invView, camPos, camRight, camUpV, renderEnv, assets_, animTime);
+            weather_.Render(vpMat, invView, camPos, camRight, camUpV, renderEnv, assets_, animTime, &objects_.GetWeatherMasks());
+        }
+
+        // 4e. Sun Flare & Lens Flare Pass (with hardware D3D11_QUERY_OCCLUSION #13)
+        if (showSunFlare && drawSky && sky && !wireframeOnly && shadingMode != 3) {
+            sky->RenderSunFlare(camPos, view, proj, renderEnv, assets_, width, height);
         }
 
         if (activeMsaaSamples_ > 1 && msaaRtTex_ && rtTex_) {
             g_pd3dDeviceContext->ResolveSubresource(rtTex_, 0, msaaRtTex_, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
         }
 
-        // 5. Retail Fable Screen-Space Glow / Bloom Post-Process
-        if (showBloom && !wireframeOnly && shadingMode != 3 && srv_ && rtv_) {
-            postProcess_.ApplyBloom(srv_, rtv_, width, height, env);
+        // 5a. Phase 5: Exact Retail Screen Colour Filter (engine.cpp:343, 70_PSHADER_SCREEN_FX_COLOUR_FILTER)
+        if (!wireframeOnly && shadingMode != 3 && rtTex_ && rtv_ && screenColourFilter.alpha > 0.001f) {
+            postProcess_.ApplyColourFilter(rtTex_, rtv_, width, height, screenColourFilter);
         }
 
-        // Unbind shadow SRV
+        // 5b. Phase 5: Exact Retail Screen-Space Displacement / Heat-Haze Refraction (engine.cpp:344-346, 63_PSHADER_SCREEN_FX_DISPLACEMENT)
+        if (showScreenDisplacement && drawParticles && !wireframeOnly && shadingMode != 3 &&
+            rtTex_ && rtv_ && particles_.HasDisplacementParticles()) {
+            if (postProcess_.BeginDisplacementPass(width, height, activeMsaaSamples_, dsv_)) {
+                particles_.RenderDisplacement(vpMat, camPos, camForward, renderEnv);
+                postProcess_.ApplyDisplacement(rtTex_, rtv_, width, height, 0.055f);
+            }
+        }
+
+        // 5c. Retail Fable Screen-Space Glow / Bloom Post-Process (pass renderEnv so lightning flashes bloom!)
+        if (showBloom && !wireframeOnly && shadingMode != 3 && srv_ && rtv_) {
+            postProcess_.ApplyBloom(srv_, rtv_, width, height, renderEnv);
+        }
+
+        // Unbind lighting & shadow SRVs (t9, t10, t11)
         {
-            ID3D11ShaderResourceView* nullS = nullptr;
-            g_pd3dDeviceContext->PSSetShaderResources(10, 1, &nullS);
+            ID3D11ShaderResourceView* nullS[3] = { nullptr, nullptr, nullptr };
+            g_pd3dDeviceContext->PSSetShaderResources(9, 3, nullS);
         }
 
         // Restore DX11 state
@@ -3258,6 +3758,11 @@ private:
     ID3D11Buffer* uncompiledQuadVB_ = nullptr;
     UINT uncompiledQuadCap_ = 0;
     ID3D11Buffer* lightCB_ = nullptr;
+    ID3D11Buffer* sceneLightsBuf_ = nullptr;
+    ID3D11ShaderResourceView* sceneLightsSRV_ = nullptr;
+    ID3D11Buffer* lightGridBuf_ = nullptr;
+    ID3D11ShaderResourceView* lightGridSRV_ = nullptr;
+    FableLightSpatialGrid lightGrid_;
     DirectX::XMFLOAT4X4 lastView_ = {};
     DirectX::XMFLOAT4X4 lastProj_ = {};
     uint32_t terrainPatchesDrawn_ = 0;
@@ -3293,6 +3798,9 @@ private:
     WeatherRenderer weather_;
     uint64_t syncedParticleSpawnsVersion_ = 0;
     bool orbitActive_ = false;
+    bool altOrbitActive_ = false;
+    bool mmbPanActive_ = false;
+    bool altZoomActive_ = false;
     DirectX::XMFLOAT3 orbitAnchor_ = { 0.0f, 0.0f, 0.0f };
     bool shiftPanActive_ = false;
     float panPlaneY_ = 0.0f;

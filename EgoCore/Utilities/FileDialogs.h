@@ -92,7 +92,7 @@ static inline std::string OpenFolderDialog(const char* title = "Select Game Data
     return resultPath;
 }
 
-static inline std::string SaveFileDialog(const char* filter = "All Files\0*.*\0") {
+static inline std::string SaveFileDialog(const char* filter = "All Files\0*.*\0", const char* initialDir = nullptr, const char* defaultExt = nullptr) {
     OPENFILENAMEA ofn;
     char szFile[260] = { 0 };
     ZeroMemory(&ofn, sizeof(ofn));
@@ -101,6 +101,8 @@ static inline std::string SaveFileDialog(const char* filter = "All Files\0*.*\0"
     ofn.lpstrFile = szFile;
     ofn.nMaxFile = sizeof(szFile);
     ofn.lpstrFilter = filter;
+    ofn.lpstrInitialDir = initialDir;
+    ofn.lpstrDefExt = defaultExt;
     ofn.nFilterIndex = 1;
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
     if (GetSaveFileNameA(&ofn) == TRUE) return std::string(ofn.lpstrFile);

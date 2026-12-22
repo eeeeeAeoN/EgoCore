@@ -105,6 +105,7 @@ public:
     DirectX::XMFLOAT3 hoverPos = { 0.0f, 0.0f, 0.0f };
     std::string hoverInfoText;
     bool isPainting = false;
+    bool showOnScreenTooltips = true;
 
     ~SurveyEditor() {
         ReleaseMinimapPreview();
@@ -691,8 +692,10 @@ public:
                 if (navPickingSeed) snprintf(buf, sizeof(buf), "Click to place Nav Flood Seed");
                 else if (io.KeyCtrl) snprintf(buf, sizeof(buf), "Eyedrop: %s", hoverInfoText.c_str());
                 else snprintf(buf, sizeof(buf), "R: %.1fm | %s", rad, hoverInfoText.c_str());
-                dl->AddText(ImVec2(cScr.x + 11.0f, cScr.y - 16.0f), IM_COL32(12, 12, 16, 230), buf);
-                dl->AddText(ImVec2(cScr.x + 10.0f, cScr.y - 17.0f), ringCol, buf);
+                if (showOnScreenTooltips) {
+                    dl->AddText(ImVec2(cScr.x + 11.0f, cScr.y - 16.0f), IM_COL32(12, 12, 16, 230), buf);
+                    dl->AddText(ImVec2(cScr.x + 10.0f, cScr.y - 17.0f), ringCol, buf);
+                }
             }
         }
     }

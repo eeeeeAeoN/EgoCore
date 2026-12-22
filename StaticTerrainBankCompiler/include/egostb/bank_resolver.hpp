@@ -33,6 +33,7 @@ struct TextureBankEntry {
     uint32_t size = 0;
     uint16_t width = 0;
     uint16_t height = 0;
+    uint16_t depth = 1;
     uint16_t frameWidth = 0;
     uint16_t frameHeight = 0;
     uint16_t frameCount = 1;
@@ -102,11 +103,23 @@ public:
         return out;
     }
 
+    std::vector<std::string> getAllMeshNames() const {
+        std::vector<std::string> out;
+        out.reserve(m_meshBankEntriesByName.size() + m_meshIds.size());
+        for (const auto& kv : m_meshBankEntriesByName) out.push_back(kv.first);
+        if (out.empty()) {
+            for (const auto& kv : m_meshIds) out.push_back(kv.first);
+        }
+        return out;
+    }
+
     const DecodedTexture* getDecodedTexture(uint32_t id) const;
     const DecodedTexture* getDecodedTexture(const std::string& name) const;
 
     bool getRawTextureData(uint32_t id, uint16_t& outW, uint16_t& outH, TextureFormat& outFmt, std::vector<uint8_t>& outRaw) const;
     bool getRawTextureData(const std::string& name, uint16_t& outW, uint16_t& outH, TextureFormat& outFmt, std::vector<uint8_t>& outRaw) const;
+    bool getRawVolumeTextureData(uint32_t id, uint16_t& outW, uint16_t& outH, uint16_t& outD, TextureFormat& outFmt, std::vector<uint8_t>& outRaw) const;
+    bool getRawVolumeTextureData(const std::string& name, uint16_t& outW, uint16_t& outH, uint16_t& outD, TextureFormat& outFmt, std::vector<uint8_t>& outRaw) const;
     bool getTextureEntryInfo(uint32_t id, TextureBankEntry& outEntry) const;
     bool getRawTextureFullBlob(uint32_t id, std::vector<uint8_t>& outRaw) const;
 

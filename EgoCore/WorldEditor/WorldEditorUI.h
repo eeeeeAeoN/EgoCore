@@ -11,6 +11,8 @@
 #include "SurveyEditor.h"
 #include "ThingEditor.h"
 #include "LightingModeUI.h"
+#include "FloraBuilderUI.h"
+#include "CutsceneModeUI.h"
 #include "../Utilities/ConfigBackend.h"
 #include "../Utilities/FileDialogs.h"
 #include "../Meshes/MeshRenderer.h"
@@ -46,6 +48,8 @@ extern ImTextureID g_EngineThemeModeTexture;
 extern ImTextureID g_SurveyModeTexture;
 extern ImTextureID g_ThingModeTexture;
 extern ImTextureID g_LightingModeTexture;
+extern ImTextureID g_FloraModeTexture;
+extern ImTextureID g_CutsceneModeTexture;
 extern ImTextureID g_LoadTexture;
 extern ImTextureID g_UnloadTexture;
 extern ImTextureID g_UndoTexture;
@@ -71,7 +75,8 @@ enum class EEditorMode {
     EngineTheme = 3,
     Survey = 4,
     Thing = 5,
-    Lighting = 6
+    Lighting = 6,
+    Cutscene = 7
 };
 
 enum class EMap2DTool {
@@ -96,6 +101,22 @@ struct WorldEditorState {
     SurveyEditor surveyEditor;
     ThingEditor thingEditor;
     LightingModeUIState lightingUI;
+    LandscapeRenderer floraPreviewRenderer;
+    FloraBuilderState floraBuilder;
+    CutsceneLibrary cutsceneLib;
+    CutscenePlayer cutscenePlayer;
+    CutsceneModeUIState cutsceneUI;
+    float cutsceneLeftWidth = 540.0f;
+    bool onlyShowActiveSeesMaps = false;
+    bool showOnScreenTooltips = true;
+    // Measure Distance Tool (#7)
+    bool measureToolActive = false;
+    bool measureHasA = false;
+    bool measureHasB = false;
+    DirectX::XMFLOAT3 measureA = {};
+    DirectX::XMFLOAT3 measureB = {};
+    ImVec2 measure2DA = {};
+    ImVec2 measure2DB = {};
     std::string heightSaveStatus;
     std::string themeReplaceStatus;
     EEditorMode activeMode = EEditorMode::World;
@@ -108,6 +129,7 @@ struct WorldEditorState {
     // Environment & Sky controls
     int envThemeIdx = 0;
     bool manualEnvOverride = false;
+    bool regionSpotlightShadowMode = false;
     float timeOfDay = 12.0f;
     float timeOfDaySpeed = 0.125f; // 4x slower default (0.125 hr/s)
     bool animateTime = false;
@@ -124,8 +146,13 @@ struct WorldEditorState {
 
     // Selection & hover
     int selectedMapIdx = -1;
+    std::unordered_set<int> selectedMapIndices;
     int selectedRegionIdx = -1;
     int hoveredMapIdx = -1;
+    bool isBoxSelectingMaps = false;
+    ImVec2 boxSelectStartScreen = {};
+    ImVec2 boxSelectEndScreen = {};
+    std::string batchTransformStatus;
 
     // Remember last 3D load so changing shading mode can rebuild vertex colors
     bool loaded3DWasRegion = false;
@@ -154,8 +181,14 @@ struct WorldEditorState {
     float leftPanelWidth = 295.0f;
     float rightPanelWidth = 315.0f;
     bool showCompass = true;
+    bool showFpsCounter = true;
     float mapCreateHintTimer = 0.0f;
     int activeWorldLeftTab = 0; // 0 = Regions, 1 = Maps
+
+    // Bank-Editor-style Gold Modals (Graphics Settings & Keybindings)
+    bool openGraphicsSettingsModal = false;
+    bool openKeybindingsModal = false;
+    ShortcutKey* listeningForRebind = nullptr;
 
     // Copy modal options
     bool openCopyModal = false;
@@ -169,9 +202,11 @@ struct WorldEditorState {
 
     // Smooth environment crossfade state (#9)
     EvaluatedEnvironment blendedEnv = {};
+    EvaluatedEnvironment envFadeStart = {};
     bool hasBlendedEnv = false;
     int lastEnvTargetIdx = -1;
     float envFadeTimer = 0.0f;
+    float envFadeDuration = 0.0f;
 
     // Last-frame 3D viewport hover state for pre-render zero-lag camera update (#14)
     bool was3DViewportHovered = false;
@@ -347,40 +382,130 @@ inline void OpenWorldFile(const std::string& path) {
     }
 }
 
+inline bool CreateNewWorldFile(const std::string& rawSavePath, std::string& outErr) {
+    if (rawSavePath.empty()) return false;
+    fs::path wldPath(rawSavePath);
+    if (detail::ToLowerCopy(wldPath.extension().string()) != ".wld") {
+        wldPath.replace_extension(".wld");
+    }
+
+    std::error_code ec;
+    if (wldPath.has_parent_path()) {
+        fs::create_directories(wldPath.parent_path(), ec);
+        if (ec) {
+            outErr = "Failed to create directory: " + ec.message();
+            return false;
+        }
+    }
+
+    // Create companion level subfolder (e.g. Data\Levels\<WorldName>\)
+    fs::path worldSubDir = wldPath.parent_path() / wldPath.stem();
+    fs::create_directories(worldSubDir, ec);
+
+    // Write valid empty .wld file
+    WldWorld newWorld;
+    newWorld.filePath = wldPath.string();
+    newWorld.levelsBaseDir = wldPath.parent_path().string();
+    newWorld.mapUIDCount = 1;
+    newWorld.thingManagerUIDCount = 1;
+    newWorld.loaded = true;
+    if (!SaveWldFile(newWorld, outErr)) {
+        return false;
+    }
+
+    // Automatically create companion .gtg (Global Things) file next to .wld
+    fs::path gtgPath = wldPath;
+    gtgPath.replace_extension(".gtg");
+    {
+        std::ofstream gtgOut(gtgPath, std::ios::binary | std::ios::trunc);
+        if (!gtgOut.is_open()) {
+            outErr = "Created .wld, but failed to create .gtg: " + gtgPath.string();
+            return false;
+        }
+    }
+
+    DiscoverWorldFiles();
+    OpenWorldFile(wldPath.string());
+    g_State.viewMode = EViewMode::World2D;
+    g_State.activeMode = EEditorMode::World;
+    g_State.camX = static_cast<float>(kWorldMapSize) * 0.5f;
+    g_State.camY = static_cast<float>(kWorldMapSize) * 0.5f;
+    g_State.zoom = 0.12f;
+    g_State.needsFit = false;
+    g_State.smartSaveStatus = "Created new world: " + wldPath.filename().string() + " (+ " + gtgPath.filename().string() + ")";
+    return true;
+}
+
 inline void ApplyEnvironmentThemeForRegionIndex(int regIdx) {
     if (regIdx >= 0 && regIdx < static_cast<int>(g_State.world.regions.size())) {
-        g_State.envThemeIdx = g_State.envSys.FindThemeIndexForRegionDef(g_State.world.regions[regIdx].regionDef);
+        const std::string& rdef = g_State.world.regions[regIdx].regionDef;
+        g_State.envThemeIdx = g_State.envSys.FindThemeIndexForRegionDef(rdef);
+        g_State.regionSpotlightShadowMode = g_State.envSys.GetSpotlightShadowModeForRegionDef(rdef);
     }
     else {
         g_State.envThemeIdx = g_State.envSys.FindThemeIndexForRegionDef("");
+        g_State.regionSpotlightShadowMode = false;
     }
     if (g_State.envThemeIdx < 0) g_State.envThemeIdx = 0;
 }
 
 // Rule #4: Revert to ENVIRONMENT_THEME1 when outside any region's coordinates or when no region/map is loaded
 inline void UpdateAutoEnvironmentTheme() {
-    if (g_State.manualEnvOverride) return;
+    const bool inCutscene = (g_State.activeMode == EEditorMode::Cutscene && g_State.cutscenePlayer.IsActive());
+    if (g_State.manualEnvOverride && !inCutscene) return;
     if (g_State.loadedEditMapIndices.empty() && g_State.loaded3DStandaloneLev.empty()) {
-        ApplyEnvironmentThemeForRegionIndex(-1);
-        return;
-    }
-    if (!g_State.world.loaded) {
         ApplyEnvironmentThemeForRegionIndex(-1);
         return;
     }
     float cx = g_State.renderer3D.camPos.x;
     float cy = g_State.renderer3D.camPos.z;
     int foundReg = -1;
-    for (const auto& m : g_State.world.maps) {
-        if (cx >= static_cast<float>(m.mapX) && cx <= static_cast<float>(m.mapX + m.sizeX) &&
-            cy >= static_cast<float>(m.mapY) && cy <= static_cast<float>(m.mapY + m.sizeY)) {
-            if (m.regionIndex >= 0 && m.regionIndex < static_cast<int>(g_State.world.regions.size())) {
-                foundReg = m.regionIndex;
-                break;
+    if (g_State.world.loaded) {
+        for (const auto& m : g_State.world.maps) {
+            if (cx >= static_cast<float>(m.mapX) && cx <= static_cast<float>(m.mapX + m.sizeX) &&
+                cy >= static_cast<float>(m.mapY) && cy <= static_cast<float>(m.mapY + m.sizeY)) {
+                if (m.regionIndex >= 0 && m.regionIndex < static_cast<int>(g_State.world.regions.size())) {
+                    foundReg = m.regionIndex;
+                    break;
+                }
             }
         }
     }
     ApplyEnvironmentThemeForRegionIndex(foundReg);
+
+    // Override with .lev painted per-tile AtmosTheme at camera position (caves, interiors, undertrees)
+    for (const auto& chunk : g_State.renderer3D.GetChunks()) {
+        if (!chunk.lev || chunk.lev->gameCells.empty() || chunk.lev->atmosThemePalette.empty()) continue;
+        float sx = (std::fabs(chunk.stepX) > 1e-4f) ? chunk.stepX : 1.0f;
+        float sz = (std::fabs(chunk.stepZ) > 1e-4f) ? chunk.stepZ : 1.0f;
+        int lx = static_cast<int>(std::floor((cx - chunk.baseX) / sx));
+        int lz = static_cast<int>(std::floor((cy - chunk.baseZ) / sz));
+        if (lx >= 0 && lz >= 0 && lx < chunk.lev->width && lz < chunk.lev->height) {
+            int gx = std::clamp(lx / 4, 0, (std::max)(0, chunk.lev->gameMapWidth - 1));
+            int gz = std::clamp(lz / 4, 0, (std::max)(0, chunk.lev->gameMapHeight - 1));
+            size_t gi = static_cast<size_t>(gz) * static_cast<size_t>(chunk.lev->gameMapWidth) + static_cast<size_t>(gx);
+            if (gi < chunk.lev->gameCells.size()) {
+                const auto& gc = chunk.lev->gameCells[gi];
+                int w0 = gc.atmosBlends[0];
+                int w1 = gc.atmosBlends[1];
+                int w2 = (std::max)(0, 255 - w0 - w1);
+                uint8_t dom = gc.atmosThemes[0];
+                int bestW = w0;
+                if (w1 > bestW) { bestW = w1; dom = gc.atmosThemes[1]; }
+                if (w2 > bestW) { bestW = w2; dom = gc.atmosThemes[2]; }
+                if (bestW > 0 && dom < chunk.lev->atmosThemePalette.size()) {
+                    const std::string& themeName = chunk.lev->atmosThemePalette[dom].name;
+                    if (!themeName.empty()) {
+                        int idx = g_State.envSys.FindThemeIndexExact(themeName);
+                        if (idx >= 0) {
+                            g_State.envThemeIdx = idx;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
 }
 
 inline void ValidateMapsForMissingDefs(
@@ -461,6 +586,24 @@ inline void FlyToMapIn3D(int mapIdx) {
     g_State.renderer3D.FrameBox(minX, minY, minZ, maxX, maxY, maxZ);
 }
 
+inline void RefreshStbVisibilityFilter() {
+    if (!g_State.onlyShowActiveSeesMaps) {
+        g_State.renderer3D.GetStbWorld().SetAllowedMapsFilter(false, {});
+        return;
+    }
+    std::unordered_set<int> allowedSees;
+    for (int mIdx : g_State.loadedEditMapSet) {
+        if (mIdx < 0 || mIdx >= static_cast<int>(g_State.world.maps.size())) continue;
+        int rIdx = g_State.world.maps[mIdx].regionIndex;
+        if (rIdx >= 0 && rIdx < static_cast<int>(g_State.world.regions.size())) {
+            for (int sIdx : g_State.world.regions[rIdx].seesMapIndices) {
+                allowedSees.insert(sIdx);
+            }
+        }
+    }
+    g_State.renderer3D.GetStbWorld().SetAllowedMapsFilter(true, allowedSees);
+}
+
 inline void SyncEditSessionToRenderer(bool frameCamera) {
     g_State.gizmo.ClearSelection();
     g_State.heightEditor.ClearHistory();
@@ -490,6 +633,7 @@ inline void SyncEditSessionToRenderer(bool frameCamera) {
     if (ptrs.empty()) {
         g_State.renderer3D.ClearChunks();
         g_State.renderer3D.GetStbWorld().ClearSuppressedMaps();
+        RefreshStbVisibilityFilter();
         return;
     }
 
@@ -504,6 +648,8 @@ inline void SyncEditSessionToRenderer(bool frameCamera) {
     g_State.loaded3DStandaloneLev.clear();
     g_State.renderer3D.LoadMaps(ptrs, label, &g_State.assets, !frameCamera);
     g_State.renderer3D.GetStbWorld().SetSuppressedMaps(g_State.loadedEditMapSet, g_State.world);
+    RefreshStbVisibilityFilter();
+    g_State.cutsceneUI.validationDirty = true;
 }
 
 inline void UnloadEditMap(int mapIdx, bool forceDirty = false) {
@@ -644,15 +790,15 @@ inline void LoadMapOrParentRegion(int mapIdx, bool addToSession = true, bool swi
     }
 }
 
-inline void UnloadMapOrParentRegion(int mapIdx) {
+inline void UnloadMapOrParentRegion(int mapIdx, bool forceDirty = false) {
     if (mapIdx < 0 || mapIdx >= static_cast<int>(g_State.world.maps.size())) return;
     int regIdx = g_State.world.maps[mapIdx].regionIndex;
     if (regIdx >= 0 && regIdx < static_cast<int>(g_State.world.regions.size())) {
         auto copyIdx = g_State.world.regions[regIdx].containsMapIndices;
-        for (int mi : copyIdx) UnloadEditMap(mi);
+        for (int mi : copyIdx) UnloadEditMap(mi, forceDirty);
     }
     else {
-        UnloadEditMap(mapIdx);
+        UnloadEditMap(mapIdx, forceDirty);
     }
 }
 
@@ -1014,6 +1160,189 @@ inline bool MoveMapInWorld(int mapIdx, int newX, int newY) {
     return true;
 }
 
+inline void ClearMultiMapSelection() {
+    g_State.selectedMapIndices.clear();
+    g_State.selectedMapIdx = -1;
+    g_State.batchTransformStatus.clear();
+}
+
+inline bool IsMapInSelection(int mapIdx) {
+    if (mapIdx < 0 || mapIdx >= static_cast<int>(g_State.world.maps.size())) return false;
+    if (!g_State.selectedMapIndices.empty()) return g_State.selectedMapIndices.count(mapIdx) > 0;
+    return g_State.selectedMapIdx == mapIdx;
+}
+
+inline std::vector<int> GetSelectedMapList() {
+    std::vector<int> out;
+    int maxN = static_cast<int>(g_State.world.maps.size());
+    if (!g_State.selectedMapIndices.empty()) {
+        for (int idx : g_State.selectedMapIndices) {
+            if (idx >= 0 && idx < maxN) out.push_back(idx);
+        }
+        std::sort(out.begin(), out.end());
+    }
+    else if (g_State.selectedMapIdx >= 0 && g_State.selectedMapIdx < maxN) {
+        out.push_back(g_State.selectedMapIdx);
+    }
+    return out;
+}
+
+inline bool DoesBatchOverlapOthers(
+    const std::vector<std::array<int, 4>>& boxes,
+    const std::unordered_set<int>& ignoreSet)
+{
+    for (const auto& b : boxes) {
+        if (b[0] < 0 || b[1] < 0 || b[2] > kWorldMapSize || b[3] > kWorldMapSize) return true;
+        for (int i = 0; i < static_cast<int>(g_State.world.maps.size()); ++i) {
+            if (ignoreSet.count(i)) continue;
+            const auto& om = g_State.world.maps[i];
+            if (b[0] < om.mapX + om.sizeX && b[2] > om.mapX &&
+                b[1] < om.mapY + om.sizeY && b[3] > om.mapY) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline bool MoveMapsBatchInWorld(const std::vector<int>& mapIndices, int deltaX, int deltaY) {
+    if (mapIndices.empty()) return false;
+    if (deltaX == 0 && deltaY == 0) return true;
+    std::unordered_set<int> ignoreSet(mapIndices.begin(), mapIndices.end());
+    std::vector<std::array<int, 4>> dstBoxes;
+    dstBoxes.reserve(mapIndices.size());
+    for (int idx : mapIndices) {
+        if (idx < 0 || idx >= static_cast<int>(g_State.world.maps.size())) return false;
+        const auto& m = g_State.world.maps[idx];
+        int nx = m.mapX + deltaX;
+        int ny = m.mapY + deltaY;
+        dstBoxes.push_back({ nx, ny, nx + m.sizeX, ny + m.sizeY });
+    }
+    if (DoesBatchOverlapOthers(dstBoxes, ignoreSet)) return false;
+
+    PushWorldUndo();
+    bool anyAlreadyLoaded = false;
+    for (int idx : mapIndices) {
+        auto& m = g_State.world.maps[idx];
+        int oldX = m.mapX, oldY = m.mapY;
+        m.mapX += deltaX;
+        m.mapY += deltaY;
+        if (g_State.renderer3D.HasStbWorld()) {
+            g_State.renderer3D.GetStbWorld().SuppressStbCoordUntilRecompile(oldX, oldY);
+        }
+        if (g_State.loadedEditMapSet.count(idx)) anyAlreadyLoaded = true;
+    }
+    RebuildWorldLinks(g_State.world);
+    g_State.wldDirty = true;
+    g_State.stbRecompileNeeded = true;
+    if (anyAlreadyLoaded) {
+        SyncEditSessionToRenderer(false);
+    }
+    return true;
+}
+
+inline bool RotateMapsBatchInWorld(const std::vector<int>& mapIndices, int op, std::string& outErr) {
+    if (mapIndices.empty()) { outErr = "No maps selected."; return false; }
+    if (op < 0 || op > 2) { outErr = "Unsupported batch rotate op."; return false; }
+
+    int minX = INT_MAX, minY = INT_MAX, maxX = INT_MIN, maxY = INT_MIN;
+    std::unordered_set<int> ignoreSet;
+    for (int idx : mapIndices) {
+        if (idx < 0 || idx >= static_cast<int>(g_State.world.maps.size())) return false;
+        const auto& m = g_State.world.maps[idx];
+        minX = (std::min)(minX, m.mapX);
+        minY = (std::min)(minY, m.mapY);
+        maxX = (std::max)(maxX, m.mapX + m.sizeX);
+        maxY = (std::max)(maxY, m.mapY + m.sizeY);
+        ignoreSet.insert(idx);
+    }
+    int boxW = maxX - minX;
+    int boxH = maxY - minY;
+    bool swapWH = (op == 0 || op == 1);
+
+    struct BatchDst { int idx, oldX, oldY, oldW, oldH, newX, newY, newW, newH; };
+    std::vector<BatchDst> plan;
+    std::vector<std::array<int, 4>> dstBoxes;
+    plan.reserve(mapIndices.size());
+    dstBoxes.reserve(mapIndices.size());
+
+    for (int idx : mapIndices) {
+        const auto& m = g_State.world.maps[idx];
+        int rx = m.mapX - minX;
+        int ry = m.mapY - minY;
+        int nw = swapWH ? m.sizeY : m.sizeX;
+        int nh = swapWH ? m.sizeX : m.sizeY;
+        int nx = m.mapX, ny = m.mapY;
+        if (op == 0) { // 90 deg CW
+            nx = minX + ry;
+            ny = minY + (boxW - rx - m.sizeX);
+        }
+        else if (op == 1) { // 90 deg CCW
+            nx = minX + (boxH - ry - m.sizeY);
+            ny = minY + rx;
+        }
+        else { // 180 deg
+            nx = minX + (boxW - rx - m.sizeX);
+            ny = minY + (boxH - ry - m.sizeY);
+        }
+        if (nx < 0 || ny < 0 || nx + nw > kWorldMapSize || ny + nh > kWorldMapSize) {
+            outErr = "Rotated group exceeds world bounds (move away from edge first).";
+            return false;
+        }
+        plan.push_back({ idx, m.mapX, m.mapY, m.sizeX, m.sizeY, nx, ny, nw, nh });
+        dstBoxes.push_back({ nx, ny, nx + nw, ny + nh });
+    }
+    if (DoesBatchOverlapOthers(dstBoxes, ignoreSet)) {
+        outErr = "Rotated group overlaps a non-selected map.";
+        return false;
+    }
+
+    // Flush any dirty loaded .lev/.tng files before transforming on disk
+    bool anyLoaded = false;
+    for (int idx : mapIndices) if (g_State.loadedEditMapSet.count(idx)) { anyLoaded = true; break; }
+    if (anyLoaded && g_State.renderer3D.HasAnyDirtyLev()) {
+        int saved = 0;
+        g_State.renderer3D.SaveDirtyLevFiles(saved, outErr);
+    }
+    if (anyLoaded && g_State.renderer3D.GetObjects().HasDirtyTng()) {
+        int savedTng = 0;
+        g_State.renderer3D.GetObjects().SaveDirtyTngFiles(savedTng, outErr);
+    }
+
+    // Transform each map's .lev & .tng on disk
+    for (auto& d : plan) {
+        auto& m = g_State.world.maps[d.idx];
+        if (m.levExistsOnDisk && !m.resolvedLevPath.empty()) {
+            int outW = 0, outH = 0;
+            if (!TransformLevFileOnDisk(m.resolvedLevPath, op, outW, outH, outErr)) return false;
+            d.newW = outW;
+            d.newH = outH;
+        }
+        if (m.tngExistsOnDisk && !m.resolvedTngPath.empty()) {
+            TransformTngFileOnDisk(m.resolvedTngPath, d.oldW, d.oldH, op);
+        }
+    }
+
+    PushWorldUndo();
+    for (const auto& d : plan) {
+        auto& m = g_State.world.maps[d.idx];
+        m.mapX = d.newX;
+        m.mapY = d.newY;
+        m.sizeX = d.newW;
+        m.sizeY = d.newH;
+        if (g_State.renderer3D.HasStbWorld()) {
+            g_State.renderer3D.GetStbWorld().SuppressStbCoordUntilRecompile(d.oldX, d.oldY);
+        }
+    }
+    RebuildWorldLinks(g_State.world);
+    g_State.wldDirty = true;
+    g_State.stbRecompileNeeded = true;
+    if (anyLoaded) {
+        SyncEditSessionToRenderer(false);
+    }
+    return true;
+}
+
 inline bool DuplicateMapAtPos(int srcMapIdx, int newX, int newY, const std::string& rawSavePath, std::string& outErr) {
     if (srcMapIdx < 0 || srcMapIdx >= static_cast<int>(g_State.world.maps.size()) || rawSavePath.empty()) return false;
     const auto src = g_State.world.maps[srcMapIdx];
@@ -1197,7 +1526,8 @@ inline void DeleteMapInWorld(int mapIdx) {
 inline bool IsAnythingDirty() {
     return g_State.wldDirty || g_State.renderer3D.HasAnyDirtyLev() ||
            g_State.renderer3D.GetObjects().HasDirtyTng() || g_State.stbRecompileNeeded ||
-           g_State.envSys.envDefDirty || g_State.envSys.lutDirty;
+           g_State.envSys.envDefDirty || g_State.envSys.lutDirty ||
+           g_State.floraBuilder.IsDirty() || g_State.cutsceneUI.scriptDirty;
 }
 
 inline bool NeedsStbRecompile() {
@@ -1491,6 +1821,28 @@ inline void PerformSmartSave() {
         }
     }
 
+    if (g_State.floraBuilder.IsDirty()) {
+        std::string fbMsg;
+        if (flora_def_io::SaveDirtyFloraBuilderDefs(g_State.floraBuilder, g_AppConfig.GameRootPath, fbMsg)) {
+            parts.push_back(fbMsg);
+            g_State.floraBuilder.statusMsg = fbMsg;
+        }
+    }
+    if (g_State.cutsceneUI.scriptDirty && g_State.cutsceneUI.selectedEntryIdx >= 0 &&
+        g_State.cutsceneUI.selectedEntryIdx < static_cast<int>(g_State.cutsceneLib.entries.size())) {
+        auto& ce = g_State.cutsceneLib.entries[g_State.cutsceneUI.selectedEntryIdx];
+        ce.rawDefText = g_State.cutsceneUI.editorBuffer;
+        std::string csErr;
+        if (g_State.cutsceneLib.SaveEntryToDisk(ce, csErr)) {
+            g_State.cutsceneUI.scriptDirty = false;
+            g_State.cutsceneUI.statusMsg = "Saved " + ce.name + " -> " + ce.sourceFileName;
+            parts.push_back("Saved cutscene " + ce.name);
+        }
+        else {
+            g_State.cutsceneUI.statusMsg = "Save failed: " + csErr;
+        }
+    }
+
     std::string prefix;
     for (size_t i = 0; i < parts.size(); ++i) {
         if (i > 0) prefix += " | ";
@@ -1595,6 +1947,7 @@ inline void SaveWorldEditorSettingsToConfig() {
     g_AppConfig.WorldEditorTerrainLOD = g_State.renderer3D.enableTerrainLOD;
     g_AppConfig.WorldEditorLodDistanceScale = g_State.renderer3D.lodDistanceScale;
     g_AppConfig.WorldEditorFloraDistanceScale = g_State.renderer3D.floraDistanceScale;
+    g_AppConfig.WorldEditorParticleRadius = g_State.renderer3D.particleRadius;
     g_AppConfig.WorldEditorFlySpeed = g_State.renderer3D.moveSpeed;
     g_AppConfig.WorldEditorFovDeg = g_State.editorFovDeg;
     g_AppConfig.WorldEditorAutoDayNight = g_State.animateTime;
@@ -1618,8 +1971,17 @@ inline void SaveWorldEditorSettingsToConfig() {
     g_AppConfig.WorldEditorShowBloom = g_State.renderer3D.showBloom;
     g_AppConfig.WorldEditorShowWeather = g_State.renderer3D.showWeather;
     g_AppConfig.WorldEditorShowFog = g_State.renderer3D.showFog;
+    g_AppConfig.WorldEditorShowSunFlare = g_State.renderer3D.showSunFlare;
+    g_AppConfig.WorldEditorTerrainBgFadeStart = g_State.renderer3D.terrainBgFadeStart;
+    g_AppConfig.WorldEditorOnlyShowActiveSeesMaps = g_State.onlyShowActiveSeesMaps;
+    g_AppConfig.WorldEditorShowOnScreenTooltips = g_State.showOnScreenTooltips;
     g_AppConfig.WorldEditorShowWireframe = g_State.renderer3D.showWireframe;
-    g_AppConfig.WorldEditorWireframeOnly = g_State.renderer3D.wireframeOnly;
+    g_AppConfig.WorldEditorShowFpsCounter = g_State.showFpsCounter;
+    g_AppConfig.WorldEditorNavMode = g_State.renderer3D.navMode;
+    g_AppConfig.WorldEditorFlatMovement = g_State.renderer3D.flatMovement;
+    g_AppConfig.WorldEditorInvertMouseY = g_State.renderer3D.invertMouseY;
+    g_AppConfig.WorldEditorRmbWheelSpeed = g_State.renderer3D.rmbWheelSpeed;
+    g_AppConfig.WorldEditorMouseSensitivity = g_State.renderer3D.mouseSensitivity;
     SaveConfig();
 }
 
@@ -1629,6 +1991,7 @@ inline void LoadWorldEditorSettingsFromConfig() {
     g_State.leftPanelWidth = std::clamp(g_AppConfig.WorldEditorLeftPanelWidth, 200.0f, 520.0f);
     g_State.rightPanelWidth = std::clamp(g_AppConfig.WorldEditorRightPanelWidth, 220.0f, 560.0f);
     g_State.showCompass = g_AppConfig.WorldEditorShowCompass;
+    g_State.showFpsCounter = g_AppConfig.WorldEditorShowFpsCounter;
     g_State.keepSeesMapsAsStb = g_AppConfig.WorldEditorKeepSeesMapsAsStb;
     g_VSyncInterval = std::clamp(g_AppConfig.WorldEditorVSyncInterval, 0, 4);
     g_State.renderer3D.msaaSamples = g_AppConfig.WorldEditorMsaaSamples;
@@ -1639,7 +2002,13 @@ inline void LoadWorldEditorSettingsFromConfig() {
     g_State.renderer3D.enableTerrainLOD = g_AppConfig.WorldEditorTerrainLOD;
     g_State.renderer3D.lodDistanceScale = g_AppConfig.WorldEditorLodDistanceScale;
     g_State.renderer3D.floraDistanceScale = g_AppConfig.WorldEditorFloraDistanceScale;
+    g_State.renderer3D.particleRadius = g_AppConfig.WorldEditorParticleRadius;
     g_State.renderer3D.moveSpeed = g_AppConfig.WorldEditorFlySpeed;
+    g_State.renderer3D.navMode = std::clamp(g_AppConfig.WorldEditorNavMode, 0, 2);
+    g_State.renderer3D.flatMovement = g_AppConfig.WorldEditorFlatMovement;
+    g_State.renderer3D.invertMouseY = g_AppConfig.WorldEditorInvertMouseY;
+    g_State.renderer3D.rmbWheelSpeed = g_AppConfig.WorldEditorRmbWheelSpeed;
+    g_State.renderer3D.mouseSensitivity = std::clamp(g_AppConfig.WorldEditorMouseSensitivity, 0.25f, 3.0f);
     g_State.editorFovDeg = g_AppConfig.WorldEditorFovDeg;
     g_State.animateTime = g_AppConfig.WorldEditorAutoDayNight;
     g_State.timeOfDay = g_AppConfig.WorldEditorTimeOfDay;
@@ -1662,8 +2031,13 @@ inline void LoadWorldEditorSettingsFromConfig() {
     g_State.renderer3D.showBloom = g_AppConfig.WorldEditorShowBloom;
     g_State.renderer3D.showWeather = g_AppConfig.WorldEditorShowWeather;
     g_State.renderer3D.showFog = g_AppConfig.WorldEditorShowFog;
+    g_State.renderer3D.showSunFlare = g_AppConfig.WorldEditorShowSunFlare;
+    g_State.renderer3D.terrainBgFadeStart = g_AppConfig.WorldEditorTerrainBgFadeStart;
+    g_State.onlyShowActiveSeesMaps = g_AppConfig.WorldEditorOnlyShowActiveSeesMaps;
+    g_State.showOnScreenTooltips = g_AppConfig.WorldEditorShowOnScreenTooltips;
     g_State.renderer3D.showWireframe = g_AppConfig.WorldEditorShowWireframe;
-    g_State.renderer3D.wireframeOnly = g_AppConfig.WorldEditorWireframeOnly;
+    g_State.renderer3D.wireframeOnly = false;
+    RefreshStbVisibilityFilter();
 }
 
 // Full teardown when quitting to Frontend so any Bank Editor changes are freshly reloaded next time (#10)
@@ -1676,11 +2050,25 @@ inline void ShutdownWorldEditor() {
     g_State.stbCancelRequested.store(false);
     g_State.stbCompileFinishedPending = false;
 
+    // Unbind any D3D11 shader resources before releasing COM objects so the GPU context never retains stale SRVs
+    if (g_pd3dDeviceContext) {
+        ID3D11ShaderResourceView* nullSrvs[16] = {};
+        g_pd3dDeviceContext->PSSetShaderResources(0, 16, nullSrvs);
+    }
+
     g_State.thingPreviewRenderer.Release();
     g_State.showThingMeshPreview = false;
     g_State.previewThingDefName.clear();
     g_State.previewThingMeshName.clear();
     g_State.previewThingError.clear();
+
+    g_State.floraPreviewRenderer.Shutdown();
+    g_State.floraBuilder = FloraBuilderState{};
+    g_State.cutscenePlayer.Stop(g_State.renderer3D, g_State.timeOfDay, g_State.envThemeIdx);
+    g_State.cutsceneLib.Clear();
+    g_State.cutsceneUI.Reset();
+    g_State.measureToolActive = false;
+    g_State.measureHasA = g_State.measureHasB = false;
 
     g_State.renderer3D.Shutdown();
     g_State.skyRenderer.Shutdown();
@@ -1691,12 +2079,15 @@ inline void ShutdownWorldEditor() {
     g_State.world = WldWorld{};
     g_State.loadedEditMapIndices.clear();
     g_State.loadedEditMapSet.clear();
+    g_State.selectedMapIndices.clear();
     g_State.worldUndoStack.clear();
     g_State.worldRedoStack.clear();
     g_State.discoveredWlds.clear();
     g_State.selectedMapIdx = -1;
     g_State.selectedRegionIdx = -1;
     g_State.hoveredMapIdx = -1;
+    g_State.hoveredStbMapIdx = -1;
+    g_State.was3DViewportHovered = false;
     g_State.gizmo.selectedThingIdx = -1;
     g_State.map2DTool = EMap2DTool::None;
     g_State.map2DToolTargetIdx = -1;
@@ -1708,6 +2099,9 @@ inline void ShutdownWorldEditor() {
     g_State.hasBlendedEnv = false;
     g_State.lastEnvTargetIdx = -1;
     g_State.needsFit = true;
+    g_State.openGraphicsSettingsModal = false;
+    g_State.openKeybindingsModal = false;
+    g_State.listeningForRebind = nullptr;
     g_State.initialized = false;
 }
 
@@ -1785,6 +2179,15 @@ inline void OpenThingMeshPreview(const std::string& defName) {
     }
     g_State.thingPreviewRenderer.SetMaterials(mats);
     g_State.thingPreviewRenderer.UploadMesh(g_pd3dDevice, parsed, true);
+}
+
+inline void CloseFloraBuilderMode() {
+    g_State.floraPreviewRenderer.Shutdown();
+    g_State.floraBuilder = FloraBuilderState{};
+    g_State.cutscenePlayer.Stop(g_State.renderer3D, g_State.timeOfDay, g_State.envThemeIdx);
+    g_State.cutsceneLib.Clear();
+    g_State.cutsceneUI.Reset();
+    g_State.showRightPanel = false;
 }
 
 inline void EnsureInitialized() {
@@ -2026,45 +2429,16 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
     EnsureInitialized();
     PollAsyncStbCompile();
 
-    // --- EgoCore Gray & Gold Rounded Theme (exact match to BankExplorer.h) ---
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.12f, 0.12f, 0.16f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.22f, 0.20f, 0.18f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.30f, 0.27f, 0.18f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.18f, 0.22f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.35f, 0.30f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.45f, 0.38f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(0.90f, 0.75f, 0.35f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.70f, 0.58f, 0.28f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0.90f, 0.75f, 0.35f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.20f, 0.20f, 0.26f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.32f, 0.28f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.42f, 0.36f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.70f, 0.30f, 0.25f));
-    ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(0.85f, 0.70f, 0.30f, 0.30f));
-    ImGui::PushStyleColor(ImGuiCol_Tab, ImVec4(0.18f, 0.18f, 0.22f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_TabHovered, ImVec4(0.35f, 0.30f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_TabActive, ImVec4(0.60f, 0.48f, 0.22f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_TabUnfocused, ImVec4(0.15f, 0.15f, 0.18f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_TabUnfocusedActive, ImVec4(0.40f, 0.35f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.10f, 0.11f, 0.15f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.15f, 0.16f, 0.22f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.07f, 0.08f, 0.11f, 0.96f));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.09f, 0.10f, 0.13f, 0.96f));
-
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.2f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
+    // --- Unified EgoCore Gray & Gold Theme (shared directly from BankExplorer.h) ---
+    PushEgoCoreTheme();
 
     static ImVec2 lastCanvasSize(800, 600);
     bool quitToFrontendRequested = false;
     ImGuiIO& globalIO = ImGui::GetIO();
 
-    // Global keyboard shortcuts (when not typing in a text input)
-    if (!globalIO.WantTextInput) {
+    // Global keyboard shortcuts (when not typing in a text input or rebinding / inside a modal)
+    const bool allowGlobalShortcuts = !globalIO.WantTextInput && !g_State.listeningForRebind && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+    if (allowGlobalShortcuts) {
         if (g_Keybinds.ToggleLeftPanel.IsPressed()) {
             g_State.showLeftPanel = !g_State.showLeftPanel;
             g_AppConfig.WorldEditorLeftPanelOpen = g_State.showLeftPanel;
@@ -2077,22 +2451,32 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
             g_State.suppressViewportPickFrames = 2;
             SaveConfig();
         }
-        // Modes 1..7 hotkeys (#11, #4: always clear/set Survey overlay when switching via hotkey!)
-        if (!globalIO.KeyCtrl && !globalIO.KeyAlt && !globalIO.KeyShift) {
+        // Modes 1..8 hotkeys (rebindable via g_WEKeybinds)
+        {
             EEditorMode prevMode = g_State.activeMode;
-            if (ImGui::IsKeyPressed(ImGuiKey_1)) g_State.activeMode = EEditorMode::World;
-            else if (ImGui::IsKeyPressed(ImGuiKey_2)) g_State.activeMode = EEditorMode::Height;
-            else if (ImGui::IsKeyPressed(ImGuiKey_3)) g_State.activeMode = EEditorMode::Water;
-            else if (ImGui::IsKeyPressed(ImGuiKey_4)) g_State.activeMode = EEditorMode::EngineTheme;
-            else if (ImGui::IsKeyPressed(ImGuiKey_5)) g_State.activeMode = EEditorMode::Survey;
-            else if (ImGui::IsKeyPressed(ImGuiKey_6)) g_State.activeMode = EEditorMode::Thing;
-            else if (ImGui::IsKeyPressed(ImGuiKey_7)) {
+            if (g_WEKeybinds.ModeWorld.IsPressed()) g_State.activeMode = EEditorMode::World;
+            else if (g_WEKeybinds.ModeHeight.IsPressed()) g_State.activeMode = EEditorMode::Height;
+            else if (g_WEKeybinds.ModeWater.IsPressed()) g_State.activeMode = EEditorMode::Water;
+            else if (g_WEKeybinds.ModeTheme.IsPressed()) g_State.activeMode = EEditorMode::EngineTheme;
+            else if (g_WEKeybinds.ModeSurvey.IsPressed()) g_State.activeMode = EEditorMode::Survey;
+            else if (g_WEKeybinds.ModeThing.IsPressed()) g_State.activeMode = EEditorMode::Thing;
+            else if (g_WEKeybinds.ModeLighting.IsPressed()) {
                 g_State.activeMode = EEditorMode::Lighting;
                 g_State.lightingUI.selectedThemeIdx = g_State.envThemeIdx;
                 g_State.showLeftPanel = true;
                 g_State.showRightPanel = true;
             }
+            else if (g_WEKeybinds.ModeCutscene.IsPressed()) {
+                g_State.activeMode = EEditorMode::Cutscene;
+                g_State.showLeftPanel = true;
+                g_State.showRightPanel = false;
+                g_State.viewMode = EViewMode::Landscape3D;
+                g_State.cutsceneUI.validationDirty = true;
+            }
             if (g_State.activeMode != prevMode) {
+                if (prevMode == EEditorMode::Cutscene && g_State.cutscenePlayer.IsActive()) {
+                    g_State.cutscenePlayer.Stop(g_State.renderer3D, g_State.timeOfDay, g_State.envThemeIdx);
+                }
                 if (g_State.activeMode == EEditorMode::Survey) {
                     g_State.renderer3D.SetOverlayMode(SurveyLayerToOverlay(g_State.surveyEditor.activeLayer), g_AppConfig.GameRootPath);
                 }
@@ -2101,15 +2485,90 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 }
             }
         }
-        if (globalIO.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S)) PerformSmartSave();
+        // Measure Distance Tool hotkey (rebindable, default M)
+        if (g_WEKeybinds.MeasureTool.IsPressed()) {
+            g_State.measureToolActive = !g_State.measureToolActive;
+            g_State.measureHasA = false;
+            g_State.measureHasB = false;
+        }
+        // Quick View / Display Toggle Shortcuts
+        if (g_WEKeybinds.ToggleWireframe.IsPressed()) {
+            g_State.renderer3D.showWireframe = !g_State.renderer3D.showWireframe;
+            SaveWorldEditorSettingsToConfig();
+        }
+        if (g_WEKeybinds.ToggleCompass.IsPressed()) {
+            g_State.showCompass = !g_State.showCompass;
+            SaveWorldEditorSettingsToConfig();
+        }
+        if (g_WEKeybinds.ToggleFpsCounter.IsPressed()) {
+            g_State.showFpsCounter = !g_State.showFpsCounter;
+            SaveWorldEditorSettingsToConfig();
+        }
+        if (g_WEKeybinds.ToggleMarkers.IsPressed()) {
+            g_State.renderer3D.showMarkers = !g_State.renderer3D.showMarkers;
+            SaveWorldEditorSettingsToConfig();
+        }
+        if (g_WEKeybinds.ToggleDayNight.IsPressed()) {
+            g_State.animateTime = !g_State.animateTime;
+            SaveWorldEditorSettingsToConfig();
+        }
+        // Frame Selection / Fit Camera (default F)
+        if (g_WEKeybinds.FrameSelection.IsPressed()) {
+            if (g_State.viewMode == EViewMode::World2D) {
+                if (g_State.selectedMapIdx >= 0) FocusOnMap(g_State.selectedMapIdx, lastCanvasSize);
+                else if (g_State.selectedRegionIdx >= 0) FocusOnRegion(g_State.selectedRegionIdx, lastCanvasSize);
+                else g_State.needsFit = true;
+            }
+            else {
+                const auto& recsRef = g_State.renderer3D.GetObjects().GetTngRecords();
+                if (g_State.activeMode == EEditorMode::Thing &&
+                    g_State.gizmo.selectedThingIdx >= 0 &&
+                    g_State.gizmo.selectedThingIdx < static_cast<int>(recsRef.size())) {
+                    const auto& p = recsRef[g_State.gizmo.selectedThingIdx].posFable;
+                    g_State.renderer3D.FrameBox(p.x - 8.0f, p.z - 4.0f, p.y - 8.0f, p.x + 8.0f, p.z + 10.0f, p.y + 8.0f);
+                }
+                else if (g_State.selectedMapIdx >= 0 && g_State.selectedMapIdx < static_cast<int>(g_State.world.maps.size())) {
+                    const auto& m = g_State.world.maps[g_State.selectedMapIdx];
+                    float minY = 0.0f, maxY = 48.0f;
+                    for (const auto& c : g_State.renderer3D.GetChunks()) {
+                        if (c.mapX == m.mapX && c.mapY == m.mapY) { minY = c.bmin.y; maxY = c.bmax.y; break; }
+                    }
+                    g_State.renderer3D.FrameBox(static_cast<float>(m.mapX), minY, static_cast<float>(m.mapY),
+                        static_cast<float>(m.mapX + m.sizeX), maxY, static_cast<float>(m.mapY + m.sizeY));
+                }
+                else if (g_State.selectedRegionIdx >= 0 && g_State.selectedRegionIdx < static_cast<int>(g_State.world.regions.size())) {
+                    const auto& r = g_State.world.regions[g_State.selectedRegionIdx];
+                    if (!r.containsMapIndices.empty()) {
+                        float mnX = 1e9f, mnZ = 1e9f, mxX = -1e9f, mxZ = -1e9f;
+                        for (int mi : r.containsMapIndices) {
+                            if (mi < 0 || mi >= static_cast<int>(g_State.world.maps.size())) continue;
+                            const auto& m = g_State.world.maps[mi];
+                            mnX = (std::min)(mnX, static_cast<float>(m.mapX));
+                            mnZ = (std::min)(mnZ, static_cast<float>(m.mapY));
+                            mxX = (std::max)(mxX, static_cast<float>(m.mapX + m.sizeX));
+                            mxZ = (std::max)(mxZ, static_cast<float>(m.mapY + m.sizeY));
+                        }
+                        if (mnX < mxX) g_State.renderer3D.FrameBox(mnX, 0.0f, mnZ, mxX, 48.0f, mxZ);
+                    }
+                }
+                else if (g_State.renderer3D.HasGeometry()) {
+                    g_State.renderer3D.FrameBox(g_State.renderer3D.boundsMinX, g_State.renderer3D.boundsMinY, g_State.renderer3D.boundsMinZ,
+                        g_State.renderer3D.boundsMaxX, g_State.renderer3D.boundsMaxY, g_State.renderer3D.boundsMaxZ);
+                }
+            }
+        }
+        if (g_WEKeybinds.Save.IsPressed()) PerformSmartSave();
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
             g_State.map2DTool = EMap2DTool::None;
             g_State.map2DToolTargetIdx = -1;
             g_State.isDraggingNewMap = false;
             g_State.resizingEdgeMapIdx = -1;
             g_State.resizingEdgeMask = 0;
+            g_State.measureToolActive = false;
+            g_State.measureHasA = false;
+            g_State.measureHasB = false;
         }
-        if (globalIO.KeyCtrl && !globalIO.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z)) {
+        if (g_WEKeybinds.Undo.IsPressed()) {
             if (g_State.activeMode == EEditorMode::World) UndoWorld();
             else if (g_State.activeMode == EEditorMode::Height) g_State.heightEditor.Undo(g_State.renderer3D);
             else if (g_State.activeMode == EEditorMode::Water) g_State.waterEditor.Undo(g_State.renderer3D);
@@ -2123,8 +2582,8 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 g_State.envSys.Undo();
             }
         }
-        // Redo on Ctrl+Shift+Z (or Ctrl+Y ONLY if ToggleRightPanel isn't bound to Ctrl+Y #2)
-        if ((globalIO.KeyCtrl && globalIO.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z)) ||
+        // Redo (rebindable, default Ctrl+Shift+Z, plus Ctrl+Y fallback when ToggleRightPanel isn't bound to Ctrl+Y)
+        if (g_WEKeybinds.Redo.IsPressed() ||
             (globalIO.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y) && !g_Keybinds.ToggleRightPanel.IsPressed())) {
             if (g_State.activeMode == EEditorMode::World) RedoWorld();
             else if (g_State.activeMode == EEditorMode::Height) g_State.heightEditor.Redo(g_State.renderer3D);
@@ -2139,7 +2598,7 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 g_State.envSys.Redo();
             }
         }
-        if (g_State.activeMode == EEditorMode::World && ImGui::IsKeyPressed(ImGuiKey_Delete)) {
+        if (g_State.activeMode == EEditorMode::World && g_WEKeybinds.DeleteSelected.IsPressed()) {
             if (g_State.selectedMapIdx >= 0 && g_State.viewMode == EViewMode::World2D) {
                 g_State.openDeleteConfirmModal = true;
                 g_State.deleteConfirmIsRegion = false;
@@ -2227,8 +2686,8 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         }
     };
 
-    // Ctrl+Q shortcut: toggle between 2D World Map and 3D Landscape (#7)
-    if (!globalIO.WantTextInput && globalIO.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Q, false)) {
+    // Toggle between 2D World Map and 3D Landscape (rebindable, default Ctrl+Q)
+    if (allowGlobalShortcuts && g_WEKeybinds.Toggle2D3D.IsPressed()) {
         if (g_State.viewMode == EViewMode::World2D) switchTo3DMode();
         else switchTo2DMode();
     }
@@ -2240,7 +2699,7 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         ImTextureID* tex;
         ImVec4 accent;
     };
-    static ModeButtonDef kModes[7] = {
+    static ModeButtonDef kModes[8] = {
         { EEditorMode::World,       "World Mode",        "World map, regions, visibility, lock/load maps (2D & 3D)",       &g_WorldModeTexture,       ImVec4(0.93f, 0.75f, 0.30f, 1.0f) },
         { EEditorMode::Height,      "Height Mode",       "Terrain heightmap sculpting, erosion, terrace, spline, noise & fractal", &g_HeightModeTexture, ImVec4(0.92f, 0.50f, 0.28f, 1.0f) },
         { EEditorMode::Water,       "Water Mode",        "Lakes, seas, rivers, remove water & water surface sculpting",     &g_WaterModeTexture,       ImVec4(0.28f, 0.68f, 0.94f, 1.0f) },
@@ -2248,9 +2707,20 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         { EEditorMode::Survey,      "Survey Mode",       "Environment, sound, passability, nav generator, reflections & minimap", &g_SurveyModeTexture, ImVec4(0.70f, 0.46f, 0.92f, 1.0f) },
         { EEditorMode::Thing,       "Thing Mode",        "Create, spline-place, magnet-snap, inspect CTCs, link, tracks & animate", &g_ThingModeTexture, ImVec4(0.92f, 0.38f, 0.50f, 1.0f) },
         { EEditorMode::Lighting,    "Lighting Mode",     "Edit environment.def, LUT colours, sky/clouds, fog, shadows & bloom", &g_LightingModeTexture, ImVec4(0.98f, 0.86f, 0.38f, 1.0f) },
+        { EEditorMode::Cutscene,    "Cutscene Mode",     "Edit & play CCutsceneDef scripts in split-screen with timeline & cameras", &g_CutsceneModeTexture, ImVec4(0.35f, 0.88f, 0.88f, 1.0f) },
     };
 
-    // --- TOP BAR: Left (File/Options/View + 2D/3D) | Center (6 Colored Mode Icons) | Right (Undo/Redo + Smart Save + Panes) ---
+    auto setHoverTip = [](const char* tip) {
+        if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
+            ImGui::TextUnformatted(tip);
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+    };
+
+    // --- TOP BAR: Left (File / Settings / View / About) | Center (8 Colored Mode Icons) | Right (Undo/Redo + Smart Save) ---
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.13f, 0.13f, 0.16f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.70f, 0.30f, 0.32f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
@@ -2264,8 +2734,8 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
 
         auto drawMenuTrigger = [&](const char* label, const char* popupId) {
             ImGui::SetCursorPosY(padY + 2.0f);
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.18f, 0.22f, 0.90f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.28f, 0.18f, 1.00f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.18f, 0.22f, 1.00f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.35f, 0.30f, 0.20f, 1.00f));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.45f, 0.38f, 0.20f, 1.00f));
             if (ImGui::Button(label, ImVec2(0.0f, itemH - 4.0f))) {
                 ImGui::OpenPopup(popupId);
@@ -2274,51 +2744,83 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
             ImGui::SameLine(0.0f, 4.0f);
         };
 
-        auto drawGoldPill = [&](const char* label, bool active, const char* tooltip = nullptr, float h = 26.0f) -> bool {
-            ImGui::SetCursorPosY(padY + (itemH - h) * 0.5f);
-            if (active) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.52f, 0.22f, 1.00f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.78f, 0.62f, 0.28f, 1.00f));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
+        auto beginThemedMenuPopup = [](const char* popupId) -> bool {
+            ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.09f, 0.10f, 0.13f, 0.98f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.70f, 0.30f, 0.45f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f);
+            bool open = ImGui::BeginPopup(popupId);
+            if (!open) {
+                ImGui::PopStyleVar(2);
+                ImGui::PopStyleColor(2);
             }
-            bool clicked = ImGui::Button(label, ImVec2(0.0f, h));
-            if (active) ImGui::PopStyleColor(3);
-            if (tooltip && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tooltip);
-            return clicked;
+            return open;
+        };
+        auto endThemedMenuPopup = []() {
+            ImGui::EndPopup();
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(2);
         };
 
-        // 1. LEFT: File / Options / View + 2D / 3D
+        // 1. LEFT: File / Settings / View / About
         drawMenuTrigger("File", "##WE_FilePopup");
-        if (ImGui::BeginPopup("##WE_FilePopup")) {
+        if (beginThemedMenuPopup("##WE_FilePopup")) {
             if (ImGui::MenuItem("Return to Main Menu")) {
                 quitToFrontendRequested = true;
             }
+            setHoverTip("Save editor settings, unload World Editor resources, and return to the EgoCore Hub.");
             ImGui::Separator();
+            if (ImGui::MenuItem("Create New World (.wld)...")) {
+                std::string initDir;
+                if (!g_AppConfig.GameRootPath.empty()) {
+                    fs::path levelsDir = fs::path(g_AppConfig.GameRootPath) / "Data" / "Levels";
+                    if (fs::exists(levelsDir)) initDir = levelsDir.string();
+                }
+                std::string chosen = SaveFileDialog(
+                    "Fable World Files (*.wld)\0*.wld\0All Files (*.*)\0*.*\0",
+                    initDir.empty() ? nullptr : initDir.c_str(),
+                    "wld");
+                if (!chosen.empty()) {
+                    std::string err;
+                    if (!CreateNewWorldFile(chosen, err)) {
+                        g_State.lastError = err;
+                    }
+                }
+            }
+            setHoverTip("Create a brand-new .wld world file along with its companion .gtg global things file and level folder.");
             if (ImGui::MenuItem("Open World (.wld)...")) {
                 std::string chosen = OpenFileDialog("Fable World Files\0*.wld\0All Files\0*.*\0");
                 if (!chosen.empty()) OpenWorldFile(chosen);
             }
+            setHoverTip("Open a Fable .wld world definition file.");
             if (ImGui::MenuItem("Open Single Level (.lev) in 3D...")) {
                 std::string chosen = OpenFileDialog("Fable Level Files\0*.lev\0All Files\0*.*\0");
                 if (!chosen.empty()) LoadStandaloneLevIn3D(chosen);
             }
+            setHoverTip("Load an individual .lev terrain file directly into the 3D viewport.");
             ImGui::Separator();
-            ImGui::BeginDisabled(!IsAnythingDirty() || g_State.stbCompiling.load());
-            if (ImGui::MenuItem("Save Changes", "Ctrl+S")) {
-                PerformSmartSave();
-            }
-            ImGui::EndDisabled();
             ImGui::BeginDisabled(!g_State.world.loaded || g_State.stbCompiling.load());
             if (ImGui::MenuItem("Recompile STB (Full World)")) {
                 StartAsyncStbCompile(false, {}, "");
             }
             ImGui::EndDisabled();
+            setHoverTip("Rebuild the full Static Terrain Bank (.stb) archive for the currently loaded world.");
+            if (ImGui::MenuItem("Decompile WAD (.WAD)...")) {
+                std::string path = OpenFileDialog("WAD Files\0*.wad\0All Files\0*.*\0");
+                if (!path.empty()) WADBackend::StartManualUnpack(path);
+            }
+            setHoverTip("Extract all packed .lev and .tng level files from a Fable .WAD archive.");
+            if (ImGui::MenuItem("Compile WAD (.WAD)...")) {
+                WADBackend::OpenCompileWadModal(g_AppConfig.GameRootPath, g_State.world.filePath);
+            }
+            setHoverTip("Pack all .lev and .tng files referenced by a .wld world into a retail-compatible Fable .WAD archive.");
+            ImGui::Separator();
             if (ImGui::MenuItem("Refresh Game Worlds")) {
                 DiscoverWorldFiles();
             }
+            setHoverTip("Rescan Data/Levels for available .wld world files.");
             if (!g_State.discoveredWlds.empty()) {
                 ImGui::Separator();
-                ImGui::TextDisabled("Detected in Data/Levels:");
                 for (const auto& p : g_State.discoveredWlds) {
                     std::string fname = fs::path(p).filename().string();
                     bool isCurrent = (p == g_State.world.filePath);
@@ -2327,139 +2829,219 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                     }
                 }
             }
-            ImGui::EndPopup();
+            endThemedMenuPopup();
         }
 
-        drawMenuTrigger("Options", "##WE_OptionsPopup");
-        if (ImGui::BeginPopup("##WE_OptionsPopup")) {
+        drawMenuTrigger("Settings", "##WE_SettingsPopup");
+        if (beginThemedMenuPopup("##WE_SettingsPopup")) {
             bool optChanged = false;
+            if (ImGui::MenuItem("Graphics Settings...")) {
+                g_State.openGraphicsSettingsModal = true;
+            }
+            setHoverTip("Open the Graphics Settings modal to adjust Low/Medium/High presets, VSync, MSAA, shadows, LODs, render distances, and FOV.");
+            if (ImGui::MenuItem("Keybindings & Controls...")) {
+                g_State.openKeybindingsModal = true;
+            }
+            setHoverTip("Configure World Editor keyboard shortcuts, rebind 3D movement keys, and choose your 3D camera navigation style.");
+
+            ImGui::Separator();
             ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "World & Streaming");
             optChanged |= ImGui::Checkbox("Keep SeesMaps as STB Backdrop", &g_State.keepSeesMapsAsStb);
-            ImGui::Separator();
-            ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Performance");
-            {
-                const char* vsyncItems[] = { "Off", "1x VSync", "2x VSync", "3x VSync", "4x VSync" };
-                int vIdx = std::clamp(g_VSyncInterval, 0, 4);
-                ImGui::SetNextItemWidth(160.0f);
-                if (ImGui::Combo("Frame Cap", &vIdx, vsyncItems, 5)) { g_VSyncInterval = vIdx; optChanged = true; }
-
-                const char* msaaItems[] = { "Off (1x)", "2x MSAA", "4x MSAA" };
-                int msaaIdx = (g_State.renderer3D.msaaSamples >= 4) ? 2 : (g_State.renderer3D.msaaSamples == 2 ? 1 : 0);
-                ImGui::SetNextItemWidth(160.0f);
-                if (ImGui::Combo("Anti-Aliasing", &msaaIdx, msaaItems, 3)) {
-                    g_State.renderer3D.msaaSamples = (msaaIdx == 2) ? 4 : (msaaIdx == 1 ? 2 : 1);
-                    optChanged = true;
-                }
-
-                // Shadow Quality (Sharpness) & Shadow Draw Distance Multiplier (#7)
-                const char* shadQualItems[] = { "Low (512)", "Medium (1024)", "High (2048)", "Ultra (4096)" };
-                int sqIdx = (g_State.renderer3D.shadowResolution >= 4096) ? 3
-                          : (g_State.renderer3D.shadowResolution >= 2048 ? 2
-                          : (g_State.renderer3D.shadowResolution >= 1024 ? 1 : 0));
-                ImGui::SetNextItemWidth(160.0f);
-                if (ImGui::Combo("Shadow Quality", &sqIdx, shadQualItems, 4)) {
-                    static const int kRes[4] = { 512, 1024, 2048, 4096 };
-                    g_State.renderer3D.shadowResolution = kRes[sqIdx];
-                    optChanged = true;
-                }
-                ImGui::SetNextItemWidth(160.0f);
-                if (ImGui::SliderFloat("Shadow Distance", &g_State.renderer3D.shadowDistanceMult, 0.5f, 4.0f, "%.2fx")) optChanged = true;
+            setHoverTip("Renders neighbouring SeesMap regions using the lightweight Static Terrain Bank instead of loading full editable .lev/.tng geometry.");
+            if (ImGui::Checkbox("Show STB World Backdrop", &g_State.renderer3D.showStbBackdrop)) {
+                g_State.onlyShowActiveSeesMaps = false;
+                RefreshStbVisibilityFilter();
+                optChanged = true;
             }
-            optChanged |= ImGui::Checkbox("Frustum & Fade Culling", &g_State.renderer3D.enableFrustumCulling);
-            optChanged |= ImGui::Checkbox("Native Mesh LODs", &g_State.renderer3D.enableMeshLOD);
-            optChanged |= ImGui::Checkbox("Terrain Distance LOD", &g_State.renderer3D.enableTerrainLOD);
-            ImGui::SetNextItemWidth(160.0f);
-            if (ImGui::SliderFloat("LOD Scale", &g_State.renderer3D.lodDistanceScale, 0.4f, 3.0f, "%.2fx")) optChanged = true;
-            ImGui::SetNextItemWidth(160.0f);
-            if (ImGui::SliderFloat("Flora Render Distance", &g_State.renderer3D.floraDistanceScale, 0.25f, 10.0f, "%.2fx")) optChanged = true;
-            ImGui::SetNextItemWidth(160.0f);
-            if (ImGui::SliderFloat("3D Fly Speed", &g_State.renderer3D.moveSpeed, 10.0f, 300.0f, "%.0f")) optChanged = true;
-            ImGui::SetNextItemWidth(160.0f);
-            if (ImGui::SliderFloat("Camera FOV", &g_State.editorFovDeg, 25.0f, 100.0f, "%.0f deg")) optChanged = true;
+            setHoverTip("Toggles rendering of the compiled Static Terrain Bank (.stb) distant world backdrop (active SeesMaps and loaded maps) in 3D view.");
+
             ImGui::Separator();
             ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Day / Night Cycle");
             optChanged |= ImGui::Checkbox("Auto Day/Night Cycle", &g_State.animateTime);
+            setHoverTip("Automatically advances the world clock through the 24-hour lighting and sky cycle.");
             {
                 int hrs = static_cast<int>(g_State.timeOfDay) % 24;
                 int mins = static_cast<int>((g_State.timeOfDay - std::floor(g_State.timeOfDay)) * 60.0f);
                 char timeFmt[32];
                 snprintf(timeFmt, sizeof(timeFmt), "%02d:%02d", hrs, mins);
-                ImGui::SetNextItemWidth(160.0f);
+                ImGui::SetNextItemWidth(170.0f);
                 if (ImGui::SliderFloat("Time of Day", &g_State.timeOfDay, 0.0f, 23.99f, timeFmt)) optChanged = true;
-                ImGui::SetNextItemWidth(160.0f);
+                setHoverTip("Scrubs the current world time of day (00:00 to 23:59) to preview sun, moon, fog, and LUT lighting.");
+                ImGui::SetNextItemWidth(170.0f);
                 if (ImGui::SliderFloat("Cycle Speed", &g_State.timeOfDaySpeed, 0.01f, 2.0f, "%.2f hr/s")) optChanged = true;
+                setHoverTip("Speed at which time advances when Auto Day/Night Cycle is enabled (in-game hours per real second).");
             }
+
             ImGui::Separator();
             ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Survey Overlay");
-            ImGui::SetNextItemWidth(160.0f);
+            ImGui::SetNextItemWidth(170.0f);
             if (ImGui::SliderFloat("Survey Opacity", &g_State.renderer3D.overlayIntensity, 0.25f, 3.0f, "%.2fx")) optChanged = true;
+            setHoverTip("Controls the brightness/opacity multiplier of terrain survey overlays (Environment, Sound, Passability, Navigation) in Survey Mode.");
+
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Camera");
+            ImGui::SetNextItemWidth(170.0f);
+            if (ImGui::SliderFloat("3D Fly Speed", &g_State.renderer3D.moveSpeed, 10.0f, 300.0f, "%.0f m/s")) optChanged = true;
+            setHoverTip("Base 3D camera movement speed (meters per second). Hold Shift for 3x faster or Ctrl for 0.25x precision movement.");
+            ImGui::SetNextItemWidth(170.0f);
+            if (ImGui::SliderFloat("Camera FOV", &g_State.editorFovDeg, 25.0f, 100.0f, "%.0f deg")) optChanged = true;
+            setHoverTip("Vertical field of view angle in degrees for the 3D viewport camera (default: 45 deg).");
+
             if (optChanged) SaveWorldEditorSettingsToConfig();
-            ImGui::EndPopup();
+            endThemedMenuPopup();
         }
 
         drawMenuTrigger("View", "##WE_ViewPopup");
-        if (ImGui::BeginPopup("##WE_ViewPopup")) {
+        if (beginThemedMenuPopup("##WE_ViewPopup")) {
             bool viewChanged = false;
-            if (ImGui::MenuItem("2D World Map", nullptr, g_State.viewMode == EViewMode::World2D)) {
+            std::string toggle2d3dStr = g_WEKeybinds.Toggle2D3D.ToString();
+            if (ImGui::MenuItem("2D World Map", toggle2d3dStr.c_str(), g_State.viewMode == EViewMode::World2D)) {
                 switchTo2DMode();
             }
-            if (ImGui::MenuItem("3D Landscape", nullptr, g_State.viewMode == EViewMode::Landscape3D)) {
+            setHoverTip("Switch to the top-down 2D World Map overview for organizing regions, map bounds, and SeesMap links.");
+            if (ImGui::MenuItem("3D Landscape", toggle2d3dStr.c_str(), g_State.viewMode == EViewMode::Landscape3D)) {
                 switchTo3DMode();
             }
+            setHoverTip("Switch to the interactive 3D Landscape viewport for terrain, lighting, flora, thing, and cutscene editing.");
+
             ImGui::Separator();
-            if (ImGui::Checkbox("Mode Panel (Left)", &g_State.showLeftPanel)) {
+            if (ImGui::Checkbox(("Mode Panel (Left) [" + g_Keybinds.ToggleLeftPanel.ToString() + "]").c_str(), &g_State.showLeftPanel)) {
                 g_State.suppressViewportPickFrames = 2;
                 viewChanged = true;
             }
-            if (ImGui::Checkbox("Inspector Panel (Right)", &g_State.showRightPanel)) {
+            setHoverTip("Show or hide the left-hand mode tool panel.");
+            if (ImGui::Checkbox(("Inspector Panel (Right) [" + g_Keybinds.ToggleRightPanel.ToString() + "]").c_str(), &g_State.showRightPanel)) {
                 g_State.suppressViewportPickFrames = 2;
                 viewChanged = true;
             }
+            setHoverTip("Show or hide the right-hand properties inspector panel.");
+
             ImGui::Separator();
-            if (g_State.viewMode == EViewMode::World2D) {
-                viewChanged |= ImGui::Checkbox("Granularity Grid", &g_State.showGrid);
-                viewChanged |= ImGui::Checkbox("Map Labels", &g_State.showLabels);
-                viewChanged |= ImGui::Checkbox("Highlight Selected Region", &g_State.showRegionOutlines);
-                ImGui::Separator();
-                ImGui::TextDisabled("2D Map Coloring:");
-                viewChanged |= ImGui::RadioButton("Vanilla (Proximity TRUE/FALSE)", &g_State.colorMode, 0);
-                viewChanged |= ImGui::RadioButton("2D Relief (FableWin)", &g_State.colorMode, 1);
-                ImGui::Separator();
-                if (ImGui::MenuItem("Fit World to View")) g_State.needsFit = true;
+            if (ImGui::Checkbox(("Measure Distance Tool [" + g_WEKeybinds.MeasureTool.ToString() + "]").c_str(), &g_State.measureToolActive)) {
+                g_State.measureHasA = false;
+                g_State.measureHasB = false;
             }
-            else {
-                viewChanged |= ImGui::Checkbox("Show 3D Compass", &g_State.showCompass);
-                viewChanged |= ImGui::Checkbox("Show STB World Backdrop", &g_State.renderer3D.showStbBackdrop);
-                viewChanged |= ImGui::Checkbox("Show Skybox", &g_State.showSkybox);
-                viewChanged |= ImGui::Checkbox("Show Water", &g_State.renderer3D.showWater);
-                viewChanged |= ImGui::Checkbox("Show Flora", &g_State.renderer3D.showFlora);
-                viewChanged |= ImGui::Checkbox("Show Objects", &g_State.renderer3D.showObjects);
-                viewChanged |= ImGui::Checkbox("Show Creatures", &g_State.renderer3D.showCreatures);
-                viewChanged |= ImGui::Checkbox("Show Markers & Helpers", &g_State.renderer3D.showMarkers);
-                viewChanged |= ImGui::Checkbox("Show Particles", &g_State.renderer3D.showParticles);
-                viewChanged |= ImGui::Checkbox("Show Dynamic Lights", &g_State.renderer3D.showLights);
-                viewChanged |= ImGui::Checkbox("Show Shadows", &g_State.renderer3D.showShadows);
-                viewChanged |= ImGui::Checkbox("Show Bloom / Glow", &g_State.renderer3D.showBloom);
-                viewChanged |= ImGui::Checkbox("Show Weather", &g_State.renderer3D.showWeather);
-                viewChanged |= ImGui::Checkbox("Show Fog", &g_State.renderer3D.showFog);
-                viewChanged |= ImGui::Checkbox("Wireframe Overlay", &g_State.renderer3D.showWireframe);
-                viewChanged |= ImGui::Checkbox("Wireframe Only", &g_State.renderer3D.wireframeOnly);
+            setHoverTip("Activate the point-to-point distance ruler. Left-click points A and B in 2D or 3D to measure distance in meters.");
+            viewChanged |= ImGui::Checkbox(("Show 3D Compass [" + g_WEKeybinds.ToggleCompass.ToString() + "]").c_str(), &g_State.showCompass);
+            setHoverTip("Toggle the cardinal direction (N/E/S/W) heading compass in the top-right corner of the 3D viewport.");
+            viewChanged |= ImGui::Checkbox(("Wireframe Overlay [" + g_WEKeybinds.ToggleWireframe.ToString() + "]").c_str(), &g_State.renderer3D.showWireframe);
+            setHoverTip("Draw terrain triangle wireframe lines on top of shaded 3D geometry.");
+            viewChanged |= ImGui::Checkbox(("Show FPS Counter [" + g_WEKeybinds.ToggleFpsCounter.ToString() + "]").c_str(), &g_State.showFpsCounter);
+            setHoverTip("Toggle the top-left FPS, frame time, MSAA, and STB patch counter HUD in the 3D viewport.");
+
+            ImGui::Separator();
+            if (ImGui::BeginMenu("Display")) {
+                viewChanged |= ImGui::Checkbox("Show On-Screen Tooltips", &g_State.showOnScreenTooltips);
+                setHoverTip("Show contextual brush and tool hint banners inside the 3D viewport.");
                 ImGui::Separator();
+
+                if (g_State.viewMode == EViewMode::World2D) {
+                    ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "2D Map Display");
+                    viewChanged |= ImGui::Checkbox("Granularity Grid", &g_State.showGrid);
+                    setHoverTip("Display the 2D world coordinate grid lines.");
+                    viewChanged |= ImGui::Checkbox("Map Labels", &g_State.showLabels);
+                    setHoverTip("Draw map name labels over each map rectangle in 2D view.");
+                    viewChanged |= ImGui::Checkbox("Highlight Selected Region", &g_State.showRegionOutlines);
+                    setHoverTip("Highlight all maps belonging to the currently selected region and its SeesMap connections.");
+                    ImGui::Separator();
+                    viewChanged |= ImGui::RadioButton("Vanilla (Proximity TRUE/FALSE)", &g_State.colorMode, 0);
+                    setHoverTip("Color 2D maps by their LoadedOnPlayerProximity flag (classic FableWin style).");
+                    viewChanged |= ImGui::RadioButton("2D Relief (FableWin)", &g_State.colorMode, 1);
+                    setHoverTip("Render top-down shaded heightmap relief previews inside each 2D map cell.");
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Fit World to View")) g_State.needsFit = true;
+                    setHoverTip("Center and zoom the 2D camera to fit all maps in the loaded world.");
+                }
+                else {
+                    ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "3D Scene Layers");
+                    viewChanged |= ImGui::Checkbox("Show Skybox", &g_State.showSkybox);
+                    setHoverTip("Toggle sky dome, sun/moon discs, stars, and moving cloud layers.");
+                    viewChanged |= ImGui::Checkbox("Show Water", &g_State.renderer3D.showWater);
+                    setHoverTip("Toggle lakes, rivers, and sea water surfaces.");
+                    viewChanged |= ImGui::Checkbox(("Show Flora [" + g_WEKeybinds.ToggleFlora.ToString() + "]").c_str(), &g_State.renderer3D.showFlora);
+                    setHoverTip("Toggle procedural local detail grass, plants, and ground clutter.");
+                    viewChanged |= ImGui::Checkbox("Show Objects", &g_State.renderer3D.showObjects);
+                    setHoverTip("Toggle static buildings, props, trees, and world objects from .tng files.");
+                    viewChanged |= ImGui::Checkbox("Show Creatures", &g_State.renderer3D.showCreatures);
+                    setHoverTip("Toggle NPC, creature, and hero entity meshes from .tng files.");
+                    viewChanged |= ImGui::Checkbox(("Show Markers & Helpers [" + g_WEKeybinds.ToggleMarkers.ToString() + "]").c_str(), &g_State.renderer3D.showMarkers);
+                    setHoverTip("Toggle invisible editor markers, spawn points, triggers, and helper icons.");
+                    viewChanged |= ImGui::Checkbox("Show Particles", &g_State.renderer3D.showParticles);
+                    setHoverTip("Toggle real-time particle emitters (fire, smoke, waterfalls, ambient effects).");
+                    viewChanged |= ImGui::Checkbox("Show Dynamic Lights", &g_State.renderer3D.showLights);
+                    setHoverTip("Toggle point and spot lights placed in the level.");
+                    viewChanged |= ImGui::Checkbox("Show Shadows", &g_State.renderer3D.showShadows);
+                    setHoverTip("Toggle directional sun/moon shadow map projection.");
+                    viewChanged |= ImGui::Checkbox("Show Bloom / Glow", &g_State.renderer3D.showBloom);
+                    setHoverTip("Toggle Fable's screen-space threshold bloom and glow post-process.");
+                    ImGui::Checkbox("Show Heat Haze / Displacement", &g_State.renderer3D.showScreenDisplacement);
+                    setHoverTip("Toggle screen-space refraction / heat haze distortion effects.");
+                    viewChanged |= ImGui::Checkbox("Show Weather", &g_State.renderer3D.showWeather);
+                    setHoverTip("Toggle rain, snow, mist, and lightning flashes driven by the active environment.");
+                    viewChanged |= ImGui::Checkbox("Show Fog", &g_State.renderer3D.showFog);
+                    setHoverTip("Toggle distance atmospheric fog defined by the active environment theme.");
+                    viewChanged |= ImGui::Checkbox("Show Sun Flare", &g_State.renderer3D.showSunFlare);
+                    setHoverTip("Toggle sun lens flare and glare overlay when facing the sun.");
+                    ImGui::Separator();
+                    ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Screen Overlay");
+                    if (ImGui::BeginMenu("Screen Colour Filter")) {
+                        auto& cf = g_State.renderer3D.screenColourFilter;
+                        if (ImGui::MenuItem("Off (Default)")) { cf = ScreenColourFilterSettings{}; }
+                        setHoverTip("Disable the screen colour filter overlay.");
+                        if (ImGui::MenuItem("Darkwood / Desaturated")) {
+                            cf.alpha = 0.65f; cf.saturation = 0.35f; cf.contrast = 0.20f; cf.brightness = -0.05f;
+                            cf.tint[0] = 0.85f; cf.tint[1] = 0.92f; cf.tint[2] = 1.0f;
+                        }
+                        if (ImGui::MenuItem("Golden Dream")) {
+                            cf.alpha = 0.55f; cf.saturation = 0.80f; cf.contrast = 0.15f; cf.brightness = 0.06f;
+                            cf.tint[0] = 1.0f; cf.tint[1] = 0.90f; cf.tint[2] = 0.68f;
+                        }
+                        if (ImGui::MenuItem("Sepia Memory")) {
+                            cf.alpha = 0.85f; cf.saturation = 0.12f; cf.contrast = 0.12f; cf.brightness = 0.02f;
+                            cf.tint[0] = 1.0f; cf.tint[1] = 0.86f; cf.tint[2] = 0.65f;
+                        }
+                        ImGui::Separator();
+                        ImGui::SetNextItemWidth(160.0f); ImGui::SliderFloat("Alpha##cf", &cf.alpha, 0.0f, 1.0f, "%.2f");
+                        setHoverTip("Overall blend strength of the Fable runtime colour filter (used by spells & cutscenes).");
+                        ImGui::SetNextItemWidth(160.0f); ImGui::SliderFloat("Saturation##cf", &cf.saturation, 0.0f, 1.0f, "%.2f");
+                        ImGui::SetNextItemWidth(160.0f); ImGui::SliderFloat("Contrast##cf", &cf.contrast, -1.0f, 1.0f, "%.2f");
+                        ImGui::SetNextItemWidth(160.0f); ImGui::SliderFloat("Brightness##cf", &cf.brightness, -0.5f, 0.5f, "%.2f");
+                        ImGui::SetNextItemWidth(160.0f); ImGui::ColorEdit3("Tint##cf", cf.tint);
+                        ImGui::EndMenu();
+                    }
+                    setHoverTip("Preview Fable's runtime CEngineColourFilterSettings post-process overlay (driven in-game by spells and cutscenes, not region/environment defs).");
+                }
+                ImGui::EndMenu();
             }
+
             if (viewChanged) SaveWorldEditorSettingsToConfig();
-            ImGui::EndPopup();
+            endThemedMenuPopup();
+        }
+
+        // About trigger (opens Bank Editor's About EgoCore Gold Modal)
+        {
+            ImGui::SetCursorPosY(padY + 2.0f);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.18f, 0.22f, 1.00f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.35f, 0.30f, 0.20f, 1.00f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.45f, 0.38f, 0.20f, 1.00f));
+            if (ImGui::Button("About", ImVec2(0.0f, itemH - 4.0f))) {
+                g_ShowAboutPopup = true;
+            }
+            ImGui::PopStyleColor(3);
+            setHoverTip("View EgoCore version, credits, and project resource links.");
+            ImGui::SameLine(0.0f, 4.0f);
         }
 
         float leftEndX = ImGui::GetCursorPosX() + 12.0f;
 
-        // 2. CENTER: 7 Colored Mode Icon Buttons
+        // 2. CENTER: 8 Colored Mode Icon Buttons
         const float iconBtnSize = 32.0f;
         const float iconGap = 6.0f;
-        const float centerBlockW = 7.0f * iconBtnSize + 6.0f * iconGap;
+        const float centerBlockW = 8.0f * iconBtnSize + 7.0f * iconGap;
         float centerStartX = (std::max)(leftEndX, (barW - centerBlockW) * 0.5f);
 
         ImDrawList* barDL = ImGui::GetWindowDrawList();
-        for (int mi = 0; mi < 7; ++mi) {
+        for (int mi = 0; mi < 8; ++mi) {
             const auto& md = kModes[mi];
             bool active = (g_State.activeMode == md.mode);
             ImGui::SetCursorPos(ImVec2(centerStartX + mi * (iconBtnSize + iconGap), (topBarH - iconBtnSize) * 0.5f));
@@ -2533,6 +3115,15 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 if (md.mode == EEditorMode::Lighting) {
                     g_State.lightingUI.selectedThemeIdx = g_State.envThemeIdx;
                     g_State.showRightPanel = true;
+                }
+                if (prevMode == EEditorMode::Cutscene && md.mode != EEditorMode::Cutscene && g_State.cutscenePlayer.IsActive()) {
+                    g_State.cutscenePlayer.Stop(g_State.renderer3D, g_State.timeOfDay, g_State.envThemeIdx);
+                }
+                if (md.mode == EEditorMode::Cutscene) {
+                    g_State.showLeftPanel = true;
+                    g_State.showRightPanel = false;
+                    g_State.viewMode = EViewMode::Landscape3D;
+                    g_State.cutsceneUI.validationDirty = true;
                 }
             }
         }
@@ -2702,6 +3293,16 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
 
+    // Early exit BEFORE submitting any WorldEditor GPU SRVs (3D viewport / 2D relief / mesh preview) to ImGui's draw list!
+    // Prevents D3D11 use-after-free crash when switching from 3D mode directly back to the Main Menu.
+    if (quitToFrontendRequested) {
+        PopEgoCoreTheme();
+        SaveWorldEditorSettingsToConfig();
+        ShutdownWorldEditor();
+        if (onBackToHub) onBackToHub();
+        return;
+    }
+
     ImGui::Spacing();
 
     // --- BODY LAYOUT: Left Mode Panel (collapsible & resizable) | Center Viewport | Right Inspector (collapsible & resizable) ---
@@ -2728,9 +3329,16 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
     else if (g_State.activeMode == EEditorMode::Lighting) {
         hasRightContent = !g_State.envSys.themes.empty();
     }
+    else if (g_State.activeMode == EEditorMode::EngineTheme && g_State.floraBuilder.active) {
+        hasRightContent = !g_State.floraBuilder.selectedGenName.empty();
+    }
     const bool showRightNow = g_State.showRightPanel && hasRightContent;
 
-    const float leftWidth = g_State.showLeftPanel ? g_State.leftPanelWidth : 0.0f;
+    const bool isCutsceneSplit = (g_State.activeMode == EEditorMode::Cutscene);
+    const float desiredLeftW = isCutsceneSplit
+        ? std::clamp(g_State.cutsceneLeftWidth, 320.0f, (std::max)(360.0f, avail.x * 0.65f))
+        : g_State.leftPanelWidth;
+    const float leftWidth = g_State.showLeftPanel ? desiredLeftW : 0.0f;
     const float rightWidth = showRightNow ? g_State.rightPanelWidth : 0.0f;
     int gaps = (g_State.showLeftPanel ? 1 : 0) + (showRightNow ? 1 : 0);
     float centerWidth = (std::max)(220.0f, avail.x - leftWidth - rightWidth - panelGap * static_cast<float>(gaps));
@@ -2742,6 +3350,66 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         if (g_TitleFont) ImGui::PushFont(g_TitleFont);
         ImGui::TextColored(curModeDef.accent, "%s", curModeDef.name);
         if (g_TitleFont) ImGui::PopFont();
+        // '?' Info Modal button vertically centered beside the Cutscene Mode title
+        if (g_State.activeMode == EEditorMode::Cutscene) {
+            float titleTopY = ImGui::GetItemRectMin().y;
+            float titleH = ImGui::GetItemRectSize().y;
+            float nextRowY = ImGui::GetCursorPosY();
+            float btnSz = 20.0f;
+            float winScreenY = ImGui::GetWindowPos().y - ImGui::GetScrollY();
+            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::SetCursorPosY((titleTopY - winScreenY) + (titleH - btnSz) * 0.5f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, btnSz * 0.5f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
+            if (ImGui::Button("?##CS_ExpInfo", ImVec2(btnSz, btnSz))) {
+                g_State.cutsceneUI.openExperimentalInfoModal = true;
+            }
+            ImGui::PopStyleVar(2);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("About Cutscene Mode (Experimental)");
+            ImGui::SetCursorPosY(nextRowY);
+        }
+        // Flora Builder Sub-Mode Icon-Only Toggle Button on the right side of the Theme Mode title (#10)
+        if (g_State.activeMode == EEditorMode::EngineTheme) {
+            bool fbActive = g_State.floraBuilder.active;
+            float btnW = 32.0f;
+            float rightX = ImGui::GetWindowContentRegionMax().x - btnW;
+            ImGui::SameLine();
+            if (ImGui::GetCursorPosX() < rightX) ImGui::SetCursorPosX(rightX);
+            ImGui::PushStyleColor(ImGuiCol_Button, fbActive ? ImVec4(0.24f, 0.56f, 0.30f, 1.0f) : ImVec4(0.18f, 0.22f, 0.20f, 0.95f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, fbActive ? ImVec4(0.30f, 0.68f, 0.38f, 1.0f) : ImVec4(0.26f, 0.36f, 0.28f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.38f, 0.82f, 0.48f, fbActive ? 1.0f : 0.45f));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 4.0f));
+            bool clickedFB = false;
+            if (g_FloraModeTexture) {
+                clickedFB = ImGui::ImageButton("##WE_FloraBuilderBtn", g_FloraModeTexture, ImVec2(22, 22));
+            }
+            else {
+                clickedFB = ImGui::Button("F##WE_FloraBuilderBtn", ImVec2(30, 30));
+            }
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor(3);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", fbActive ? "Close Flora Builder Mode" : "Flora Builder Mode");
+            }
+            if (clickedFB) {
+                if (fbActive) {
+                    if (g_State.floraBuilder.IsDirty()) {
+                        g_State.floraBuilder.openUnsavedCloseModal = true;
+                    }
+                    else {
+                        CloseFloraBuilderMode();
+                    }
+                }
+                else {
+                    g_State.floraBuilder.active = true;
+                    g_State.viewMode = EViewMode::Landscape3D;
+                    if (g_State.floraBuilder.selectedThemeName.empty() && !g_State.themeEditor.paintTheme.empty()) {
+                        g_State.floraBuilder.selectedThemeName = g_State.themeEditor.paintTheme;
+                    }
+                    g_State.floraBuilder.needsPreviewRebuild = true;
+                }
+            }
+        }
         ImGui::Separator();
 
         if (g_State.activeMode == EEditorMode::World) {
@@ -3307,6 +3975,10 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
             auto& te = g_State.themeEditor;
             te.EnsureValidSelection(g_State.assets);
 
+            if (g_State.floraBuilder.active) {
+                DrawFloraBuilderLeftPane(g_State.floraBuilder, g_State.assets, g_State.floraPreviewRenderer, g_AppConfig.GameRootPath, g_State.showRightPanel);
+            }
+            else {
             if (!g_State.renderer3D.HasGeometry()) {
                 ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.32f, 1.0f), "No live map loaded.");
                 ImGui::TextWrapped("Load a map or region in World Mode first, then paint engine themes in 3D.");
@@ -3505,6 +4177,7 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
             ImGui::TextDisabled("Ctrl+Click: Eyedrop Theme");
             ImGui::TextDisabled("Ctrl+Shift+Click: Pick Replace Theme");
             ImGui::TextDisabled("[/]: Brush Size | Ctrl+Z/Y: Undo/Redo");
+            }
         }
         else if (g_State.activeMode == EEditorMode::Survey) {
             auto& se = g_State.surveyEditor;
@@ -3815,7 +4488,16 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
 
                     ImGui::Checkbox("Randomise Angles", &te.randomiseAngles);
                     if (!te.randomiseAngles) {
-                        ImGui::SliderFloat("Yaw (deg)", &te.placeYawDeg, 0.0f, 360.0f, "%.0f");
+                        float yawW = ImGui::GetContentRegionAvail().x;
+                        float numW = 68.0f;
+                        ImGui::SetNextItemWidth((std::max)(80.0f, yawW - numW - 42.0f));
+                        ImGui::SliderFloat("##PlaceYawSlider", &te.placeYawDeg, 0.0f, 360.0f, "%.0f°");
+                        ImGui::SameLine(0.0f, 4.0f);
+                        ImGui::SetNextItemWidth(numW);
+                        if (ImGui::InputFloat("Yaw", &te.placeYawDeg, 0.0f, 0.0f, "%.1f")) {
+                            while (te.placeYawDeg < 0.0f) te.placeYawDeg += 360.0f;
+                            while (te.placeYawDeg >= 360.0f) te.placeYawDeg -= 360.0f;
+                        }
                     }
                     te.constantHeight = false;
                     ImGui::Checkbox("Magnet Snap (AABB)", &g_State.gizmo.magnetSnap);
@@ -4088,6 +4770,9 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
             g_State.envSys.LoadFromGameRoot(g_AppConfig.GameRootPath);
             DrawLightingModeLeftPane(g_State.envSys, g_State.assets, g_State.renderer3D, g_State.lightingUI, g_State.timeOfDay);
         }
+        else if (g_State.activeMode == EEditorMode::Cutscene) {
+            DrawCutsceneModeLeftPane(g_State.cutsceneUI, g_State.cutsceneLib, g_State.cutscenePlayer, g_State.renderer3D, g_State.timeOfDay, g_State.envThemeIdx, g_AppConfig.GameRootPath);
+        }
     }
     ImGui::EndChild();
     } // end showLeftPanel
@@ -4105,7 +4790,12 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 ImGui::IsItemActive() ? IM_COL32(230, 190, 80, 220) : IM_COL32(210, 175, 75, 110));
         }
         if (ImGui::IsItemActive()) {
-            g_State.leftPanelWidth = std::clamp(g_State.leftPanelWidth + ImGui::GetIO().MouseDelta.x, 200.0f, 520.0f);
+            if (isCutsceneSplit) {
+                g_State.cutsceneLeftWidth = std::clamp(g_State.cutsceneLeftWidth + ImGui::GetIO().MouseDelta.x, 320.0f, (std::max)(360.0f, avail.x * 0.65f));
+            }
+            else {
+                g_State.leftPanelWidth = std::clamp(g_State.leftPanelWidth + ImGui::GetIO().MouseDelta.x, 200.0f, 520.0f);
+            }
         }
         if (ImGui::IsItemDeactivatedAfterEdit()) {
             g_AppConfig.WorldEditorLeftPanelWidth = g_State.leftPanelWidth;
@@ -4306,7 +4996,10 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
 
             if (isHovered) {
                     for (int i = static_cast<int>(g_State.world.maps.size()) - 1; i >= 0; --i) {
-                        if (g_State.map2DTool == EMap2DTool::MoveMap && i == g_State.map2DToolTargetIdx) continue;
+                        if (g_State.map2DTool == EMap2DTool::MoveMap) {
+                            if (g_State.selectedMapIndices.size() > 1 && g_State.selectedMapIndices.count(i)) continue;
+                            if (i == g_State.map2DToolTargetIdx) continue;
+                        }
                         const auto& m = g_State.world.maps[i];
                         if (cursorWorldPos.x >= m.mapX && cursorWorldPos.x <= m.mapX + m.sizeX &&
                             cursorWorldPos.y >= m.mapY && cursorWorldPos.y <= m.mapY + m.sizeY) {
@@ -4340,52 +5033,107 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                         else if ((g_State.map2DTool == EMap2DTool::MoveMap || g_State.map2DTool == EMap2DTool::DuplicateMap) &&
                                  g_State.map2DToolTargetIdx >= 0 &&
                                  g_State.map2DToolTargetIdx < static_cast<int>(g_State.world.maps.size())) {
-                            const auto& tm = g_State.world.maps[g_State.map2DToolTargetIdx];
-                            int placeX = std::clamp(snapGrid(cursorWorldPos.x - tm.sizeX * 0.5f), 0, kWorldMapSize - tm.sizeX);
-                            int placeY = std::clamp(snapGrid(cursorWorldPos.y - tm.sizeY * 0.5f), 0, kWorldMapSize - tm.sizeY);
-                            int ignoreIdx = (g_State.map2DTool == EMap2DTool::MoveMap) ? g_State.map2DToolTargetIdx : -1;
-                            if (!DoesBoxOverlapExistingMap(placeX, placeY, placeX + tm.sizeX, placeY + tm.sizeY, ignoreIdx)) {
-                                if (g_State.map2DTool == EMap2DTool::MoveMap) {
-                                    MoveMapInWorld(g_State.map2DToolTargetIdx, placeX, placeY);
+                            auto batchList = GetSelectedMapList();
+                            if (g_State.map2DTool == EMap2DTool::MoveMap && batchList.size() > 1 &&
+                                g_State.selectedMapIndices.count(g_State.map2DToolTargetIdx)) {
+                                const auto& tm = g_State.world.maps[g_State.map2DToolTargetIdx];
+                                int placeX = snapGrid(cursorWorldPos.x - tm.sizeX * 0.5f);
+                                int placeY = snapGrid(cursorWorldPos.y - tm.sizeY * 0.5f);
+                                int dx = placeX - tm.mapX;
+                                int dy = placeY - tm.mapY;
+                                if (MoveMapsBatchInWorld(batchList, dx, dy)) {
                                     g_State.map2DTool = EMap2DTool::None;
                                     g_State.map2DToolTargetIdx = -1;
                                 }
-                                else if (g_State.map2DTool == EMap2DTool::DuplicateMap) {
-                                    std::string savePath = SaveFileDialog("Fable Level Files (*.lev)\0*.lev\0All Files\0*.*\0");
-                                    if (!savePath.empty()) {
-                                        std::string err;
-                                        if (!DuplicateMapAtPos(g_State.map2DToolTargetIdx, placeX, placeY, savePath, err)) {
-                                            g_State.lastError = err;
-                                        }
-                                        else {
-                                            g_State.lastError.clear();
-                                        }
+                            }
+                            else {
+                                const auto& tm = g_State.world.maps[g_State.map2DToolTargetIdx];
+                                int placeX = std::clamp(snapGrid(cursorWorldPos.x - tm.sizeX * 0.5f), 0, kWorldMapSize - tm.sizeX);
+                                int placeY = std::clamp(snapGrid(cursorWorldPos.y - tm.sizeY * 0.5f), 0, kWorldMapSize - tm.sizeY);
+                                int ignoreIdx = (g_State.map2DTool == EMap2DTool::MoveMap) ? g_State.map2DToolTargetIdx : -1;
+                                if (!DoesBoxOverlapExistingMap(placeX, placeY, placeX + tm.sizeX, placeY + tm.sizeY, ignoreIdx)) {
+                                    if (g_State.map2DTool == EMap2DTool::MoveMap) {
+                                        MoveMapInWorld(g_State.map2DToolTargetIdx, placeX, placeY);
+                                        g_State.map2DTool = EMap2DTool::None;
+                                        g_State.map2DToolTargetIdx = -1;
                                     }
-                                    g_State.map2DTool = EMap2DTool::None;
-                                    g_State.map2DToolTargetIdx = -1;
+                                    else if (g_State.map2DTool == EMap2DTool::DuplicateMap) {
+                                        std::string savePath = SaveFileDialog("Fable Level Files (*.lev)\0*.lev\0All Files\0*.*\0");
+                                        if (!savePath.empty()) {
+                                            std::string err;
+                                            if (!DuplicateMapAtPos(g_State.map2DToolTargetIdx, placeX, placeY, savePath, err)) {
+                                                g_State.lastError = err;
+                                            }
+                                            else {
+                                                g_State.lastError.clear();
+                                            }
+                                        }
+                                        g_State.map2DTool = EMap2DTool::None;
+                                        g_State.map2DToolTargetIdx = -1;
+                                    }
                                 }
                             }
                         }
                         else if (g_State.hoveredMapIdx >= 0) {
-                            // Rule #5: clicking a square in 2D opens Map properties on the right (NOT region!)
-                            g_State.selectedMapIdx = g_State.hoveredMapIdx;
-                            g_State.selectedRegionIdx = -1;
-                            g_State.inspectorMode = WorldEditorState::EInspectorMode::Map;
-                            if (g_State.map2DTool == EMap2DTool::ResizeMap && g_State.map2DToolTargetIdx != g_State.hoveredMapIdx) {
-                                g_State.map2DTool = EMap2DTool::None;
-                                g_State.map2DToolTargetIdx = -1;
+                            if (io.KeyCtrl) {
+                                // Toggle map in multi-selection
+                                if (g_State.selectedMapIndices.empty() && g_State.selectedMapIdx >= 0) {
+                                    g_State.selectedMapIndices.insert(g_State.selectedMapIdx);
+                                }
+                                if (g_State.selectedMapIndices.count(g_State.hoveredMapIdx)) {
+                                    g_State.selectedMapIndices.erase(g_State.hoveredMapIdx);
+                                    g_State.selectedMapIdx = g_State.selectedMapIndices.empty() ? -1 : *g_State.selectedMapIndices.begin();
+                                }
+                                else {
+                                    g_State.selectedMapIndices.insert(g_State.hoveredMapIdx);
+                                    g_State.selectedMapIdx = g_State.hoveredMapIdx;
+                                }
+                                g_State.selectedRegionIdx = -1;
+                                g_State.inspectorMode = (g_State.selectedMapIdx >= 0)
+                                    ? WorldEditorState::EInspectorMode::Map
+                                    : WorldEditorState::EInspectorMode::None;
                             }
-                            if (g_State.activeMode == EEditorMode::World && g_State.map2DTool == EMap2DTool::None &&
-                                ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                                LoadMapOrParentRegion(g_State.hoveredMapIdx, true, false, false);
+                            else if (io.KeyShift) {
+                                // Add map to multi-selection
+                                if (g_State.selectedMapIndices.empty() && g_State.selectedMapIdx >= 0) {
+                                    g_State.selectedMapIndices.insert(g_State.selectedMapIdx);
+                                }
+                                g_State.selectedMapIndices.insert(g_State.hoveredMapIdx);
+                                g_State.selectedMapIdx = g_State.hoveredMapIdx;
+                                g_State.selectedRegionIdx = -1;
+                                g_State.inspectorMode = WorldEditorState::EInspectorMode::Map;
                             }
+                            else {
+                                // Single click selects just this map
+                                g_State.selectedMapIndices.clear();
+                                g_State.selectedMapIndices.insert(g_State.hoveredMapIdx);
+                                g_State.selectedMapIdx = g_State.hoveredMapIdx;
+                                g_State.selectedRegionIdx = -1;
+                                g_State.inspectorMode = WorldEditorState::EInspectorMode::Map;
+                                if (g_State.map2DTool == EMap2DTool::ResizeMap && g_State.map2DToolTargetIdx != g_State.hoveredMapIdx) {
+                                    g_State.map2DTool = EMap2DTool::None;
+                                    g_State.map2DToolTargetIdx = -1;
+                                }
+                                if (g_State.activeMode == EEditorMode::World && g_State.map2DTool == EMap2DTool::None &&
+                                    ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                                    LoadMapOrParentRegion(g_State.hoveredMapIdx, true, false, false);
+                                }
+                            }
+                        }
+                        else if (io.KeyShift) {
+                            // Shift+Drag on empty space starts marquee multi-map selection box
+                            g_State.map2DTool = EMap2DTool::None;
+                            g_State.map2DToolTargetIdx = -1;
+                            g_State.isBoxSelectingMaps = true;
+                            g_State.boxSelectStartScreen = io.MousePos;
+                            g_State.boxSelectEndScreen = io.MousePos;
                         }
                         else if (cursorWorldPos.x >= 0.0f && cursorWorldPos.x <= kWorldMapSize &&
                                  cursorWorldPos.y >= 0.0f && cursorWorldPos.y <= kWorldMapSize) {
                             // Direct drag-and-drop on empty space in 2D creates a new map (no button needed!)
                             g_State.map2DTool = EMap2DTool::None;
                             g_State.map2DToolTargetIdx = -1;
-                            g_State.selectedMapIdx = -1;
+                            ClearMultiMapSelection();
                             g_State.selectedRegionIdx = -1;
                             g_State.inspectorMode = WorldEditorState::EInspectorMode::None;
                             g_State.isDraggingNewMap = true;
@@ -4402,7 +5150,12 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                         float dx = io.MousePos.x - g_State.rmbDownPos.x;
                         float dy = io.MousePos.y - g_State.rmbDownPos.y;
                         if (dx * dx + dy * dy < 16.0f) {
-                            g_State.selectedMapIdx = g_State.hoveredMapIdx;
+                            // Preserve multi-selection when right-clicking a map that's already in it!
+                            if (!(g_State.selectedMapIndices.size() > 1 && g_State.selectedMapIndices.count(g_State.hoveredMapIdx))) {
+                                g_State.selectedMapIndices.clear();
+                                g_State.selectedMapIndices.insert(g_State.hoveredMapIdx);
+                                g_State.selectedMapIdx = g_State.hoveredMapIdx;
+                            }
                             g_State.selectedRegionIdx = -1;
                             g_State.inspectorMode = WorldEditorState::EInspectorMode::Map;
                             g_State.contextMenuMapIdx = g_State.hoveredMapIdx;
@@ -4455,6 +5208,38 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                     }
                 }
 
+                if (g_State.isBoxSelectingMaps) {
+                    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                        g_State.boxSelectEndScreen = io.MousePos;
+                    }
+                    else {
+                        g_State.isBoxSelectingMaps = false;
+                        ImVec2 wA = screenToWorld(g_State.boxSelectStartScreen);
+                        ImVec2 wB = screenToWorld(g_State.boxSelectEndScreen);
+                        float bx0 = (std::min)(wA.x, wB.x), bx1 = (std::max)(wA.x, wB.x);
+                        float by0 = (std::min)(wA.y, wB.y), by1 = (std::max)(wA.y, wB.y);
+                        if (!io.KeyCtrl) g_State.selectedMapIndices.clear();
+                        int lastAdded = -1;
+                        for (int i = 0; i < static_cast<int>(g_State.world.maps.size()); ++i) {
+                            const auto& m = g_State.world.maps[i];
+                            if (m.mapX < bx1 && (m.mapX + m.sizeX) > bx0 &&
+                                m.mapY < by1 && (m.mapY + m.sizeY) > by0) {
+                                g_State.selectedMapIndices.insert(i);
+                                lastAdded = i;
+                            }
+                        }
+                        if (lastAdded >= 0) {
+                            g_State.selectedMapIdx = lastAdded;
+                            g_State.selectedRegionIdx = -1;
+                            g_State.inspectorMode = WorldEditorState::EInspectorMode::Map;
+                        }
+                        else if (g_State.selectedMapIndices.empty()) {
+                            g_State.selectedMapIdx = -1;
+                            g_State.inspectorMode = WorldEditorState::EInspectorMode::None;
+                        }
+                    }
+                }
+
                 if (g_State.isDraggingNewMap) {
                     if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                         ImVec2 curW = screenToWorld(io.MousePos);
@@ -4499,8 +5284,11 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
 
                 int reliefBuiltThisFrame = 0;
                 for (int i = 0; i < static_cast<int>(g_State.world.maps.size()); ++i) {
-                    // Rule #2: Hide original map square while moving it (only ghost follows cursor)
-                    if (g_State.map2DTool == EMap2DTool::MoveMap && i == g_State.map2DToolTargetIdx) continue;
+                    // Rule #2: Hide original map square(s) while moving (only ghost follows cursor)
+                    if (g_State.map2DTool == EMap2DTool::MoveMap) {
+                        if (g_State.selectedMapIndices.size() > 1 && g_State.selectedMapIndices.count(i)) continue;
+                        if (i == g_State.map2DToolTargetIdx) continue;
+                    }
                     // Also hide original square while actively dragging its resize edge
                     if (g_State.resizingEdgeMapIdx == i) continue;
                     const auto& m = g_State.world.maps[i];
@@ -4511,7 +5299,7 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                         pBR.y < canvasPos.y || pTL.y > canvasPos.y + canvasSize.y)
                         continue;
 
-                    bool isSelectedMap = (i == g_State.selectedMapIdx);
+                    bool isSelectedMap = IsMapInSelection(i);
                     bool isHoveredMap = (i == g_State.hoveredMapIdx);
                     bool isLoadedMap = (g_State.loadedEditMapSet.count(i) > 0);
                     bool isContains = (selContainsSet.count(i) > 0);
@@ -4646,31 +5434,107 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                     dl->AddText(ImVec2(pTL.x + 6.0f, pTL.y + 6.0f), lineC, rBuf);
                 }
 
-                // Ghost placement square for Move / Duplicate Map tools
+                // Ghost placement square(s) for Move (single or batch) / Duplicate Map tools
                 if ((g_State.map2DTool == EMap2DTool::MoveMap || g_State.map2DTool == EMap2DTool::DuplicateMap) &&
                     g_State.map2DToolTargetIdx >= 0 &&
                     g_State.map2DToolTargetIdx < static_cast<int>(g_State.world.maps.size()) && isHovered) {
-                    const auto& tm = g_State.world.maps[g_State.map2DToolTargetIdx];
-                    int gx = std::clamp(snapGrid(cursorWorldPos.x - tm.sizeX * 0.5f), 0, kWorldMapSize - tm.sizeX);
-                    int gy = std::clamp(snapGrid(cursorWorldPos.y - tm.sizeY * 0.5f), 0, kWorldMapSize - tm.sizeY);
-                    int ignoreIdx = (g_State.map2DTool == EMap2DTool::MoveMap) ? g_State.map2DToolTargetIdx : -1;
-                    bool overlaps = DoesBoxOverlapExistingMap(gx, gy, gx + tm.sizeX, gy + tm.sizeY, ignoreIdx);
+                    auto batchList = GetSelectedMapList();
+                    if (g_State.map2DTool == EMap2DTool::MoveMap && batchList.size() > 1 &&
+                        g_State.selectedMapIndices.count(g_State.map2DToolTargetIdx)) {
+                        const auto& tm = g_State.world.maps[g_State.map2DToolTargetIdx];
+                        int gx = snapGrid(cursorWorldPos.x - tm.sizeX * 0.5f);
+                        int gy = snapGrid(cursorWorldPos.y - tm.sizeY * 0.5f);
+                        int dx = gx - tm.mapX;
+                        int dy = gy - tm.mapY;
+                        std::unordered_set<int> ignoreSet(batchList.begin(), batchList.end());
+                        std::vector<std::array<int, 4>> dstBoxes;
+                        dstBoxes.reserve(batchList.size());
+                        for (int bi : batchList) {
+                            const auto& bm = g_State.world.maps[bi];
+                            dstBoxes.push_back({ bm.mapX + dx, bm.mapY + dy, bm.mapX + dx + bm.sizeX, bm.mapY + dy + bm.sizeY });
+                        }
+                        bool invalid = DoesBatchOverlapOthers(dstBoxes, ignoreSet);
+                        ImU32 fillC = invalid ? IM_COL32(235, 65, 65, 95) : IM_COL32(85, 220, 125, 85);
+                        ImU32 lineC = invalid ? IM_COL32(255, 95, 95, 255) : IM_COL32(245, 210, 95, 255);
+                        ImVec2 labelPos = { FLT_MAX, FLT_MAX };
+                        for (size_t k = 0; k < batchList.size(); ++k) {
+                            const auto& b = dstBoxes[k];
+                            ImVec2 gTL = worldToScreen(static_cast<float>(b[0]), static_cast<float>(b[3]));
+                            ImVec2 gBR = worldToScreen(static_cast<float>(b[2]), static_cast<float>(b[1]));
+                            dl->AddRectFilled(gTL, gBR, fillC);
+                            dl->AddRect(gTL, gBR, lineC, 0.0f, 0, 2.2f);
+                            if (gTL.y < labelPos.y || (std::fabs(gTL.y - labelPos.y) < 1.0f && gTL.x < labelPos.x)) labelPos = gTL;
+                        }
+                        char ghostBuf[160];
+                        if (invalid) snprintf(ghostBuf, sizeof(ghostBuf), "Move %zu maps: OVERLAPS / OUT OF BOUNDS (Esc/RMB cancel)", batchList.size());
+                        else snprintf(ghostBuf, sizeof(ghostBuf), "Move %zu maps (dX:%+d, dY:%+d) [Left-Click place | Esc cancel]", batchList.size(), dx, dy);
+                        dl->AddText(ImVec2(labelPos.x + 6.0f, labelPos.y - 18.0f), lineC, ghostBuf);
+                    }
+                    else {
+                        const auto& tm = g_State.world.maps[g_State.map2DToolTargetIdx];
+                        int gx = std::clamp(snapGrid(cursorWorldPos.x - tm.sizeX * 0.5f), 0, kWorldMapSize - tm.sizeX);
+                        int gy = std::clamp(snapGrid(cursorWorldPos.y - tm.sizeY * 0.5f), 0, kWorldMapSize - tm.sizeY);
+                        int ignoreIdx = (g_State.map2DTool == EMap2DTool::MoveMap) ? g_State.map2DToolTargetIdx : -1;
+                        bool overlaps = DoesBoxOverlapExistingMap(gx, gy, gx + tm.sizeX, gy + tm.sizeY, ignoreIdx);
 
-                    ImVec2 gTL = worldToScreen(static_cast<float>(gx), static_cast<float>(gy + tm.sizeY));
-                    ImVec2 gBR = worldToScreen(static_cast<float>(gx + tm.sizeX), static_cast<float>(gy));
-                    ImU32 fillC = overlaps ? IM_COL32(235, 65, 65, 95) : IM_COL32(85, 220, 125, 85);
-                    ImU32 lineC = overlaps ? IM_COL32(255, 95, 95, 255) : IM_COL32(245, 210, 95, 255);
-                    dl->AddRectFilled(gTL, gBR, fillC);
-                    dl->AddRect(gTL, gBR, lineC, 0.0f, 0, 2.5f);
+                        ImVec2 gTL = worldToScreen(static_cast<float>(gx), static_cast<float>(gy + tm.sizeY));
+                        ImVec2 gBR = worldToScreen(static_cast<float>(gx + tm.sizeX), static_cast<float>(gy));
+                        ImU32 fillC = overlaps ? IM_COL32(235, 65, 65, 95) : IM_COL32(85, 220, 125, 85);
+                        ImU32 lineC = overlaps ? IM_COL32(255, 95, 95, 255) : IM_COL32(245, 210, 95, 255);
+                        dl->AddRectFilled(gTL, gBR, fillC);
+                        dl->AddRect(gTL, gBR, lineC, 0.0f, 0, 2.5f);
 
-                    char ghostBuf[160];
-                    const char* verb = (g_State.map2DTool == EMap2DTool::MoveMap) ? "Move" : "Duplicate";
-                    if (overlaps) snprintf(ghostBuf, sizeof(ghostBuf), "%s %s: OVERLAPS (Right-click/Esc cancel)", verb, tm.shortName.c_str());
-                    else snprintf(ghostBuf, sizeof(ghostBuf), "%s %s -> (%d, %d) [Left-Click place | Esc cancel]", verb, tm.shortName.c_str(), gx, gy);
-                    dl->AddText(ImVec2(gTL.x + 6.0f, gTL.y + 6.0f), lineC, ghostBuf);
+                        char ghostBuf[160];
+                        const char* verb = (g_State.map2DTool == EMap2DTool::MoveMap) ? "Move" : "Duplicate";
+                        if (overlaps) snprintf(ghostBuf, sizeof(ghostBuf), "%s %s: OVERLAPS (Right-click/Esc cancel)", verb, tm.shortName.c_str());
+                        else snprintf(ghostBuf, sizeof(ghostBuf), "%s %s -> (%d, %d) [Left-Click place | Esc cancel]", verb, tm.shortName.c_str(), gx, gy);
+                        dl->AddText(ImVec2(gTL.x + 6.0f, gTL.y + 6.0f), lineC, ghostBuf);
+                    }
+                }
+
+                // Shift+Drag marquee multi-map selection box
+                if (g_State.isBoxSelectingMaps) {
+                    ImVec2 p0((std::min)(g_State.boxSelectStartScreen.x, g_State.boxSelectEndScreen.x),
+                              (std::min)(g_State.boxSelectStartScreen.y, g_State.boxSelectEndScreen.y));
+                    ImVec2 p1((std::max)(g_State.boxSelectStartScreen.x, g_State.boxSelectEndScreen.x),
+                              (std::max)(g_State.boxSelectStartScreen.y, g_State.boxSelectEndScreen.y));
+                    dl->AddRectFilled(p0, p1, IM_COL32(242, 198, 78, 42));
+                    dl->AddRect(p0, p1, IM_COL32(255, 220, 95, 235), 0.0f, 0, 1.8f);
                 }
 
                 // Direct Drag-to-Create new map preview rectangle
+                if (g_State.isBoxSelectingMaps) {
+                    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                        g_State.boxSelectEndScreen = io.MousePos;
+                    }
+                    else {
+                        g_State.isBoxSelectingMaps = false;
+                        ImVec2 wA = screenToWorld(g_State.boxSelectStartScreen);
+                        ImVec2 wB = screenToWorld(g_State.boxSelectEndScreen);
+                        float bx0 = (std::min)(wA.x, wB.x), bx1 = (std::max)(wA.x, wB.x);
+                        float by0 = (std::min)(wA.y, wB.y), by1 = (std::max)(wA.y, wB.y);
+                        if (!io.KeyCtrl) g_State.selectedMapIndices.clear();
+                        int lastAdded = -1;
+                        for (int i = 0; i < static_cast<int>(g_State.world.maps.size()); ++i) {
+                            const auto& m = g_State.world.maps[i];
+                            if (m.mapX < bx1 && (m.mapX + m.sizeX) > bx0 &&
+                                m.mapY < by1 && (m.mapY + m.sizeY) > by0) {
+                                g_State.selectedMapIndices.insert(i);
+                                lastAdded = i;
+                            }
+                        }
+                        if (lastAdded >= 0) {
+                            g_State.selectedMapIdx = lastAdded;
+                            g_State.selectedRegionIdx = -1;
+                            g_State.inspectorMode = WorldEditorState::EInspectorMode::Map;
+                        }
+                        else if (g_State.selectedMapIndices.empty()) {
+                            g_State.selectedMapIdx = -1;
+                            g_State.inspectorMode = WorldEditorState::EInspectorMode::None;
+                        }
+                    }
+                }
+
                 if (g_State.isDraggingNewMap) {
                     int x0 = (std::min)(g_State.dragStartX, g_State.dragEndX);
                     int y0 = (std::min)(g_State.dragStartY, g_State.dragEndY);
@@ -4698,6 +5562,45 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                     }
                 }
 
+                // 2D Measure Distance Tool (#7)
+                if (g_State.measureToolActive) {
+                    if (isHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        if (!g_State.measureHasA || g_State.measureHasB) {
+                            g_State.measure2DA = cursorWorldPos;
+                            g_State.measureHasA = true;
+                            g_State.measureHasB = false;
+                        }
+                        else {
+                            g_State.measure2DB = cursorWorldPos;
+                            g_State.measureHasB = true;
+                        }
+                    }
+                    const char* mBanner = "Measure Distance Tool (M) — Click A & B | Esc Exit";
+                    ImVec2 bts = ImGui::CalcTextSize(mBanner);
+                    ImVec2 bmMin(canvasPos.x + (canvasSize.x - bts.x) * 0.5f - 10.0f, canvasPos.y + 10.0f);
+                    dl->AddRectFilled(bmMin, ImVec2(bmMin.x + bts.x + 20.0f, bmMin.y + bts.y + 8.0f), IM_COL32(18, 28, 38, 225), 6.0f);
+                    dl->AddRect(bmMin, ImVec2(bmMin.x + bts.x + 20.0f, bmMin.y + bts.y + 8.0f), IM_COL32(95, 225, 255, 210), 6.0f, 0, 1.5f);
+                    dl->AddText(ImVec2(bmMin.x + 10.0f, bmMin.y + 4.0f), IM_COL32(235, 248, 255, 255), mBanner);
+
+                    if (g_State.measureHasA) {
+                        ImVec2 pEnd = g_State.measureHasB ? g_State.measure2DB : cursorWorldPos;
+                        ImVec2 sA = worldToScreen(g_State.measure2DA.x, g_State.measure2DA.y);
+                        ImVec2 sB = worldToScreen(pEnd.x, pEnd.y);
+                        dl->AddLine(sA, sB, IM_COL32(255, 220, 85, 245), 2.2f);
+                        dl->AddCircleFilled(sA, 4.5f, IM_COL32(95, 235, 255, 255));
+                        dl->AddCircleFilled(sB, 4.5f, IM_COL32(255, 210, 75, 255));
+                        float dx = pEnd.x - g_State.measure2DA.x;
+                        float dy = pEnd.y - g_State.measure2DA.y;
+                        float d2 = std::sqrt(dx * dx + dy * dy);
+                        char dbuf[96];
+                        snprintf(dbuf, sizeof(dbuf), "Dist: %.1f m  (dX: %+.1f, dY: %+.1f)", d2, dx, dy);
+                        ImVec2 mid((sA.x + sB.x) * 0.5f, (sA.y + sB.y) * 0.5f - 18.0f);
+                        ImVec2 dts = ImGui::CalcTextSize(dbuf);
+                        dl->AddRectFilled(ImVec2(mid.x - dts.x * 0.5f - 6, mid.y - 3), ImVec2(mid.x + dts.x * 0.5f + 6, mid.y + dts.y + 3), IM_COL32(14, 16, 22, 230), 4.0f);
+                        dl->AddText(ImVec2(mid.x - dts.x * 0.5f, mid.y), IM_COL32(255, 232, 130, 255), dbuf);
+                    }
+                }
+
                 // Active 2D Region Pick Mode banner (#12)
                 if ((g_State.map2DTool == EMap2DTool::PickRegionContains || g_State.map2DTool == EMap2DTool::PickRegionSees) &&
                     g_State.selectedRegionIdx >= 0 &&
@@ -4716,8 +5619,10 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                     dl->AddText(ImVec2(bMin.x + 12.0f, bMin.y + 5.0f), IM_COL32(250, 245, 230, 255), banner);
                 }
 
-                // Bottom-Right status pill: World name when idle, or hovered Map (Region)
-                drawBottomRightStatus(dl, canvasPos, canvasSize, g_State.hoveredMapIdx);
+                // Bottom-Right status pill: World name when idle, or hovered Map (Region) — World mode only
+                if (g_State.activeMode == EEditorMode::World) {
+                    drawBottomRightStatus(dl, canvasPos, canvasSize, g_State.hoveredMapIdx);
+                }
             }
             dl->PopClipRect();
 
@@ -4727,8 +5632,36 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 g_State.open2DMapContextMenu = false;
             }
             if (ImGui::BeginPopup("##WE_2DMapContext")) {
+                auto batchList = GetSelectedMapList();
                 int cIdx = g_State.contextMenuMapIdx;
-                if (cIdx >= 0 && cIdx < static_cast<int>(g_State.world.maps.size())) {
+                if (batchList.size() > 1 && g_State.selectedMapIndices.count(cIdx)) {
+                    ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "%zu Maps Selected", batchList.size());
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Move Selected")) {
+                        g_State.map2DTool = EMap2DTool::MoveMap;
+                        g_State.map2DToolTargetIdx = cIdx;
+                    }
+                    auto runBatchRot = [&](int op, const char* msg) {
+                        std::string err;
+                        if (RotateMapsBatchInWorld(batchList, op, err)) {
+                            g_State.batchTransformStatus = msg;
+                            g_State.lastError.clear();
+                        }
+                        else {
+                            g_State.batchTransformStatus = "Error: " + err;
+                            g_State.lastError = err;
+                        }
+                    };
+                    if (ImGui::MenuItem("Rotate Selected 90° CW")) runBatchRot(0, "Rotated batch 90° CW.");
+                    if (ImGui::MenuItem("Rotate Selected 90° CCW")) runBatchRot(1, "Rotated batch 90° CCW.");
+                    if (ImGui::MenuItem("Rotate Selected 180°")) runBatchRot(2, "Rotated batch 180°.");
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Clear Selection")) {
+                        ClearMultiMapSelection();
+                        g_State.inspectorMode = WorldEditorState::EInspectorMode::None;
+                    }
+                }
+                else if (cIdx >= 0 && cIdx < static_cast<int>(g_State.world.maps.size())) {
                     const auto& cm = g_State.world.maps[cIdx];
                     bool cLocked = g_State.loadedEditMapSet.count(cIdx) > 0;
                     bool cDirty = cLocked && g_State.renderer3D.IsMapDirty(cm.mapX, cm.mapY);
@@ -4775,7 +5708,9 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
             // --- 3D LANDSCAPE VIEWPORT (DX11 offscreen RT) ---
             float dt = ImGui::GetIO().DeltaTime;
             if (g_State.suppressViewportPickFrames > 0) --g_State.suppressViewportPickFrames;
-            if (g_State.animateTime) {
+            // Freeze editor time-of-day cycling while a cutscene is active so SetTime / FastForwardTimeTo has full control
+            const bool cutsceneActiveNow = (g_State.activeMode == EEditorMode::Cutscene && g_State.cutscenePlayer.IsActive());
+            if (g_State.animateTime && !cutsceneActiveNow) {
                 g_State.timeOfDay = std::fmod(g_State.timeOfDay + dt * g_State.timeOfDaySpeed, 24.0f);
             }
             if (g_State.activeMode == EEditorMode::Thing) {
@@ -4862,14 +5797,50 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 }
             }
 
+            // Active Flora Builder preview renderer vs main world renderer (#10)
+            bool inFloraPreview = (g_State.activeMode == EEditorMode::EngineTheme && g_State.floraBuilder.active);
+            LandscapeRenderer& activeRenderer = inFloraPreview ? g_State.floraPreviewRenderer : g_State.renderer3D;
+            if (inFloraPreview) {
+                auto& pr = g_State.floraPreviewRenderer;
+                auto& mr = g_State.renderer3D;
+                pr.showShadows = mr.showShadows;
+                pr.showBloom = mr.showBloom;
+                pr.showWeather = mr.showWeather;
+                pr.showFog = mr.showFog;
+                pr.showSunFlare = mr.showSunFlare;
+                pr.terrainBgFadeStart = mr.terrainBgFadeStart;
+                pr.showFlora = true;
+                pr.showWater = true;
+                pr.showStbBackdrop = false;
+                pr.msaaSamples = mr.msaaSamples;
+                pr.shadowResolution = mr.shadowResolution;
+                pr.shadowDistanceMult = mr.shadowDistanceMult;
+                pr.floraDistanceScale = mr.floraDistanceScale;
+                pr.moveSpeed = mr.moveSpeed;
+                pr.camFovDeg = mr.camFovDeg;
+                pr.navMode = mr.navMode;
+                pr.flatMovement = mr.flatMovement;
+                pr.invertMouseY = mr.invertMouseY;
+                pr.rmbWheelSpeed = mr.rmbWheelSpeed;
+                pr.mouseSensitivity = mr.mouseSensitivity;
+            }
+
+            // Step Cutscene Player (15 FPS logical clock + smooth camera/actor interpolation) BEFORE rendering
+            bool cutsceneDrivingCam = false;
+            if (g_State.activeMode == EEditorMode::Cutscene && g_State.cutscenePlayer.IsActive()) {
+                if (canvasSize.y > 1.0f) g_State.cutscenePlayer.viewportAspect = canvasSize.x / canvasSize.y;
+                g_State.cutscenePlayer.Update(dt, g_State.renderer3D, g_State.assets, g_State.envSys, g_State.timeOfDay, g_State.envThemeIdx);
+                cutsceneDrivingCam = g_State.cutscenePlayer.cameraOverride && g_State.cutscenePlayer.IsPlaying();
+            }
+
             // Update camera BEFORE rendering this frame so camera movement has zero 1-frame lag even at 30 FPS (#14)
-            if (!g_State.thingEditor.camPreviewActive) {
+            if (!g_State.thingEditor.camPreviewActive && !cutsceneDrivingCam) {
                 ImVec2 mp = ImGui::GetIO().MousePos;
                 bool mouseInsideCanvas = (mp.x >= canvasPos.x && mp.x <= canvasPos.x + canvasSize.x &&
                                           mp.y >= canvasPos.y && mp.y <= canvasPos.y + canvasSize.y);
                 bool canCamInput = (g_State.was3DViewportHovered || (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && mouseInsideCanvas))
                                    && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
-                g_State.renderer3D.UpdateCameraFromInput(canCamInput, dt, canvasPos.x, canvasPos.y, canvasSize.x, canvasSize.y);
+                activeRenderer.UpdateCameraFromInput(canCamInput, dt, canvasPos.x, canvasPos.y, canvasSize.x, canvasSize.y);
             }
 
             // Gradual smooth crossfade between environment themes (or instant live preview in Lighting Mode)
@@ -4882,23 +5853,48 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 g_State.envFadeTimer = 0.0f;
             }
             else {
-                UpdateAutoEnvironmentTheme();
+                const bool cutsceneThemeLocked = (g_State.activeMode == EEditorMode::Cutscene &&
+                                                  g_State.cutscenePlayer.IsActive() &&
+                                                  g_State.cutscenePlayer.themeOverrideActive);
+                if (!cutsceneThemeLocked) {
+                    UpdateAutoEnvironmentTheme();
+                }
                 EvaluatedEnvironment targetEnv = g_State.envSys.Evaluate(g_State.envThemeIdx, g_State.timeOfDay);
+                float cutsceneTransDur = 0.0f;
+                bool hasCutsceneTrans = g_State.cutscenePlayer.ConsumePendingThemeTransition(cutsceneTransDur);
+
                 if (!g_State.hasBlendedEnv) {
                     g_State.blendedEnv = targetEnv;
+                    g_State.envFadeStart = targetEnv;
                     g_State.hasBlendedEnv = true;
                     g_State.lastEnvTargetIdx = g_State.envThemeIdx;
                     g_State.envFadeTimer = 0.0f;
+                    g_State.envFadeDuration = 0.0f;
                 }
                 else {
-                    if (g_State.lastEnvTargetIdx != g_State.envThemeIdx) {
+                    if (hasCutsceneTrans) {
                         g_State.lastEnvTargetIdx = g_State.envThemeIdx;
-                        g_State.envFadeTimer = 1.6f; // ~1.6 second smooth gradual fade
+                        if (cutsceneTransDur <= 0.001f) {
+                            g_State.envFadeTimer = 0.0f;
+                            g_State.envFadeDuration = 0.0f;
+                            g_State.blendedEnv = targetEnv;
+                        }
+                        else {
+                            g_State.envFadeStart = g_State.blendedEnv;
+                            g_State.envFadeDuration = cutsceneTransDur;
+                            g_State.envFadeTimer = cutsceneTransDur;
+                        }
                     }
-                    if (g_State.envFadeTimer > 0.0f) {
-                        float alpha = 1.0f - std::exp(-dt * 2.8f);
-                        g_State.blendedEnv = LerpEnvironment(g_State.blendedEnv, targetEnv, std::clamp(alpha, 0.0f, 1.0f));
+                    else if (g_State.lastEnvTargetIdx != g_State.envThemeIdx) {
+                        g_State.lastEnvTargetIdx = g_State.envThemeIdx;
+                        g_State.envFadeStart = g_State.blendedEnv;
+                        g_State.envFadeDuration = 1.6f;
+                        g_State.envFadeTimer = 1.6f;
+                    }
+                    if (g_State.envFadeTimer > 0.0f && g_State.envFadeDuration > 0.001f) {
                         g_State.envFadeTimer = (std::max)(0.0f, g_State.envFadeTimer - dt);
+                        float t = std::clamp(1.0f - (g_State.envFadeTimer / g_State.envFadeDuration), 0.0f, 1.0f);
+                        g_State.blendedEnv = LerpEnvironment(g_State.envFadeStart, targetEnv, t);
                         if (g_State.envFadeTimer <= 0.0f) g_State.blendedEnv = targetEnv;
                     }
                     else {
@@ -4906,6 +5902,7 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                     }
                 }
             }
+            g_State.blendedEnv.spotlightShadowMode = g_State.regionSpotlightShadowMode;
 
             // Populate depth-tested DX11 uncompiled map planes ONLY when in World Mode (#16)
             g_State.renderer3D.uncompiledMapQuads.clear();
@@ -4930,17 +5927,115 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
 
             int vpW = static_cast<int>(canvasSize.x);
             int vpH = static_cast<int>(canvasSize.y);
-            int activeSel = (g_State.activeMode == EEditorMode::Thing) ? g_State.gizmo.selectedThingIdx : -1;
-            g_State.renderer3D.Render(vpW, vpH, dt, g_State.blendedEnv, &g_State.skyRenderer, g_State.showSkybox, activeSel);
+            int activeSel = (!inFloraPreview && g_State.activeMode == EEditorMode::Thing) ? g_State.gizmo.selectedThingIdx : -1;
+            EvaluatedEnvironment lightningEnv;
+            const EvaluatedEnvironment* pLightningEnv = nullptr;
+            int lightIdx = g_State.envSys.FindLightningThemeIndex();
+            if (lightIdx >= 0) {
+                lightningEnv = g_State.envSys.Evaluate(lightIdx, g_State.timeOfDay);
+                pLightningEnv = &lightningEnv;
+            }
+            // Auto-hide markers while a cutscene is active/playing without altering the user's View preference (#3)
+            const bool savedShowMarkers = activeRenderer.showMarkers;
+            if (g_State.activeMode == EEditorMode::Cutscene && g_State.cutscenePlayer.IsActive()) {
+                activeRenderer.showMarkers = false;
+            }
+            activeRenderer.Render(vpW, vpH, dt, g_State.blendedEnv, &g_State.skyRenderer, g_State.showSkybox, activeSel, pLightningEnv);
+            activeRenderer.showMarkers = savedShowMarkers;
 
-            if (g_State.renderer3D.GetSRV()) {
-                ImGui::Image((ImTextureID)g_State.renderer3D.GetSRV(), canvasSize);
+            if (activeRenderer.GetSRV()) {
+                ImGui::Image((ImTextureID)activeRenderer.GetSRV(), canvasSize);
                 bool isHovered = ImGui::IsItemHovered();
                 g_State.was3DViewportHovered = isHovered;
                 ImDrawList* dl = ImGui::GetWindowDrawList();
                 dl->PushClipRect(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y), true);
 
-                if (g_State.activeMode == EEditorMode::Height) {
+                g_State.heightEditor.showOnScreenTooltips = g_State.showOnScreenTooltips;
+                g_State.themeEditor.showOnScreenTooltips = g_State.showOnScreenTooltips;
+                g_State.surveyEditor.showOnScreenTooltips = g_State.showOnScreenTooltips;
+
+                if (g_State.measureToolActive) {
+                    // 3D Measure Distance Tool (#7)
+                    activeRenderer.suppressRightDragLook = false;
+                    ImGuiIO& mio = ImGui::GetIO();
+                    DirectX::XMFLOAT3 rayO, rayD, hitP = {};
+                    bool hasHit = false;
+                    if (isHovered && activeRenderer.BuildPickRay(mio.MousePos.x - canvasPos.x, mio.MousePos.y - canvasPos.y, canvasSize.x, canvasSize.y, rayO, rayD)) {
+                        float hitT = 0.0f;
+                        if (activeRenderer.RayIntersectTerrain(rayO, rayD, hitT) && hitT > 0.01f) {
+                            hitP = { rayO.x + rayD.x * hitT, rayO.y + rayD.y * hitT, rayO.z + rayD.z * hitT };
+                            hasHit = true;
+                        }
+                        else if (std::fabs(rayD.y) > 1e-4f) {
+                            float t = (0.0f - rayO.y) / rayD.y;
+                            if (t > 0.0f && t < 4000.0f) {
+                                hitP = { rayO.x + rayD.x * t, 0.0f, rayO.z + rayD.z * t };
+                                hasHit = true;
+                            }
+                        }
+                    }
+                    if (isHovered && hasHit && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        if (!g_State.measureHasA || g_State.measureHasB) {
+                            g_State.measureA = hitP;
+                            g_State.measureHasA = true;
+                            g_State.measureHasB = false;
+                        }
+                        else {
+                            g_State.measureB = hitP;
+                            g_State.measureHasB = true;
+                        }
+                    }
+                    if (isHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && !ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
+                        g_State.measureHasA = false;
+                        g_State.measureHasB = false;
+                    }
+
+                    auto proj3D = [&](const DirectX::XMFLOAT3& wp, ImVec2& outScr) -> bool {
+                        DirectX::XMMATRIX vpM = DirectX::XMMatrixMultiply(activeRenderer.GetLastView(), activeRenderer.GetLastProj());
+                        DirectX::XMVECTOR p = DirectX::XMVector4Transform(DirectX::XMVectorSet(wp.x, wp.y, wp.z, 1.0f), vpM);
+                        float w = DirectX::XMVectorGetW(p);
+                        if (w <= 0.01f) return false;
+                        float nx = DirectX::XMVectorGetX(p) / w;
+                        float ny = DirectX::XMVectorGetY(p) / w;
+                        outScr.x = canvasPos.x + (nx * 0.5f + 0.5f) * canvasSize.x;
+                        outScr.y = canvasPos.y + (-ny * 0.5f + 0.5f) * canvasSize.y;
+                        return true;
+                    };
+
+                    const char* mBanner = "Measure Distance Tool (M) — Left-Click A & B | Right-Click Clear | Esc Exit";
+                    ImVec2 bts = ImGui::CalcTextSize(mBanner);
+                    ImVec2 bmMin(canvasPos.x + (canvasSize.x - bts.x) * 0.5f - 10.0f, canvasPos.y + 10.0f);
+                    dl->AddRectFilled(bmMin, ImVec2(bmMin.x + bts.x + 20.0f, bmMin.y + bts.y + 8.0f), IM_COL32(18, 28, 38, 225), 6.0f);
+                    dl->AddRect(bmMin, ImVec2(bmMin.x + bts.x + 20.0f, bmMin.y + bts.y + 8.0f), IM_COL32(95, 225, 255, 210), 6.0f, 0, 1.5f);
+                    dl->AddText(ImVec2(bmMin.x + 10.0f, bmMin.y + 4.0f), IM_COL32(235, 248, 255, 255), mBanner);
+
+                    DirectX::XMFLOAT3 pEnd = g_State.measureHasB ? g_State.measureB : hitP;
+                    bool showSeg = g_State.measureHasA && (g_State.measureHasB || hasHit);
+                    ImVec2 sA, sB;
+                    if (g_State.measureHasA && proj3D(g_State.measureA, sA)) {
+                        dl->AddCircleFilled(sA, 5.0f, IM_COL32(95, 235, 255, 255));
+                    }
+                    if (showSeg && proj3D(g_State.measureA, sA) && proj3D(pEnd, sB)) {
+                        dl->AddLine(sA, sB, IM_COL32(255, 220, 85, 245), 2.5f);
+                        dl->AddCircleFilled(sB, 5.0f, IM_COL32(255, 210, 75, 255));
+                        float dx = pEnd.x - g_State.measureA.x;
+                        float dy = pEnd.y - g_State.measureA.y;
+                        float dz = pEnd.z - g_State.measureA.z;
+                        float d3 = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        float dH = std::sqrt(dx * dx + dz * dz);
+                        char dbuf[128];
+                        snprintf(dbuf, sizeof(dbuf), "Dist: %.2f m  |  Horiz: %.2f m  |  dY: %+.2f m", d3, dH, dy);
+                        ImVec2 mid((sA.x + sB.x) * 0.5f, (sA.y + sB.y) * 0.5f - 20.0f);
+                        ImVec2 dts = ImGui::CalcTextSize(dbuf);
+                        dl->AddRectFilled(ImVec2(mid.x - dts.x * 0.5f - 7, mid.y - 3), ImVec2(mid.x + dts.x * 0.5f + 7, mid.y + dts.y + 4), IM_COL32(14, 16, 22, 230), 4.0f);
+                        dl->AddRect(ImVec2(mid.x - dts.x * 0.5f - 7, mid.y - 3), ImVec2(mid.x + dts.x * 0.5f + 7, mid.y + dts.y + 4), IM_COL32(245, 205, 80, 200), 4.0f, 0, 1.0f);
+                        dl->AddText(ImVec2(mid.x - dts.x * 0.5f, mid.y), IM_COL32(255, 232, 130, 255), dbuf);
+                    }
+                }
+                else if (inFloraPreview) {
+                    activeRenderer.suppressRightDragLook = false;
+                }
+                else if (g_State.activeMode == EEditorMode::Height) {
                     g_State.renderer3D.suppressRightDragLook = false;
                     g_State.heightEditor.UpdateAndDraw(dl, canvasPos, canvasSize, isHovered, g_State.renderer3D);
                 }
@@ -5109,36 +6204,38 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                     }
                 }
 
-                float fps = ImGui::GetIO().Framerate;
-                float ms = (fps > 0.001f) ? (1000.0f / fps) : 0.0f;
-                int aa = g_State.renderer3D.GetActiveMsaaSamples();
-                const char* vsyncTxt = (g_VSyncInterval == 0) ? "" :
-                    (g_VSyncInterval == 1 ? " [1x VSync]" : (g_VSyncInterval == 2 ? " [2x VSync]" : (g_VSyncInterval == 3 ? " [3x VSync]" : " [4x VSync]")));
-                char hudBuf[256];
-                if (g_State.renderer3D.HasStbWorld() && g_State.renderer3D.showStbBackdrop) {
-                    if (aa > 1) {
-                        snprintf(hudBuf, sizeof(hudBuf), "FPS: %.1f (%.2f ms)%s  |  %dx MSAA  |  STB: %u patches  |  Locked: %zu",
-                            fps, ms, vsyncTxt, aa, g_State.renderer3D.GetStbWorld().GetDrawnPatchCount(), g_State.loadedEditMapIndices.size());
+                if (g_State.showFpsCounter) {
+                    float fps = ImGui::GetIO().Framerate;
+                    float ms = (fps > 0.001f) ? (1000.0f / fps) : 0.0f;
+                    int aa = g_State.renderer3D.GetActiveMsaaSamples();
+                    const char* vsyncTxt = (g_VSyncInterval == 0) ? "" :
+                        (g_VSyncInterval == 1 ? " [1x VSync]" : (g_VSyncInterval == 2 ? " [2x VSync]" : (g_VSyncInterval == 3 ? " [3x VSync]" : " [4x VSync]")));
+                    char hudBuf[256];
+                    if (g_State.renderer3D.HasStbWorld() && g_State.renderer3D.showStbBackdrop) {
+                        if (aa > 1) {
+                            snprintf(hudBuf, sizeof(hudBuf), "FPS: %.1f (%.2f ms)%s  |  %dx MSAA  |  STB: %u patches  |  Locked: %zu",
+                                fps, ms, vsyncTxt, aa, g_State.renderer3D.GetStbWorld().GetDrawnPatchCount(), g_State.loadedEditMapIndices.size());
+                        }
+                        else {
+                            snprintf(hudBuf, sizeof(hudBuf), "FPS: %.1f (%.2f ms)%s  |  STB: %u patches  |  Locked: %zu",
+                                fps, ms, vsyncTxt, g_State.renderer3D.GetStbWorld().GetDrawnPatchCount(), g_State.loadedEditMapIndices.size());
+                        }
+                    }
+                    else if (aa > 1) {
+                        snprintf(hudBuf, sizeof(hudBuf), "FPS: %.1f (%.2f ms)%s  |  %dx MSAA",
+                            fps, ms, vsyncTxt, aa);
                     }
                     else {
-                        snprintf(hudBuf, sizeof(hudBuf), "FPS: %.1f (%.2f ms)%s  |  STB: %u patches  |  Locked: %zu",
-                            fps, ms, vsyncTxt, g_State.renderer3D.GetStbWorld().GetDrawnPatchCount(), g_State.loadedEditMapIndices.size());
+                        snprintf(hudBuf, sizeof(hudBuf), "FPS: %.1f (%.2f ms)%s",
+                            fps, ms, vsyncTxt);
                     }
+                    ImVec2 ts = ImGui::CalcTextSize(hudBuf);
+                    ImVec2 boxMin(canvasPos.x + 10.0f, canvasPos.y + 10.0f);
+                    ImVec2 boxMax(boxMin.x + ts.x + 14.0f, boxMin.y + ts.y + 8.0f);
+                    dl->AddRectFilled(boxMin, boxMax, IM_COL32(18, 20, 26, 195), 5.0f);
+                    dl->AddRect(boxMin, boxMax, IM_COL32(215, 175, 75, 140), 5.0f, 0, 1.0f);
+                    dl->AddText(ImVec2(boxMin.x + 7.0f, boxMin.y + 4.0f), IM_COL32(242, 205, 110, 255), hudBuf);
                 }
-                else if (aa > 1) {
-                    snprintf(hudBuf, sizeof(hudBuf), "FPS: %.1f (%.2f ms)%s  |  %dx MSAA",
-                        fps, ms, vsyncTxt, aa);
-                }
-                else {
-                    snprintf(hudBuf, sizeof(hudBuf), "FPS: %.1f (%.2f ms)%s",
-                        fps, ms, vsyncTxt);
-                }
-                ImVec2 ts = ImGui::CalcTextSize(hudBuf);
-                ImVec2 boxMin(canvasPos.x + 10.0f, canvasPos.y + 10.0f);
-                ImVec2 boxMax(boxMin.x + ts.x + 14.0f, boxMin.y + ts.y + 8.0f);
-                dl->AddRectFilled(boxMin, boxMax, IM_COL32(18, 20, 26, 195), 5.0f);
-                dl->AddRect(boxMin, boxMax, IM_COL32(215, 175, 75, 140), 5.0f, 0, 1.0f);
-                dl->AddText(ImVec2(boxMin.x + 7.0f, boxMin.y + 4.0f), IM_COL32(242, 205, 110, 255), hudBuf);
 
                 // Rule #13: Togglable 3D Compass (top-right of 3D viewport)
                 if (g_State.showCompass) {
@@ -5174,8 +6271,13 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                     dl->AddText(ImVec2(cc.x - dsz.x * 0.5f, cc.y + cRad + 7.0f), IM_COL32(220, 205, 160, 220), degBuf);
                 }
 
-                // Rule #9: Bottom-left STB text removed; only bottom-right status pill remains
-                if (g_State.activeMode != EEditorMode::Lighting) {
+                // Cutscene cinematic overlays (letterbox, FadeOut/FadeIn, ScreenTitle, DebugCam, A* Paths, Subtitles)
+                if (g_State.activeMode == EEditorMode::Cutscene) {
+                    DrawCutsceneViewportOverlays(g_State.cutscenePlayer, activeRenderer, dl, canvasPos, canvasSize);
+                }
+
+                // Rule #9: Bottom-left STB text removed; only bottom-right status pill remains (World mode only)
+                if (g_State.activeMode == EEditorMode::World) {
                     drawBottomRightStatus(dl, canvasPos, canvasSize, g_State.hoveredStbMapIdx);
                 }
                 dl->PopClipRect();
@@ -5184,6 +6286,13 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 if (g_State.activeMode == EEditorMode::Lighting) {
                     DrawLightingModeBottomBar(g_State.envSys, g_State.renderer3D, g_State.lightingUI,
                         g_State.timeOfDay, g_State.animateTime, g_State.timeOfDaySpeed, canvasPos, canvasSize);
+                }
+                else if (g_State.activeMode == EEditorMode::Cutscene) {
+                    DrawCutsceneBottomBar(
+                        g_State.cutsceneUI, g_State.cutsceneLib, g_State.cutscenePlayer,
+                        g_State.renderer3D, g_State.assets, g_State.envSys, g_State.world,
+                        g_State.timeOfDay, g_State.envThemeIdx, canvasPos, canvasSize,
+                        [&](int rIdx) { LoadRegionIn3D(rIdx, true, false, false, true); });
                 }
             }
 
@@ -5258,7 +6367,10 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         const ImVec4 kYellowLabel(0.95f, 0.82f, 0.45f, 1.0f);
 
         // --- WORLD MODE INSPECTOR ONLY (#21: never leak World Mode UI into other modes!) ---
-        if (g_State.activeMode == EEditorMode::World &&
+        if (g_State.activeMode == EEditorMode::EngineTheme && g_State.floraBuilder.active) {
+            DrawFloraBuilderRightPane(g_State.floraBuilder);
+        }
+        else if (g_State.activeMode == EEditorMode::World &&
             g_State.inspectorMode == WorldEditorState::EInspectorMode::Region &&
             g_State.selectedRegionIdx >= 0 && g_State.selectedRegionIdx < static_cast<int>(g_State.world.regions.size())) {
             int rIdx = g_State.selectedRegionIdx;
@@ -5493,6 +6605,76 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                 g_State.deleteConfirmIdx = rIdx;
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Delete Region");
+        }
+        // --- BATCH MAP PROPERTIES (multi-selection in 2D World Mode) ---
+        else if (g_State.activeMode == EEditorMode::World &&
+                 g_State.inspectorMode == WorldEditorState::EInspectorMode::Map &&
+                 g_State.selectedMapIndices.size() > 1) {
+            auto batchList = GetSelectedMapList();
+            int minX = INT_MAX, minY = INT_MAX, maxX = INT_MIN, maxY = INT_MIN;
+            for (int bi : batchList) {
+                const auto& bm = g_State.world.maps[bi];
+                minX = (std::min)(minX, bm.mapX);
+                minY = (std::min)(minY, bm.mapY);
+                maxX = (std::max)(maxX, bm.mapX + bm.sizeX);
+                maxY = (std::max)(maxY, bm.mapY + bm.sizeY);
+            }
+            ImGui::TextColored(kYellowLabel, "%zu Maps Selected", batchList.size());
+            ImGui::TextDisabled("Bounds: [%d, %d] (%dx%d m)", minX, minY, maxX - minX, maxY - minY);
+            ImGui::TextDisabled("Ctrl+Click toggle | Shift+Drag box");
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            bool movingBatch = (g_State.map2DTool == EMap2DTool::MoveMap &&
+                                g_State.selectedMapIndices.count(g_State.map2DToolTargetIdx) > 0);
+            if (movingBatch) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.62f, 0.50f, 0.22f, 1.0f));
+            if (ImGui::Button(movingBatch ? "Move Batch (Click 2D)" : "Move Selected", ImVec2(-1.0f, 26.0f))) {
+                switchTo2DMode();
+                g_State.map2DTool = movingBatch ? EMap2DTool::None : EMap2DTool::MoveMap;
+                g_State.map2DToolTargetIdx = movingBatch ? -1 : batchList.front();
+            }
+            if (movingBatch) ImGui::PopStyleColor();
+
+            ImGui::Spacing();
+            ImGui::TextColored(kYellowLabel, "Batch Rotate");
+            auto runBatchRot = [&](int op, const char* msg) {
+                std::string err;
+                if (RotateMapsBatchInWorld(batchList, op, err)) {
+                    g_State.batchTransformStatus = msg;
+                    g_State.lastError.clear();
+                }
+                else {
+                    g_State.batchTransformStatus = "Error: " + err;
+                    g_State.lastError = err;
+                }
+            };
+            float w3 = (ImGui::GetContentRegionAvail().x - 8.0f) / 3.0f;
+            if (ImGui::Button("90° CW", ImVec2(w3, 26.0f))) runBatchRot(0, "Rotated batch 90° CW.");
+            ImGui::SameLine(0, 4);
+            if (ImGui::Button("90° CCW", ImVec2(w3, 26.0f))) runBatchRot(1, "Rotated batch 90° CCW.");
+            ImGui::SameLine(0, 4);
+            if (ImGui::Button("180°", ImVec2(w3, 26.0f))) runBatchRot(2, "Rotated batch 180°.");
+
+            if (!g_State.batchTransformStatus.empty()) {
+                ImGui::Spacing();
+                ImGui::TextWrapped("%s", g_State.batchTransformStatus.c_str());
+            }
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::TextColored(kYellowLabel, "Selected Maps");
+            float listH = (std::max)(80.0f, ImGui::GetContentRegionAvail().y - 38.0f);
+            if (ImGui::BeginChild("##WE_BatchMapList", ImVec2(0.0f, listH), true)) {
+                for (int bi : batchList) {
+                    const auto& bm = g_State.world.maps[bi];
+                    ImGui::Text("%s  (%d, %d)", bm.shortName.c_str(), bm.mapX, bm.mapY);
+                }
+            }
+            ImGui::EndChild();
+            if (ImGui::Button("Clear Selection", ImVec2(-1.0f, 24.0f))) {
+                ClearMultiMapSelection();
+                g_State.inspectorMode = WorldEditorState::EInspectorMode::None;
+            }
         }
         // --- MAP PROPERTIES (#6, strictly World Mode #21) ---
         else if (g_State.activeMode == EEditorMode::World &&
@@ -5743,7 +6925,19 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                             }
                             float yawDeg = std::atan2(th.fwd.x, th.fwd.y) * 180.0f / 3.14159265f;
                             if (yawDeg < 0.0f) yawDeg += 360.0f;
-                            if (ImGui::SliderFloat("Yaw (deg)", &yawDeg, 0.0f, 360.0f, "%.1f")) {
+                            bool yawEdited = false;
+                            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.50f);
+                            if (ImGui::SliderFloat("##InspYawSlider", &yawDeg, 0.0f, 360.0f, "%.1f°")) {
+                                yawEdited = true;
+                            }
+                            ImGui::SameLine();
+                            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 62.0f);
+                            if (ImGui::InputFloat("Yaw (deg)", &yawDeg, 0.0f, 0.0f, "%.1f")) {
+                                yawEdited = true;
+                            }
+                            if (yawEdited) {
+                                yawDeg = std::fmod(yawDeg, 360.0f);
+                                if (yawDeg < 0.0f) yawDeg += 360.0f;
                                 float r = yawDeg * 3.14159265f / 180.0f;
                                 th.fwd = { std::sin(r), std::cos(r), 0.0f };
                                 objs.UpdateSingleThingTransform(selIdx);
@@ -6298,8 +7492,10 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                         auto& pr = g_State.renderer3D.GetParticles();
                                         pr.LoadEffectsBank(g_AppConfig.GameRootPath);
                                         const auto& effNames = pr.GetAllEffectNames();
-                                        std::string curEff = tng_detail::Unquote(ctc.GetProp("ParticleType"));
-                                        if (curEff.empty()) curEff = tng_detail::Unquote(ctc.GetProp("ParticleName"));
+                                        const char* effKey = "ParticleTypeName";
+                                        std::string curEff = tng_detail::Unquote(ctc.GetProp("ParticleTypeName"));
+                                        if (curEff.empty() && !ctc.GetProp("ParticleType").empty()) { effKey = "ParticleType"; curEff = tng_detail::Unquote(ctc.GetProp("ParticleType")); }
+                                        if (curEff.empty() && !ctc.GetProp("ParticleName").empty()) { effKey = "ParticleName"; curEff = tng_detail::Unquote(ctc.GetProp("ParticleName")); }
                                         ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Effect (%zu in bank)", effNames.size());
                                         ImGui::SetNextItemWidth(-1.0f);
                                         if (ImGui::BeginCombo("##ParticleEffectPicker", curEff.empty() ? "(Select Effect...)" : curEff.c_str())) {
@@ -6313,7 +7509,7 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                                 bool selE = (en == curEff);
                                                 if (ImGui::Selectable(en.c_str(), selE)) {
                                                     te.PushSnapshotBeforeEdit(objs, "Set Particle Effect");
-                                                    ctc.SetProp("ParticleType", "\"" + en + "\"");
+                                                    ctc.SetProp(effKey, "\"" + en + "\"");
                                                     if (ctc.GetProp("Active").empty()) ctc.SetProp("Active", "TRUE");
                                                     g_State.renderer3D.showParticles = true;
                                                     objs.SyncThingFromRecord(selIdx);
@@ -6324,17 +7520,12 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                         }
                                     }
 
-                                    // Dedicated OBJECT_* Reward Picker for CTCContainerRewardHero (chests, barrels, etc.)
-                                    bool isContainerRewardCtc = (ctc.name == "CTCContainerRewardHero");
+                                    // Dedicated multi-item OBJECT_* Container Picker Modal for CTCChest, CTCSearchableContainer & CTCContainerRewardHero
+                                    bool isContainerRewardCtc = (ctc.name == "CTCContainerRewardHero" ||
+                                                                 ctc.name == "CTCChest" ||
+                                                                 ctc.name == "CTCSearchableContainer");
                                     if (isContainerRewardCtc) {
                                         g_State.assets.EnsureGameAssetsLoaded(g_AppConfig.GameRootPath);
-                                        std::vector<std::string> objNames;
-                                        for (const auto& kv : g_State.assets.objectDefs.GetAllDefs()) {
-                                            if (kv.second.isTemplate) continue;
-                                            if (kv.second.defCategory == "OBJECT") objNames.push_back(kv.second.defName);
-                                        }
-                                        std::sort(objNames.begin(), objNames.end());
-
                                         // Gather current ContainerContents[i] items
                                         std::vector<std::string> contents;
                                         for (const auto& p : ctc.props) {
@@ -6353,32 +7544,29 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                         };
 
                                         ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Container Contents (%zu)", contents.size());
+                                        ImGui::SameLine();
+                                        if (ImGui::SmallButton("+ Add Item##OpenContModal")) {
+                                            te.openContainerItemModal = true;
+                                            te.containerModalThingIdx = selIdx;
+                                            te.containerModalCtcIdx = ci;
+                                            te.containerModalItemIdx = -1;
+                                        }
                                         bool rewardChanged = false;
                                         for (int ri = 0; ri < static_cast<int>(contents.size()); ++ri) {
                                             ImGui::PushID(9500 + ri);
-                                            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 28.0f);
-                                            if (ImGui::BeginCombo("##RewardObjPick", contents[ri].empty() ? "(Select Object...)" : contents[ri].c_str())) {
-                                                ImGui::SetNextItemWidth(-1.0f);
-                                                ImGui::InputTextWithHint("##RewFlt", "Filter OBJECT_*...", te.containerRewardFilter, sizeof(te.containerRewardFilter));
-                                                std::string rfLow = detail::ToLowerCopy(te.containerRewardFilter);
-                                                int shownO = 0;
-                                                for (const auto& on : objNames) {
-                                                    if (!rfLow.empty() && detail::ToLowerCopy(on).find(rfLow) == std::string::npos) continue;
-                                                    if (++shownO > 400) break;
-                                                    bool selO = (on == contents[ri]);
-                                                    if (ImGui::Selectable(on.c_str(), selO)) {
-                                                        te.PushSnapshotBeforeEdit(objs, "Change Container Reward");
-                                                        contents[ri] = on;
-                                                        rewardChanged = true;
-                                                    }
-                                                    if (selO) ImGui::SetItemDefaultFocus();
-                                                }
-                                                ImGui::EndCombo();
+                                            float btnW = (std::max)(80.0f, ImGui::GetContentRegionAvail().x - 28.0f);
+                                            std::string lbl = contents[ri].empty() ? "(Select Object...)" : contents[ri];
+                                            if (ImGui::Button((lbl + "##PickContItem").c_str(), ImVec2(btnW, 0.0f))) {
+                                                te.openContainerItemModal = true;
+                                                te.containerModalThingIdx = selIdx;
+                                                te.containerModalCtcIdx = ci;
+                                                te.containerModalItemIdx = ri;
                                             }
+                                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click to change item");
                                             ImGui::SameLine();
                                             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.16f, 0.16f, 1.0f));
                                             if (ImGui::SmallButton("X")) {
-                                                te.PushSnapshotBeforeEdit(objs, "Remove Container Reward");
+                                                te.PushSnapshotBeforeEdit(objs, "Remove Container Item");
                                                 contents.erase(contents.begin() + ri);
                                                 rewardChanged = true;
                                                 ImGui::PopStyleColor();
@@ -6387,24 +7575,6 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                             }
                                             ImGui::PopStyleColor();
                                             ImGui::PopID();
-                                        }
-
-                                        ImGui::SetNextItemWidth(-1.0f);
-                                        if (ImGui::BeginCombo("##AddRewardObj", "+ Add Reward Object...")) {
-                                            ImGui::SetNextItemWidth(-1.0f);
-                                            ImGui::InputTextWithHint("##AddRewFlt", "Filter OBJECT_*...", te.containerRewardFilter, sizeof(te.containerRewardFilter));
-                                            std::string rfLow = detail::ToLowerCopy(te.containerRewardFilter);
-                                            int shownO = 0;
-                                            for (const auto& on : objNames) {
-                                                if (!rfLow.empty() && detail::ToLowerCopy(on).find(rfLow) == std::string::npos) continue;
-                                                if (++shownO > 400) break;
-                                                if (ImGui::Selectable(on.c_str(), false)) {
-                                                    te.PushSnapshotBeforeEdit(objs, "Add Container Reward");
-                                                    contents.push_back(on);
-                                                    rewardChanged = true;
-                                                }
-                                            }
-                                            ImGui::EndCombo();
                                         }
                                         if (rewardChanged) writeBackContents();
                                     }
@@ -6428,24 +7598,23 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                             te.PushSnapshotBeforeEdit(objs, "Toggle Light Overridden");
                                             ctc.SetProp("Overridden", ovrVal ? "TRUE" : "FALSE");
                                             if (ovrVal && ctc.GetProp("Colour").empty() && selDef && selDef->hasLight) {
-                                                uint32_t r = static_cast<uint32_t>(std::clamp(selDef->lightColor[0] * 255.0f, 0.0f, 255.0f));
-                                                uint32_t g = static_cast<uint32_t>(std::clamp(selDef->lightColor[1] * 255.0f, 0.0f, 255.0f));
-                                                uint32_t b = static_cast<uint32_t>(std::clamp(selDef->lightColor[2] * 255.0f, 0.0f, 255.0f));
-                                                ctc.SetProp("Colour", std::to_string((0xFFu << 24) | (r << 16) | (g << 8) | b));
+                                                ctc.SetProp("Colour", FormatFableRGBColour(selDef->lightColor));
                                                 char b1[32], b2[32], b3[32];
                                                 snprintf(b1, sizeof(b1), "%.2f", selDef->lightInnerRadius); ctc.SetProp("InnerRadius", b1);
                                                 snprintf(b2, sizeof(b2), "%.2f", selDef->lightOuterRadius); ctc.SetProp("OuterRadius", b2);
                                                 snprintf(b3, sizeof(b3), "%.2f", selDef->lightFlicker);     ctc.SetProp("Flicker", b3);
+                                                if (ctc.name == "CTCSpotLight") {
+                                                    char b4[32], b5[32];
+                                                    snprintf(b4, sizeof(b4), "%.3f", selDef->lightSpotAngle); ctc.SetProp("Angle", b4);
+                                                    snprintf(b5, sizeof(b5), "%.2f", selDef->lightSpotWidth); ctc.SetProp("Width", b5);
+                                                }
                                             }
                                             objs.SyncThingFromRecord(selIdx);
                                         }
                                         ImGui::BeginDisabled(!ovrVal);
                                         float colRGB[3] = { th.light.color[0], th.light.color[1], th.light.color[2] };
                                         if (ImGui::ColorEdit3("Light Colour", colRGB)) {
-                                            uint32_t r = static_cast<uint32_t>(std::clamp(colRGB[0] * 255.0f, 0.0f, 255.0f));
-                                            uint32_t g = static_cast<uint32_t>(std::clamp(colRGB[1] * 255.0f, 0.0f, 255.0f));
-                                            uint32_t b = static_cast<uint32_t>(std::clamp(colRGB[2] * 255.0f, 0.0f, 255.0f));
-                                            ctc.SetProp("Colour", std::to_string((0xFFu << 24) | (r << 16) | (g << 8) | b));
+                                            ctc.SetProp("Colour", FormatFableRGBColour(colRGB));
                                             objs.SyncThingFromRecord(selIdx);
                                         }
                                         float innerR = th.light.innerRadius, outerR = th.light.outerRadius, flick = th.light.flicker;
@@ -6461,23 +7630,60 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                             char b[32]; snprintf(b, sizeof(b), "%.2f", flick); ctc.SetProp("Flicker", b);
                                             objs.SyncThingFromRecord(selIdx);
                                         }
-                                        bool invVal = th.light.inverted;
-                                        if (ImGui::Checkbox("Inverted (Dark Light)", &invVal)) {
-                                            ctc.SetProp("Inverted", invVal ? "TRUE" : "FALSE");
-                                            objs.SyncThingFromRecord(selIdx);
+                                        if (ctc.name == "CTCLight") {
+                                            bool invVal = th.light.inverted;
+                                            if (ImGui::Checkbox("Inverted (Invert Attenuator)", &invVal)) {
+                                                ctc.SetProp("Inverted", invVal ? "TRUE" : "FALSE");
+                                                objs.SyncThingFromRecord(selIdx);
+                                            }
                                         }
                                         if (ctc.name == "CTCSpotLight") {
                                             float sAng = th.light.spotAngle, sWid = th.light.spotWidth;
-                                            if (ImGui::DragFloat("Spot Angle", &sAng, 0.05f, -3.14f, 3.14f, "%.2f")) {
-                                                char b[32]; snprintf(b, sizeof(b), "%.2f", sAng); ctc.SetProp("SpotAngle", b);
+                                            if (ImGui::DragFloat("Pitch Angle (turns)", &sAng, 0.005f, -0.5f, 0.5f, "%.3f")) {
+                                                char b[32]; snprintf(b, sizeof(b), "%.3f", sAng); ctc.SetProp("Angle", b);
                                                 objs.SyncThingFromRecord(selIdx);
                                             }
-                                            if (ImGui::DragFloat("Spot Width (deg)", &sWid, 0.5f, 5.0f, 89.0f, "%.1f")) {
-                                                char b[32]; snprintf(b, sizeof(b), "%.1f", sWid); ctc.SetProp("SpotWidth", b);
+                                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fable turns: 0.00 = straight down, 0.25 = horizontal forward, -0.25 = backward");
+                                            if (ImGui::DragFloat("Cone Width (m)", &sWid, 0.25f, 0.2f, 100.0f, "%.2f m")) {
+                                                char b[32]; snprintf(b, sizeof(b), "%.2f", sWid); ctc.SetProp("Width", b);
                                                 objs.SyncThingFromRecord(selIdx);
                                             }
                                         }
                                         ImGui::EndDisabled();
+
+                                        // Live Fable attenuator & spotlight status readout
+                                        if (ctc.name == "CTCLight") {
+                                            if (th.light.daylightAttenuator) {
+                                                float a = ComputeFableDaylightAttenuation(
+                                                    g_State.timeOfDay,
+                                                    th.light.daylightFadeInStart, th.light.daylightFadeInEnd,
+                                                    th.light.daylightFadeOutStart, th.light.daylightFadeOutEnd);
+                                                if (th.light.inverted) a = 1.0f - a;
+                                                ImGui::TextColored(ImVec4(0.85f, 0.80f, 0.45f, 1.0f),
+                                                    "Daylight Attenuator: %.0f%% (In %.1f-%.1fh, Out %.1f-%.1fh%s)",
+                                                    a * 100.0f,
+                                                    th.light.daylightFadeInStart, th.light.daylightFadeInEnd,
+                                                    th.light.daylightFadeOutStart, th.light.daylightFadeOutEnd,
+                                                    th.light.inverted ? ", Inverted" : "");
+                                            }
+                                            else if (th.light.sunlightAttenuator) {
+                                                float a = ComputeFableSunlightAttenuation(
+                                                    th.fwd, g_State.blendedEnv.sunDir,
+                                                    g_State.blendedEnv.sunlightAttenuatorAngleFadeStart,
+                                                    g_State.blendedEnv.sunlightAttenuatorAngleFadeEnd);
+                                                if (th.light.inverted) a = 1.0f - a;
+                                                ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.38f, 1.0f),
+                                                    "Sunlight Attenuator: %.0f%% (uses Env Diffuse colour%s)",
+                                                    a * 100.0f, th.light.inverted ? ", Inverted" : "");
+                                            }
+                                            if (!th.light.helperWorldPositions.empty()) {
+                                                ImGui::TextDisabled("LIGHT_POINT helpers: %zu", th.light.helperWorldPositions.size());
+                                            }
+                                        }
+                                        else if (ctc.name == "CTCSpotLight" && !g_State.blendedEnv.spotlightShadowMode) {
+                                            ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.30f, 1.0f),
+                                                "Region EnableSpotlightShadowMode is FALSE (spotlights only active in spotlight-enabled regions).");
+                                        }
                                     }
 
                                     // Show ALL known template properties for this CTC (even if not yet explicitly set in .tng #8)
@@ -6488,7 +7694,7 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                     if (!isLightCtc && matchedTpl && !matchedTpl->defaultProps.empty()) {
                                         for (size_t tpi = 0; tpi < matchedTpl->defaultProps.size(); ++tpi) {
                                             const auto& dp = matchedTpl->defaultProps[tpi];
-                                            if (isParticleCtc && (dp.key == "ParticleType" || dp.key == "ParticleName" || dp.key == "EffectName")) continue;
+                                            if (isParticleCtc && (dp.key == "ParticleTypeName" || dp.key == "ParticleType" || dp.key == "ParticleName" || dp.key == "EffectName")) continue;
                                             if (!ctc.GetProp(dp.key).empty()) continue; // Already shown below in ctc.props
                                             ImGui::PushID(static_cast<int>(tpi) + 8000);
                                             std::string du = dp.value;
@@ -6524,10 +7730,11 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
                                         auto& prop = ctc.props[pi];
                                         if (isLightCtc && (prop.key == "Active" || prop.key == "Overridden" || prop.key == "Colour" ||
                                             prop.key == "InnerRadius" || prop.key == "OuterRadius" || prop.key == "Flicker" ||
-                                            prop.key == "Inverted" || prop.key == "SpotAngle" || prop.key == "SpotWidth")) {
+                                            prop.key == "Inverted" || prop.key == "Angle" || prop.key == "Width" ||
+                                            prop.key == "SpotAngle" || prop.key == "SpotWidth")) {
                                             continue; // Already rendered with dedicated controls above
                                         }
-                                        if (isParticleCtc && (prop.key == "ParticleType" || prop.key == "ParticleName" || prop.key == "EffectName")) {
+                                        if (isParticleCtc && (prop.key == "ParticleTypeName" || prop.key == "ParticleType" || prop.key == "ParticleName" || prop.key == "EffectName")) {
                                             continue; // Already rendered by Effect Picker combo above
                                         }
                                         if (isContainerRewardCtc && prop.key.rfind("ContainerContents[", 0) == 0) {
@@ -6745,18 +7952,508 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
 
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
 
+    auto modalHoverTip = [](const char* tip) {
+        if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
+            ImGui::TextUnformatted(tip);
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+    };
+
+    auto pushGoldModalStyle = []() {
+        ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.75f));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.07f, 0.08f, 0.11f, 0.98f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.70f, 0.30f, 0.35f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 18.0f));
+    };
+    auto popGoldModalStyle = []() {
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(3);
+    };
+
+    // --- GRAPHICS SETTINGS MODAL (Bank Editor Gold Modal UI) ---
+    if (g_State.openGraphicsSettingsModal) {
+        ImGui::OpenPopup("Graphics Settings");
+        g_State.openGraphicsSettingsModal = false;
+    }
+    pushGoldModalStyle();
+    ImGui::SetNextWindowSize(ImVec2(660.0f, 560.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Graphics Settings", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
+        ImVec2 winSize = ImGui::GetWindowSize();
+        DrawGoldModalHeader("Graphics Settings");
+
+        bool gfxChanged = false;
+        auto& r3d = g_State.renderer3D;
+
+        // Quality Presets (Low / Medium / High)
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Quality Presets");
+        ImGui::Dummy(ImVec2(0, 4));
+
+        const bool isLowPreset = (r3d.msaaSamples == 1 && r3d.shadowResolution <= 512 &&
+                                  std::fabs(r3d.shadowDistanceMult - 0.6f) < 0.05f &&
+                                  std::fabs(r3d.lodDistanceScale - 0.6f) < 0.05f &&
+                                  std::fabs(r3d.floraDistanceScale - 0.5f) < 0.05f);
+        const bool isMedPreset = (r3d.msaaSamples == 2 && r3d.shadowResolution == 1024 &&
+                                  std::fabs(r3d.shadowDistanceMult - 1.0f) < 0.05f &&
+                                  std::fabs(r3d.lodDistanceScale - 1.0f) < 0.05f &&
+                                  std::fabs(r3d.floraDistanceScale - 1.0f) < 0.05f);
+        const bool isHighPreset = (r3d.msaaSamples >= 4 && r3d.shadowResolution >= 2048 &&
+                                   std::fabs(r3d.shadowDistanceMult - 2.0f) < 0.05f &&
+                                   std::fabs(r3d.lodDistanceScale - 2.0f) < 0.05f &&
+                                   std::fabs(r3d.floraDistanceScale - 3.0f) < 0.05f);
+
+        auto drawPresetBtn = [&](const char* label, bool active, const char* tip, float width) -> bool {
+            if (active) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.68f, 0.25f, 0.90f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.78f, 0.35f, 1.00f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.55f, 0.18f, 1.00f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
+            }
+            bool clicked = ImGui::Button(label, ImVec2(width, 28.0f));
+            if (active) ImGui::PopStyleColor(4);
+            modalHoverTip(tip);
+            return clicked;
+        };
+
+        float presetBtnW = (ImGui::GetContentRegionAvail().x - 16.0f) / 3.0f;
+        if (drawPresetBtn("Low", isLowPreset,
+            "Best performance on lower-end GPUs: MSAA Off, 512px Shadows (0.6x dist), aggressive LODs (0.6x), Flora 0.5x, 100m Particles, 32m Terrain Fade.", presetBtnW)) {
+            r3d.msaaSamples = 1;
+            r3d.shadowResolution = 512;
+            r3d.shadowDistanceMult = 0.6f;
+            r3d.enableFrustumCulling = true;
+            r3d.enableMeshLOD = true;
+            r3d.enableTerrainLOD = true;
+            r3d.lodDistanceScale = 0.6f;
+            r3d.floraDistanceScale = 0.5f;
+            r3d.particleRadius = 100.0f;
+            r3d.terrainBgFadeStart = 32.0f;
+            gfxChanged = true;
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        if (drawPresetBtn("Medium", isMedPreset,
+            "Balanced Fable retail look & smooth frame rate: 2x MSAA, 1024px Shadows (1.0x dist), 1.0x LOD & Flora, 250m Particles, 48m Terrain Fade.", presetBtnW)) {
+            r3d.msaaSamples = 2;
+            r3d.shadowResolution = 1024;
+            r3d.shadowDistanceMult = 1.0f;
+            r3d.enableFrustumCulling = true;
+            r3d.enableMeshLOD = true;
+            r3d.enableTerrainLOD = true;
+            r3d.lodDistanceScale = 1.0f;
+            r3d.floraDistanceScale = 1.0f;
+            r3d.particleRadius = 250.0f;
+            r3d.terrainBgFadeStart = 48.0f;
+            gfxChanged = true;
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        if (drawPresetBtn("High", isHighPreset,
+            "Crisp modern visuals: 4x MSAA, 2048px Shadows (2.0x dist), extended 2.0x LOD & 3.0x Flora distance, 450m Particles, 120m Terrain Fade.", presetBtnW)) {
+            r3d.msaaSamples = 4;
+            r3d.shadowResolution = 2048;
+            r3d.shadowDistanceMult = 2.0f;
+            r3d.enableFrustumCulling = true;
+            r3d.enableMeshLOD = true;
+            r3d.enableTerrainLOD = true;
+            r3d.lodDistanceScale = 2.0f;
+            r3d.floraDistanceScale = 3.0f;
+            r3d.particleRadius = 450.0f;
+            r3d.terrainBgFadeStart = 120.0f;
+            gfxChanged = true;
+        }
+
+        ImGui::Dummy(ImVec2(0, 8));
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0, 8));
+
+        float footerHeight = 48.0f;
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.04f, 0.05f, 0.07f, 0.50f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.30f, 0.35f, 0.45f, 0.60f));
+        ImGui::BeginChild("##WE_GfxScroll", ImVec2(0, -footerHeight), false);
+
+        ImGui::Columns(2, "##WE_GfxCols", false);
+        ImGui::SetColumnWidth(0, 310.0f);
+
+        // --- Left Column: Core Rendering & Shadows ---
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Display & Quality");
+        ImGui::Dummy(ImVec2(0, 2));
+
+        const char* vsyncItems[] = { "Off (Uncapped)", "1x VSync", "2x VSync", "3x VSync", "4x VSync" };
+        int vIdx = std::clamp(g_VSyncInterval, 0, 4);
+        ImGui::Text("Frame Cap / VSync");
+        ImGui::SetNextItemWidth(-12.0f);
+        if (ImGui::Combo("##GfxVsync", &vIdx, vsyncItems, 5)) { g_VSyncInterval = vIdx; gfxChanged = true; }
+        modalHoverTip("Limits editor frame pacing to reduce GPU heat and tearing. 1x VSync matches monitor refresh; 2x/3x/4x cap at fractional refresh rates.");
+
+        const char* msaaItems[] = { "Off (1x)", "2x MSAA", "4x MSAA" };
+        int msaaIdx = (r3d.msaaSamples >= 4) ? 2 : (r3d.msaaSamples == 2 ? 1 : 0);
+        ImGui::Text("Anti-Aliasing");
+        ImGui::SetNextItemWidth(-12.0f);
+        if (ImGui::Combo("##GfxMsaa", &msaaIdx, msaaItems, 3)) {
+            r3d.msaaSamples = (msaaIdx == 2) ? 4 : (msaaIdx == 1 ? 2 : 1);
+            gfxChanged = true;
+        }
+        modalHoverTip("Hardware Multi-Sample Anti-Aliasing for smoother edges on 3D geometry and foliage. Higher values cost more GPU fillrate.");
+
+        const char* shadQualItems[] = { "Low (512)", "Medium (1024)", "High (2048)", "Ultra (4096)" };
+        int sqIdx = (r3d.shadowResolution >= 4096) ? 3
+                  : (r3d.shadowResolution >= 2048 ? 2
+                  : (r3d.shadowResolution >= 1024 ? 1 : 0));
+        ImGui::Text("Shadow Quality");
+        ImGui::SetNextItemWidth(-12.0f);
+        if (ImGui::Combo("##GfxShadQual", &sqIdx, shadQualItems, 4)) {
+            static const int kRes[4] = { 512, 1024, 2048, 4096 };
+            r3d.shadowResolution = kRes[sqIdx];
+            gfxChanged = true;
+        }
+        modalHoverTip("Resolution of the directional sun/moon shadow map. Higher resolutions produce crisper shadows with less shimmering.");
+
+        ImGui::Text("Shadow Distance");
+        ImGui::SetNextItemWidth(-12.0f);
+        if (ImGui::SliderFloat("##GfxShadDist", &r3d.shadowDistanceMult, 0.5f, 4.0f, "%.2fx")) gfxChanged = true;
+        modalHoverTip("Scales how far from the camera directional shadows are rendered. Increasing distance spreads shadow texels over a wider area.");
+
+        ImGui::Dummy(ImVec2(0, 8));
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Culling & LODs");
+        ImGui::Dummy(ImVec2(0, 2));
+
+        gfxChanged |= ImGui::Checkbox("Frustum & Fade Culling", &r3d.enableFrustumCulling);
+        modalHoverTip("Skips rendering terrain patches, meshes, and objects outside the camera view frustum or beyond their draw fade distance.");
+        gfxChanged |= ImGui::Checkbox("Native Mesh LODs", &r3d.enableMeshLOD);
+        modalHoverTip("Automatically switches distant Fable meshes to lower-polygon LOD levels from graphics.big to boost frame rate.");
+        gfxChanged |= ImGui::Checkbox("Terrain Distance LOD", &r3d.enableTerrainLOD);
+        modalHoverTip("Simplifies distant live terrain chunks using lower-density heightmap grids.");
+
+        ImGui::NextColumn();
+
+        // --- Right Column: Distances & Camera ---
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Draw Distances");
+        ImGui::Dummy(ImVec2(0, 2));
+
+        ImGui::Text("LOD Scale");
+        ImGui::SetNextItemWidth(-6.0f);
+        if (ImGui::SliderFloat("##GfxLodScale", &r3d.lodDistanceScale, 0.4f, 3.0f, "%.2fx")) gfxChanged = true;
+        modalHoverTip("Multiplier for mesh and terrain LOD transition distances. Higher values keep high-detail models visible farther away.");
+
+        ImGui::Text("Flora Render Distance");
+        ImGui::SetNextItemWidth(-6.0f);
+        if (ImGui::SliderFloat("##GfxFloraDist", &r3d.floraDistanceScale, 0.25f, 10.0f, "%.2fx")) gfxChanged = true;
+        modalHoverTip("Multiplier for local detail grass and plant draw distance. 1.0x matches vanilla Fable; higher values push foliage to the horizon.");
+
+        ImGui::Text("Particle Render Radius");
+        ImGui::SetNextItemWidth(-6.0f);
+        if (ImGui::SliderFloat("##GfxPartRad", &r3d.particleRadius, 20.0f, 600.0f, "%.0f m")) gfxChanged = true;
+        modalHoverTip("Emitters farther than this distance from the camera are neither simulated nor drawn.");
+
+        ImGui::Text("Terrain Detail Fade");
+        ImGui::SetNextItemWidth(-6.0f);
+        if (ImGui::SliderFloat("##GfxBgFade", &r3d.terrainBgFadeStart, 16.0f, 300.0f, "%.0f m")) gfxChanged = true;
+        modalHoverTip("Distance where 8m foreground multi-layered terrain fades into the 64m baked background texture (vanilla Fable = 48m).");
+
+        ImGui::Columns(1);
+        ImGui::EndChild();
+        ImGui::PopStyleColor(2);
+
+        if (gfxChanged) SaveWorldEditorSettingsToConfig();
+
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0, 6));
+        float closeBtnW = 140.0f;
+        ImGui::SetCursorPosX((winSize.x - closeBtnW) * 0.5f);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.68f, 0.25f, 0.85f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.78f, 0.35f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.55f, 0.18f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
+        if (ImGui::Button("Close", ImVec2(closeBtnW, 28.0f))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor(4);
+        ImGui::EndPopup();
+    }
+    popGoldModalStyle();
+
+    // --- CONTROLS & KEYBINDINGS MODAL (Bank Editor Gold Modal UI) ---
+    if (g_State.openKeybindingsModal) {
+        ImGui::OpenPopup("WorldEditorKeybindings");
+        g_State.openKeybindingsModal = false;
+        g_State.listeningForRebind = nullptr;
+    }
+    pushGoldModalStyle();
+    ImGui::SetNextWindowSize(ImVec2(620.0f, 650.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("WorldEditorKeybindings", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
+        ImVec2 winSize = ImGui::GetWindowSize();
+        DrawGoldModalHeader("Controls & Keybindings");
+
+        bool kbChanged = false;
+        float footerHeight = 52.0f;
+
+        if (ImGui::BeginTabBar("##WE_ControlsTabs")) {
+            if (ImGui::BeginTabItem("Keybindings")) {
+                ImGui::TextDisabled("Click any key button to rebind. Press ESC to cancel. Right-click a binding to clear.");
+                ImGui::Dummy(ImVec2(0, 4));
+
+                auto drawBindRow = [&](const char* label, ShortcutKey& shortcut, const char* tip) {
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::Text("%s", label);
+                    modalHoverTip(tip);
+                    ImGui::SameLine(235.0f);
+
+                    std::string btnLabel = shortcut.ToString() + "##WEBind_" + label;
+                    bool isListening = (g_State.listeningForRebind == &shortcut);
+                    if (isListening) btnLabel = std::string("[ Press any key... ]##WEBind_") + label;
+
+                    if (isListening) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.50f, 0.16f, 0.95f));
+                    }
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.70f, 0.30f, 0.85f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.65f, 0.50f, 0.20f, 1.00f));
+                    if (ImGui::Button(btnLabel.c_str(), ImVec2(220.0f, 0.0f))) {
+                        g_State.listeningForRebind = &shortcut;
+                    }
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                        shortcut.Key = ImGuiKey_None;
+                        shortcut.Ctrl = shortcut.Shift = shortcut.Alt = false;
+                        if (g_State.listeningForRebind == &shortcut) g_State.listeningForRebind = nullptr;
+                        kbChanged = true;
+                    }
+                    ImGui::PopStyleColor(isListening ? 3 : 2);
+                    modalHoverTip(tip);
+                };
+
+                ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.04f, 0.05f, 0.07f, 0.50f));
+                ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.30f, 0.35f, 0.45f, 0.60f));
+                ImGui::BeginChild("##WE_KeybindScroll", ImVec2(0, -footerHeight), false);
+
+                ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "3D Camera Movement");
+                ImGui::Separator();
+                drawBindRow("Move Forward", g_WEKeybinds.MoveForward, "Fly forward in 3D view (hold Shift for 3x speed, Ctrl for 0.25x precision).");
+                drawBindRow("Move Backward", g_WEKeybinds.MoveBackward, "Fly backward in 3D view.");
+                drawBindRow("Strafe Left", g_WEKeybinds.StrafeLeft, "Move left relative to the 3D camera.");
+                drawBindRow("Strafe Right", g_WEKeybinds.StrafeRight, "Move right relative to the 3D camera.");
+                drawBindRow("Move Up", g_WEKeybinds.MoveUp, "Ascend vertically in world space.");
+                drawBindRow("Move Down", g_WEKeybinds.MoveDown, "Descend vertically in world space.");
+                drawBindRow("Increase Fly Speed", g_WEKeybinds.SpeedUp, "Step up 3D camera fly speed by 25%.");
+                drawBindRow("Decrease Fly Speed", g_WEKeybinds.SpeedDown, "Step down 3D camera fly speed by 25%.");
+
+                ImGui::Dummy(ImVec2(0, 8));
+                ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "View & Viewport Shortcuts");
+                ImGui::Separator();
+                drawBindRow("Toggle 2D / 3D View", g_WEKeybinds.Toggle2D3D, "Switch seamlessly between 2D World Map and 3D Landscape viewport.");
+                drawBindRow("Frame Selection / Fit View", g_WEKeybinds.FrameSelection, "Focus the camera on the selected Thing, Map, Region, or fit the world.");
+                drawBindRow("Toggle Left Panel", g_Keybinds.ToggleLeftPanel, "Show or hide the left-hand mode tool panel (shared with EgoCore).");
+                drawBindRow("Toggle Right Panel", g_Keybinds.ToggleRightPanel, "Show or hide the right-hand inspector panel (shared with EgoCore).");
+                drawBindRow("Measure Distance Tool", g_WEKeybinds.MeasureTool, "Toggle the point-to-point distance measurement ruler.");
+                drawBindRow("Toggle Wireframe Overlay", g_WEKeybinds.ToggleWireframe, "Toggle terrain wireframe overlay lines in 3D.");
+                drawBindRow("Toggle 3D Compass", g_WEKeybinds.ToggleCompass, "Toggle the top-right N/E/S/W compass HUD.");
+                drawBindRow("Toggle FPS Counter", g_WEKeybinds.ToggleFpsCounter, "Toggle the top-left FPS and frame-time HUD.");
+                drawBindRow("Toggle Flora", g_WEKeybinds.ToggleFlora, "Quickly toggle local detail grass and foliage visibility in 3D.");
+                drawBindRow("Toggle Markers & Helpers", g_WEKeybinds.ToggleMarkers, "Quickly hide or reveal invisible editor markers and helper icons.");
+                drawBindRow("Toggle Day/Night Cycle", g_WEKeybinds.ToggleDayNight, "Start or pause automatic 24-hour time-of-day cycling.");
+
+                ImGui::Dummy(ImVec2(0, 8));
+                ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Editing & Actions");
+                ImGui::Separator();
+                drawBindRow("Save Changes", g_WEKeybinds.Save, "Perform Smart Save for all modified .wld, .lev, .tng, and environment files.");
+                drawBindRow("Undo", g_WEKeybinds.Undo, "Undo the last action in the active editor mode.");
+                drawBindRow("Redo", g_WEKeybinds.Redo, "Redo the last undone action in the active editor mode.");
+                drawBindRow("Delete Selected", g_WEKeybinds.DeleteSelected, "Delete the currently selected Map or Region in World Mode.");
+
+                ImGui::Dummy(ImVec2(0, 8));
+                ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Editor Modes");
+                ImGui::Separator();
+                drawBindRow("World Mode", g_WEKeybinds.ModeWorld, "Switch to World Mode (regions, maps, lock/load).");
+                drawBindRow("Height Mode", g_WEKeybinds.ModeHeight, "Switch to Height Mode (terrain sculpting).");
+                drawBindRow("Water Mode", g_WEKeybinds.ModeWater, "Switch to Water Mode (lakes, seas, rivers).");
+                drawBindRow("Theme Mode", g_WEKeybinds.ModeTheme, "Switch to Engine Theme & Flora Mode.");
+                drawBindRow("Survey Mode", g_WEKeybinds.ModeSurvey, "Switch to Survey & Navigation Mode.");
+                drawBindRow("Thing Mode", g_WEKeybinds.ModeThing, "Switch to Thing placement & CTC editing Mode.");
+                drawBindRow("Lighting Mode", g_WEKeybinds.ModeLighting, "Switch to Lighting & Environment Mode.");
+                drawBindRow("Cutscene Mode", g_WEKeybinds.ModeCutscene, "Switch to Cutscene Editor & Player Mode.");
+
+                if (g_State.listeningForRebind) {
+                    ImGuiIO& io = ImGui::GetIO();
+                    for (int i = ImGuiKey_NamedKey_BEGIN; i < ImGuiKey_NamedKey_END; i++) {
+                        ImGuiKey key = static_cast<ImGuiKey>(i);
+                        bool isModifier = (key == ImGuiKey_LeftCtrl || key == ImGuiKey_RightCtrl ||
+                            key == ImGuiKey_LeftShift || key == ImGuiKey_RightShift ||
+                            key == ImGuiKey_LeftAlt || key == ImGuiKey_RightAlt ||
+                            key == ImGuiKey_LeftSuper || key == ImGuiKey_RightSuper ||
+                            key == ImGuiKey_MouseLeft || key == ImGuiKey_MouseRight ||
+                            key == ImGuiKey_MouseMiddle || key == ImGuiKey_MouseX1 ||
+                            key == ImGuiKey_MouseX2 || key == ImGuiKey_MouseWheelX ||
+                            key == ImGuiKey_MouseWheelY);
+                        if (ImGui::IsKeyPressed(key) && !isModifier) {
+                            if (key == ImGuiKey_Escape) {
+                                g_State.listeningForRebind = nullptr;
+                            }
+                            else {
+                                g_State.listeningForRebind->Key = key;
+                                g_State.listeningForRebind->Ctrl = io.KeyCtrl;
+                                g_State.listeningForRebind->Shift = io.KeyShift;
+                                g_State.listeningForRebind->Alt = io.KeyAlt;
+                                g_State.listeningForRebind = nullptr;
+                                kbChanged = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                ImGui::EndChild();
+                ImGui::PopStyleColor(2);
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("3D Navigation & Mouse")) {
+                auto& r3d = g_State.renderer3D;
+                ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.04f, 0.05f, 0.07f, 0.50f));
+                ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.30f, 0.35f, 0.45f, 0.60f));
+                ImGui::BeginChild("##WE_NavScroll", ImVec2(0, -footerHeight), false);
+
+                ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "3D Camera Navigation Style");
+                ImGui::Dummy(ImVec2(0, 4));
+                const char* navModes[] = {
+                    "Standard (Fable / Free-Fly)",
+                    "Unreal / Unity (Hold RMB to Fly)",
+                    "Orbit Focus (Blender / Maya Style)"
+                };
+                ImGui::SetNextItemWidth(320.0f);
+                if (ImGui::Combo("Navigation Mode", &r3d.navMode, navModes, 3)) kbChanged = true;
+                modalHoverTip("Choose how mouse and keyboard interact in the 3D viewport:\n"
+                    "- Standard: WASD/QE always fly when hovered; RMB looks; MMB orbits; Shift+RMB pans.\n"
+                    "- Unreal/Unity: Hold RMB to look AND fly with WASD/QE; scroll while holding RMB adjusts speed; MMB pans.\n"
+                    "- Orbit Focus: MMB or Alt+LMB orbits; Shift/Alt+MMB pans; Alt+RMB zooms; WASD/QE also fly.");
+
+                ImGui::Dummy(ImVec2(0, 6));
+                if (ImGui::Checkbox("Flat Horizontal Movement (XZ Plane)", &r3d.flatMovement)) kbChanged = true;
+                modalHoverTip("Moves Forward/Backward strictly horizontally instead of diving/climbing with camera pitch. Use Move Up/Down keys for altitude.");
+
+                if (ImGui::Checkbox("RMB + Scroll Wheel Adjusts Fly Speed", &r3d.rmbWheelSpeed)) kbChanged = true;
+                modalHoverTip("While holding the Right Mouse Button, scrolling the mouse wheel smoothly scales 3D Fly Speed up or down (Unreal Engine style).");
+
+                if (ImGui::Checkbox("Invert Mouse Y-Axis", &r3d.invertMouseY)) kbChanged = true;
+                modalHoverTip("Inverts vertical pitch direction when looking or orbiting with the mouse.");
+
+                ImGui::Dummy(ImVec2(0, 6));
+                ImGui::SetNextItemWidth(240.0f);
+                if (ImGui::SliderFloat("Mouse Look Sensitivity", &r3d.mouseSensitivity, 0.25f, 3.0f, "%.2fx")) kbChanged = true;
+                modalHoverTip("Scales mouse rotation, orbit, and pan responsiveness in the 3D viewport.");
+
+                ImGui::SetNextItemWidth(240.0f);
+                if (ImGui::SliderFloat("Base 3D Fly Speed", &r3d.moveSpeed, 10.0f, 300.0f, "%.0f m/s")) kbChanged = true;
+                modalHoverTip("Default flying speed in meters per second. Hold Shift for 3x boost or Ctrl for 0.25x fine control.");
+
+                ImGui::Dummy(ImVec2(0, 12));
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.04f, 0.05f, 0.07f, 0.75f));
+                ImGui::BeginChild("##WE_MouseRefCard", ImVec2(0.0f, 215.0f), true);
+                ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "ACTIVE MOUSE & MODIFIER REFERENCE");
+                ImGui::Separator();
+                ImGui::Dummy(ImVec2(0, 4));
+                if (r3d.navMode == 0) {
+                    ImGui::BulletText("Right-Click Drag: Free-look camera rotation");
+                    ImGui::BulletText("Shift + Right-Click Drag: Pan along terrain ground plane");
+                    ImGui::BulletText("Middle-Click Drag / Alt + Left-Click Drag: Orbit around cursor target");
+                    ImGui::BulletText("Shift + Middle-Click Drag: Screen-space camera pan");
+                    ImGui::BulletText("Alt + Right-Click Drag: Smooth dolly zoom");
+                    ImGui::BulletText("Mouse Wheel: Dolly forward/back (or Fly Speed while holding RMB)");
+                    ImGui::BulletText("Arrow Keys: Smoothly rotate camera yaw & pitch");
+                    ImGui::BulletText("Shift (Hold): 3x fast movement  |  Ctrl (Hold): 0.25x precision movement");
+                }
+                else if (r3d.navMode == 1) {
+                    ImGui::BulletText("Hold Right-Click + Move Keys (%s/%s/%s/%s/%s/%s): Free-look & Fly",
+                        g_WEKeybinds.MoveForward.ToString().c_str(), g_WEKeybinds.StrafeLeft.ToString().c_str(),
+                        g_WEKeybinds.MoveBackward.ToString().c_str(), g_WEKeybinds.StrafeRight.ToString().c_str(),
+                        g_WEKeybinds.MoveDown.ToString().c_str(), g_WEKeybinds.MoveUp.ToString().c_str());
+                    ImGui::BulletText("Hold Right-Click + Mouse Wheel: Adjust Fly Speed on the fly");
+                    ImGui::BulletText("Middle-Click Drag: Screen-space camera pan");
+                    ImGui::BulletText("Shift + Middle-Click / Alt + Left-Click Drag: Orbit around target");
+                    ImGui::BulletText("Alt + Right-Click Drag / Mouse Wheel: Dolly forward/back");
+                    ImGui::BulletText("Shift + Right-Click Drag: Pan along terrain ground plane");
+                    ImGui::BulletText("Shift (Hold): 3x fast movement  |  Ctrl (Hold): 0.25x precision movement");
+                }
+                else {
+                    ImGui::BulletText("Middle-Click Drag / Alt + Left-Click Drag: Orbit around cursor target");
+                    ImGui::BulletText("Shift + Middle-Click / Alt + Middle-Click Drag: Screen-space pan");
+                    ImGui::BulletText("Alt + Right-Click Drag / Mouse Wheel: Smooth dolly zoom");
+                    ImGui::BulletText("Right-Click Drag: Free-look camera rotation");
+                    ImGui::BulletText("Shift + Right-Click Drag: Ground-plane pan");
+                    ImGui::BulletText("Move Keys (%s/%s/%s/%s/%s/%s): Direct 3D fly navigation",
+                        g_WEKeybinds.MoveForward.ToString().c_str(), g_WEKeybinds.StrafeLeft.ToString().c_str(),
+                        g_WEKeybinds.MoveBackward.ToString().c_str(), g_WEKeybinds.StrafeRight.ToString().c_str(),
+                        g_WEKeybinds.MoveDown.ToString().c_str(), g_WEKeybinds.MoveUp.ToString().c_str());
+                    ImGui::BulletText("Shift (Hold): 3x fast movement  |  Ctrl (Hold): 0.25x precision movement");
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleColor();
+
+                ImGui::EndChild();
+                ImGui::PopStyleColor(2);
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+
+        if (kbChanged) SaveWorldEditorSettingsToConfig();
+
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0, 6));
+
+        float resetW = 140.0f;
+        float closeW = 140.0f;
+        float totalW = resetW + 14.0f + closeW;
+        ImGui::SetCursorPosX((winSize.x - totalW) * 0.5f);
+
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.18f, 0.22f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.35f, 0.30f, 0.20f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.45f, 0.38f, 0.20f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.88f, 0.95f, 1.0f));
+        if (ImGui::Button("Reset Defaults", ImVec2(resetW, 28.0f))) {
+            g_State.listeningForRebind = nullptr;
+            g_WEKeybinds.ResetDefaults();
+            g_State.renderer3D.navMode = 0;
+            g_State.renderer3D.flatMovement = false;
+            g_State.renderer3D.invertMouseY = false;
+            g_State.renderer3D.rmbWheelSpeed = true;
+            g_State.renderer3D.mouseSensitivity = 1.0f;
+            SaveWorldEditorSettingsToConfig();
+        }
+        ImGui::PopStyleColor(4);
+        modalHoverTip("Restore all World Editor shortcuts and 3D navigation settings to their default values.");
+
+        ImGui::SameLine(0.0f, 14.0f);
+
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.68f, 0.25f, 0.85f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.78f, 0.35f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.55f, 0.18f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
+        if (ImGui::Button("Close", ImVec2(closeW, 28.0f))) {
+            g_State.listeningForRebind = nullptr;
+            SaveWorldEditorSettingsToConfig();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor(4);
+        ImGui::EndPopup();
+    }
+    popGoldModalStyle();
+
     // --- MISSING DEFINITIONS WARNING MODAL ---
     if (g_State.openMissingDefsModal) {
         ImGui::OpenPopup("Missing Definitions Warning");
         g_State.openMissingDefsModal = false;
     }
+    pushGoldModalStyle();
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(540.0f, 400.0f), ImGuiCond_Appearing);
-    if (ImGui::BeginPopupModal("Missing Definitions Warning", nullptr, ImGuiWindowFlags_NoResize)) {
+    ImGui::SetNextWindowSize(ImVec2(560.0f, 440.0f), ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("Missing Definitions Warning", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
+        DrawGoldModalHeader("Missing Definitions");
         ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.32f, 1.0f),
             "Some themes or object definitions referenced by this map were not found in Data/Defs.");
         ImGui::TextWrapped("If you proceed, missing texture themes will use the invalid placeholder texture and missing objects/entities will be skipped.");
-        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0, 6));
 
         if (!g_State.pendingMissingThemes.empty()) {
             ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.45f, 1.0f), "Missing Landscape Themes (%zu):", g_State.pendingMissingThemes.size());
@@ -6767,17 +8464,18 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         }
         if (!g_State.pendingMissingDefs.empty()) {
             ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.45f, 1.0f), "Missing Object / Entity Definitions (%zu):", g_State.pendingMissingDefs.size());
-            if (ImGui::BeginChild("##WE_MissDefs", ImVec2(0.0f, 120.0f), true)) {
+            if (ImGui::BeginChild("##WE_MissDefs", ImVec2(0.0f, 115.0f), true)) {
                 for (const auto& s : g_State.pendingMissingDefs) ImGui::BulletText("%s", s.c_str());
             }
             ImGui::EndChild();
         }
 
         ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.48f, 0.22f, 1.00f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.75f, 0.60f, 0.26f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.68f, 0.25f, 0.85f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.78f, 0.35f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.55f, 0.18f, 1.00f));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
-        if (ImGui::Button("Load Anyway (Use Placeholders)", ImVec2(240.0f, 0.0f))) {
+        if (ImGui::Button("Load Anyway (Use Placeholders)", ImVec2(245.0f, 28.0f))) {
             auto kind = g_State.pendingLoadKind;
             int idx = g_State.pendingLoadIndex;
             bool sw = g_State.pendingSwitchTo3D;
@@ -6790,23 +8488,26 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
             else if (kind == WorldEditorState::EPendingLoadKind::Region) ExecuteLoadRegionIn3D(idx, sw, addSess, frameCam);
             else if (kind == WorldEditorState::EPendingLoadKind::StandaloneLev) ExecuteLoadStandaloneLevIn3D(levP);
         }
-        ImGui::PopStyleColor(3);
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(120.0f, 0.0f))) {
+        ImGui::PopStyleColor(4);
+        ImGui::SameLine(0.0f, 10.0f);
+        if (ImGui::Button("Cancel", ImVec2(110.0f, 28.0f))) {
             g_State.pendingLoadKind = WorldEditorState::EPendingLoadKind::None;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
+    popGoldModalStyle();
 
     // --- COPY MAP OPTIONS MODAL (#6) ---
     if (g_State.openCopyModal) {
         ImGui::OpenPopup("Copy Map Options");
         g_State.openCopyModal = false;
     }
-    ImGui::SetNextWindowSize(ImVec2(380.0f, 0.0f), ImGuiCond_Appearing);
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal("Copy Map Options", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
+    pushGoldModalStyle();
+    ImGui::SetNextWindowSize(ImVec2(430.0f, 0.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Copy Map Options", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
+        DrawGoldModalHeader("Copy Map Options");
         ImGui::Checkbox("Copy Things", &g_State.copyThings);
         ImGui::Checkbox("Copy Heightmap", &g_State.copyHeightmap);
         if (g_State.copyHeightmap) {
@@ -6818,37 +8519,40 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
             ImGui::Unindent(18.0f);
         }
         ImGui::DragFloat("Height Offset (m)", &g_State.copyHeightOffset, 0.5f, -500.0f, 500.0f, "%.2f m");
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Shifts the entire copied map (terrain heights and Things) vertically by this offset.");
-        }
+        modalHoverTip("Shifts the entire copied map (terrain heights and Things) vertically by this offset.");
         ImGui::Checkbox("Copy Themes", &g_State.copyThemes);
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.60f, 0.48f, 0.22f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.68f, 0.25f, 0.85f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.78f, 0.35f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.55f, 0.18f, 1.00f));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
-        if (ImGui::Button("Place Copy in 2D", ImVec2(160.0f, 26.0f))) {
+        if (ImGui::Button("Place Copy in 2D", ImVec2(165.0f, 28.0f))) {
             switchTo2DMode();
             g_State.map2DTool = EMap2DTool::DuplicateMap;
             g_State.map2DToolTargetIdx = g_State.copyTargetMapIdx;
             ImGui::CloseCurrentPopup();
         }
-        ImGui::PopStyleColor(2);
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(100.0f, 26.0f))) {
+        ImGui::PopStyleColor(4);
+        ImGui::SameLine(0.0f, 10.0f);
+        if (ImGui::Button("Cancel", ImVec2(100.0f, 28.0f))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
+    popGoldModalStyle();
 
     // --- TRANSFORM MAP MODAL (Resize / Rotate / Flip) (#6) ---
     if (g_State.openTransformModal) {
         ImGui::OpenPopup("Transform Map");
         g_State.openTransformModal = false;
     }
-    ImGui::SetNextWindowSize(ImVec2(380.0f, 0.0f), ImGuiCond_Appearing);
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal("Transform Map", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
+    pushGoldModalStyle();
+    ImGui::SetNextWindowSize(ImVec2(440.0f, 0.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Transform Map", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
+        DrawGoldModalHeader("Transform Map");
         int ti = g_State.transformTargetMapIdx;
         if (ti >= 0 && ti < static_cast<int>(g_State.world.maps.size())) {
             const auto& tm = g_State.world.maps[ti];
@@ -6856,7 +8560,7 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
             ImGui::Separator();
 
             bool resizeActive = (g_State.map2DTool == EMap2DTool::ResizeMap && g_State.map2DToolTargetIdx == ti);
-            if (ImGui::Button(resizeActive ? "Disable 2D Edge Resize Mode" : "Enable 2D Edge Resize Mode", ImVec2(-1.0f, 26.0f))) {
+            if (ImGui::Button(resizeActive ? "Disable 2D Edge Resize Mode" : "Enable 2D Edge Resize Mode", ImVec2(-1.0f, 28.0f))) {
                 if (resizeActive) {
                     g_State.map2DTool = EMap2DTool::None;
                     g_State.map2DToolTargetIdx = -1;
@@ -6898,87 +8602,177 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         }
         ImGui::Spacing();
         ImGui::Separator();
-        if (ImGui::Button("Close", ImVec2(-1.0f, 24.0f))) ImGui::CloseCurrentPopup();
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.68f, 0.25f, 0.85f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.78f, 0.35f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.55f, 0.18f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
+        if (ImGui::Button("Close", ImVec2(-1.0f, 26.0f))) ImGui::CloseCurrentPopup();
+        ImGui::PopStyleColor(4);
         ImGui::EndPopup();
     }
+    popGoldModalStyle();
+
+    // --- CONTAINER ITEM PICKER MODAL (CTCChest / CTCSearchableContainer / CTCContainerRewardHero) ---
+    if (g_State.thingEditor.openContainerItemModal) {
+        ImGui::OpenPopup("Select Container Object##WE_ContItemModal");
+        g_State.thingEditor.openContainerItemModal = false;
+    }
+    pushGoldModalStyle();
+    ImGui::SetNextWindowSize(ImVec2(460.0f, 500.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Select Container Object##WE_ContItemModal", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
+        DrawGoldModalHeader("Select Container Object");
+        auto& te = g_State.thingEditor;
+        auto& objs = g_State.renderer3D.GetObjects();
+        auto& recs = objs.GetTngRecords();
+        if (te.containerModalThingIdx >= 0 && te.containerModalThingIdx < static_cast<int>(recs.size()) &&
+            te.containerModalCtcIdx >= 0 && te.containerModalCtcIdx < static_cast<int>(recs[te.containerModalThingIdx].ctcs.size())) {
+            auto& ctc = recs[te.containerModalThingIdx].ctcs[te.containerModalCtcIdx];
+            ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "%s", ctc.name.c_str());
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ContModalFlt", "Filter OBJECT_*...", te.containerRewardFilter, sizeof(te.containerRewardFilter));
+            ImGui::Separator();
+
+            g_State.assets.EnsureGameAssetsLoaded(g_AppConfig.GameRootPath);
+            std::vector<std::string> objNames;
+            for (const auto& kv : g_State.assets.objectDefs.GetAllDefs()) {
+                if (kv.second.isTemplate) continue;
+                if (kv.second.defCategory == "OBJECT") objNames.push_back(kv.second.defName);
+            }
+            std::sort(objNames.begin(), objNames.end());
+            std::string rfLow = detail::ToLowerCopy(te.containerRewardFilter);
+
+            float listH = (std::max)(120.0f, ImGui::GetContentRegionAvail().y - 38.0f);
+            if (ImGui::BeginChild("##ContModalList", ImVec2(0.0f, listH), true)) {
+                int shownO = 0;
+                for (const auto& on : objNames) {
+                    if (!rfLow.empty() && detail::ToLowerCopy(on).find(rfLow) == std::string::npos) continue;
+                    if (++shownO > 600) break;
+                    if (ImGui::Selectable(on.c_str(), false)) {
+                        std::vector<std::string> contents;
+                        for (const auto& p : ctc.props) {
+                            if (p.key.rfind("ContainerContents[", 0) == 0) {
+                                contents.push_back(tng_detail::Unquote(p.value));
+                            }
+                        }
+                        te.PushSnapshotBeforeEdit(objs, te.containerModalItemIdx < 0 ? "Add Container Item" : "Change Container Item");
+                        if (te.containerModalItemIdx >= 0 && te.containerModalItemIdx < static_cast<int>(contents.size())) {
+                            contents[te.containerModalItemIdx] = on;
+                        }
+                        else {
+                            contents.push_back(on);
+                        }
+                        ctc.props.erase(std::remove_if(ctc.props.begin(), ctc.props.end(), [](const auto& p) {
+                            return p.key.rfind("ContainerContents[", 0) == 0;
+                        }), ctc.props.end());
+                        for (size_t ri = 0; ri < contents.size(); ++ri) {
+                            ctc.SetProp("ContainerContents[" + std::to_string(ri) + "]", "\"" + contents[ri] + "\"");
+                        }
+                        objs.MarkThingMapDirty(te.containerModalThingIdx);
+                        ImGui::CloseCurrentPopup();
+                        break;
+                    }
+                }
+            }
+            ImGui::EndChild();
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Cancel", ImVec2(-1.0f, 26.0f))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    popGoldModalStyle();
 
     // --- DELETE CONFIRMATION ("Are you sure?") MODAL (#7) ---
     if (g_State.openDeleteConfirmModal) {
         ImGui::OpenPopup("Confirm Delete");
         g_State.openDeleteConfirmModal = false;
     }
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal("Confirm Delete", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
+    pushGoldModalStyle();
+    ImGui::SetNextWindowSize(ImVec2(440.0f, 0.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Confirm Delete", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
+        DrawGoldModalHeader("Confirm Delete");
         if (g_State.deleteConfirmIsRegion && g_State.deleteConfirmIdx >= 0 && g_State.deleteConfirmIdx < static_cast<int>(g_State.world.regions.size())) {
-            ImGui::Text("Are you sure you want to delete region '%s'?", g_State.world.regions[g_State.deleteConfirmIdx].name.c_str());
+            ImGui::TextWrapped("Are you sure you want to delete region '%s'?", g_State.world.regions[g_State.deleteConfirmIdx].name.c_str());
         }
         else if (!g_State.deleteConfirmIsRegion && g_State.deleteConfirmIdx >= 0 && g_State.deleteConfirmIdx < static_cast<int>(g_State.world.maps.size())) {
-            ImGui::Text("Are you sure you want to delete map '%s' from the world?", g_State.world.maps[g_State.deleteConfirmIdx].shortName.c_str());
+            ImGui::TextWrapped("Are you sure you want to delete map '%s' from the world?", g_State.world.maps[g_State.deleteConfirmIdx].shortName.c_str());
         }
-        ImGui::Spacing();
+        ImGui::Dummy(ImVec2(0, 10));
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.62f, 0.18f, 0.18f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.76f, 0.24f, 0.24f, 1.0f));
-        if (ImGui::Button("Yes, Delete", ImVec2(120.0f, 26.0f))) {
+        if (ImGui::Button("Yes, Delete", ImVec2(130.0f, 28.0f))) {
             if (g_State.deleteConfirmIsRegion) DeleteRegion(g_State.deleteConfirmIdx);
             else DeleteMapInWorld(g_State.deleteConfirmIdx);
             ImGui::CloseCurrentPopup();
         }
         ImGui::PopStyleColor(2);
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(100.0f, 26.0f))) {
+        ImGui::SameLine(0.0f, 10.0f);
+        if (ImGui::Button("Cancel", ImVec2(100.0f, 28.0f))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
+    popGoldModalStyle();
 
     // --- UNSAVED CHANGES ON UNLOAD MODAL (#6) ---
     if (g_State.openUnloadConfirmModal) {
         ImGui::OpenPopup("Unsaved Changes");
         g_State.openUnloadConfirmModal = false;
     }
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal("Unsaved Changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
-        ImGui::Text("There are unsaved changes in this loaded map/region.");
-        ImGui::Text("Would you like to save before unloading?");
-        ImGui::Spacing();
-        auto doUnload = [&]() {
+    pushGoldModalStyle();
+    ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Unsaved Changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
+        DrawGoldModalHeader("Unsaved Changes");
+        ImGui::TextWrapped("There are unsaved changes in this loaded map/region. Would you like to save before unloading?");
+        ImGui::Dummy(ImVec2(0, 10));
+        auto doUnload = [&](bool forceDirty) {
             if (g_State.unloadConfirmIsRegion && g_State.unloadConfirmIdx >= 0 && g_State.unloadConfirmIdx < static_cast<int>(g_State.world.regions.size())) {
                 auto copyIdx = g_State.world.regions[g_State.unloadConfirmIdx].containsMapIndices;
-                for (int mi : copyIdx) UnloadEditMap(mi);
+                for (int mi : copyIdx) UnloadEditMap(mi, forceDirty);
             }
             else if (!g_State.unloadConfirmIsRegion) {
-                UnloadMapOrParentRegion(g_State.unloadConfirmIdx);
+                UnloadMapOrParentRegion(g_State.unloadConfirmIdx, forceDirty);
             }
         };
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.54f, 0.30f, 1.0f));
-        if (ImGui::Button("Save & Unload", ImVec2(125.0f, 26.0f))) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.68f, 0.25f, 0.85f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.78f, 0.35f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.55f, 0.18f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
+        if (ImGui::Button("Save & Unload", ImVec2(130.0f, 28.0f))) {
             PerformSmartSave();
-            doUnload();
+            doUnload(false);
             ImGui::CloseCurrentPopup();
         }
-        ImGui::PopStyleColor();
-        ImGui::SameLine();
+        ImGui::PopStyleColor(4);
+        ImGui::SameLine(0.0f, 8.0f);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.22f, 0.18f, 1.0f));
-        if (ImGui::Button("Discard & Unload", ImVec2(135.0f, 26.0f))) {
-            doUnload();
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.28f, 0.24f, 1.0f));
+        if (ImGui::Button("Discard & Unload", ImVec2(140.0f, 28.0f))) {
+            doUnload(true);
             ImGui::CloseCurrentPopup();
         }
-        ImGui::PopStyleColor();
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(85.0f, 26.0f))) {
+        ImGui::PopStyleColor(2);
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ImGui::Button("Cancel", ImVec2(90.0f, 28.0f))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
+    popGoldModalStyle();
 
     // --- ASYNC STB RECOMPILATION PROGRESS MODAL ---
     if (g_State.stbCompiling.load()) {
         ImGui::OpenPopup("Compiling Static Terrain Bank");
     }
-    ImGui::SetNextWindowSize(ImVec2(460.0f, 0.0f), ImGuiCond_Appearing);
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    pushGoldModalStyle();
+    ImGui::SetNextWindowSize(ImVec2(500.0f, 0.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("Compiling Static Terrain Bank", nullptr,
-            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse)) {
+            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
+        DrawGoldModalHeader("Static Terrain Bank");
         std::string modeLbl, progTxt;
         {
             std::lock_guard<std::mutex> lk(g_State.stbStatusMutex);
@@ -6989,21 +8783,20 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_State.stbCompileStart).count();
 
         ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "%s", modeLbl.c_str());
-        ImGui::Separator();
         ImGui::Spacing();
         ImGui::TextWrapped("%s", progTxt.c_str());
         ImGui::Spacing();
 
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.75f, 0.60f, 0.24f, 1.0f));
-        ImGui::ProgressBar(prog, ImVec2(430.0f, 20.0f));
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.92f, 0.74f, 0.24f, 1.0f));
+        ImGui::ProgressBar(prog, ImVec2(460.0f, 22.0f));
         ImGui::PopStyleColor();
 
         ImGui::Spacing();
         ImGui::TextDisabled("Elapsed: %.1f s", elapsed);
-        ImGui::SameLine(340.0f);
+        ImGui::SameLine(360.0f);
         bool cancelling = g_State.stbCancelRequested.load();
         ImGui::BeginDisabled(cancelling);
-        if (ImGui::Button(cancelling ? "Cancelling..." : "Cancel", ImVec2(100.0f, 24.0f))) {
+        if (ImGui::Button(cancelling ? "Cancelling..." : "Cancel", ImVec2(100.0f, 26.0f))) {
             g_State.stbCancelRequested.store(true);
         }
         ImGui::EndDisabled();
@@ -7013,6 +8806,47 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         }
         ImGui::EndPopup();
     }
+    popGoldModalStyle();
+
+    // Unsaved Flora Builder Close Confirmation Modal (#8)
+    if (g_State.floraBuilder.openUnsavedCloseModal) {
+        ImGui::OpenPopup("Unsaved Flora Builder Changes##WE_FBClose");
+        g_State.floraBuilder.openUnsavedCloseModal = false;
+    }
+    pushGoldModalStyle();
+    ImGui::SetNextWindowSize(ImVec2(460.0f, 0.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Unsaved Flora Builder Changes##WE_FBClose", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar)) {
+        DrawGoldModalHeader("Unsaved Flora Changes");
+        ImGui::TextWrapped("You have unsaved Engine Theme or Local Detail changes. Save before closing Flora Builder Mode?");
+        ImGui::Dummy(ImVec2(0, 10));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.68f, 0.25f, 0.85f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.78f, 0.35f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.55f, 0.18f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.05f, 1.0f));
+        if (ImGui::Button("Save & Close", ImVec2(125, 28))) {
+            std::string fbMsg;
+            flora_def_io::SaveDirtyFloraBuilderDefs(g_State.floraBuilder, g_AppConfig.GameRootPath, fbMsg);
+            g_State.smartSaveStatus = fbMsg;
+            CloseFloraBuilderMode();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor(4);
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.22f, 0.18f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.28f, 0.24f, 1.0f));
+        if (ImGui::Button("Discard & Close", ImVec2(130, 28))) {
+            CloseFloraBuilderMode();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ImGui::Button("Cancel", ImVec2(90, 28))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    popGoldModalStyle();
 
     // Standalone 3D Thing Mesh Preview window (double-click in Things tab #9)
     if (g_State.showThingMeshPreview) {
@@ -7020,15 +8854,11 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         std::string winTitle = "Mesh Preview: " + g_State.previewThingDefName + "###WE_ThingMeshPreview";
         if (ImGui::Begin(winTitle.c_str(), &g_State.showThingMeshPreview)) {
             ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.45f, 1.0f), "Def: %s", g_State.previewThingDefName.c_str());
-            ImGui::SameLine();
-            ImGui::TextDisabled("| Mesh: %s", g_State.previewThingMeshName.c_str());
             ImGui::Checkbox("Wireframe", &g_State.previewThingWireframe);
             ImGui::SameLine();
             if (ImGui::Button("Select for Placement")) {
                 g_State.thingEditor.placeDefType = g_State.previewThingDefName;
             }
-            ImGui::SameLine();
-            ImGui::TextDisabled("(RMB Orbit | MMB Pan | Wheel Zoom)");
             ImGui::Separator();
 
             if (!g_State.previewThingError.empty()) {
@@ -7063,8 +8893,7 @@ inline void DrawWorldEditorWindow(std::function<void()> onBackToHub) {
         ImGui::End();
     }
 
-    ImGui::PopStyleVar(7);
-    ImGui::PopStyleColor(23);
+    PopEgoCoreTheme();
 
     if (quitToFrontendRequested) {
         SaveWorldEditorSettingsToConfig();

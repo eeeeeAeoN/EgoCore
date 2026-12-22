@@ -139,6 +139,10 @@ public:
 
     // Object picker filter for CTCContainerRewardHero
     char containerRewardFilter[128] = "";
+    bool openContainerItemModal = false;
+    int containerModalThingIdx = -1;
+    int containerModalCtcIdx = -1;
+    int containerModalItemIdx = -1; // -1 = add new item, >=0 = replace existing item
 
     // Teleporter / Region Entrance picker for CTCActionUseScriptedHook
     struct WorldEntranceInfo {
@@ -386,9 +390,52 @@ public:
         if (keys.size() < 2) return 0.0f;
         float total = 0.0f;
         for (size_t i = 0; i + 1 < keys.size(); ++i) {
-            total += (std::max)(0.05f, keys[i].duration) + (std::max)(0.0f, keys[i].pauseTime);
+            total += (std::max)(0.0f, keys[i].duration) + (std::max)(0.0f, keys[i].pauseTime);
         }
-        return total;
+        total += (std::max)(0.0f, keys.back().pauseTime);
+        return (std::max)(0.05f, total);
+    }
+
+    // Exact FableWin CCardinalSpline::GetSplinePosition (lib_spline.cpp:39-117)
+    static DirectX::XMFLOAT3 EvalFableCardinalSplineVec3(
+        const std::vector<DirectX::XMFLOAT3>& pts,
+        float s,
+        float tension)
+    {
+        int n = static_cast<int>(pts.size());
+        if (n <= 0) return { 0.0f, 0.0f, 0.0f };
+        if (n == 1 || s <= 0.0f) return pts.front();
+        if (s >= 1.0f) return pts.back();
+
+        float segCount = static_cast<float>(n - 1);
+        int fromIdx = std::clamp(static_cast<int>(std::floor(segCount * s)), 0, n - 2);
+        int toIdx = fromIdx + 1;
+        float fromS = static_cast<float>(fromIdx) / segCount;
+        float toS = static_cast<float>(toIdx) / segCount;
+        float u = std::clamp((s - fromS) / (toS - fromS), 0.0f, 1.0f);
+
+        const auto& fromPos = pts[fromIdx];
+        const auto& toPos = pts[toIdx];
+        const auto& prevPos = (fromIdx > 0) ? pts[fromIdx - 1] : fromPos;
+        const auto& nextPos = (toIdx < n - 1) ? pts[toIdx + 1] : toPos;
+
+        float u2 = u * u;
+        float u3 = u2 * u;
+        float wPosFrom = 2.0f * u3 - 3.0f * u2 + 1.0f;
+        float wPosTo   = -2.0f * u3 + 3.0f * u2;
+        float wTanFrom = u3 - 2.0f * u2 + u;
+        float wTanTo   = u3 - u2;
+
+        auto evalAxis = [&](float pPrev, float pFrom, float pTo, float pNext) -> float {
+            float tFrom = (pTo - pPrev) * tension;
+            float tTo   = (pNext - pFrom) * tension;
+            return pFrom * wPosFrom + pTo * wPosTo + tFrom * wTanFrom + tTo * wTanTo;
+        };
+        return {
+            evalAxis(prevPos.x, fromPos.x, toPos.x, nextPos.x),
+            evalAxis(prevPos.y, fromPos.y, toPos.y, nextPos.y),
+            evalAxis(prevPos.z, fromPos.z, toPos.z, nextPos.z)
+        };
     }
 
     static DirectX::XMFLOAT3 CatmullRomVec3(
@@ -398,7 +445,7 @@ public:
     {
         float u2 = u * u;
         float u3 = u2 * u;
-        float s = (1.0f - tension); // Cardinal spline scale (0.5 => standard Catmull-Rom)
+        float s = tension; // Exact Fable CCardinalSpline tangent multiplier (0.5f default)
         auto eval = [&](float v0, float v1, float v2, float v3) -> float {
             float m1 = s * (v2 - v0);
             float m2 = s * (v3 - v1);
@@ -415,6 +462,49 @@ public:
         };
     }
 
+    // Evaluates exact Fable CTCCameraPointScriptedSpline at global normalized spline index s in [0..1]
+    static bool EvalSplineAtIndex(
+        const DirectX::XMFLOAT3& thingWorldPosDX,
+        const std::vector<SplineKeyCam>& allKeys,
+        float index01,
+        float timingTension,
+        DirectX::XMFLOAT3& outPosDX,
+        DirectX::XMFLOAT3& outDirDX,
+        float& outFovDeg,
+        float& outRollRad)
+    {
+        if (allKeys.empty()) return false;
+        if (allKeys.size() == 1) {
+            outPosDX = RelFableToWorldDX(thingWorldPosDX, allKeys[0].relPosFable);
+            outDirDX = NormalizeVec3(FableToDX(allKeys[0].lookDirFable), { 0.0f, 0.0f, 1.0f });
+            outFovDeg = std::clamp(allKeys[0].fovTurns * 360.0f, 15.0f, 120.0f);
+            outRollRad = allKeys[0].rollAngle * 6.2831853f;
+            return true;
+        }
+        int n = static_cast<int>(allKeys.size());
+        std::vector<DirectX::XMFLOAT3> pts(n), looks(n), scalars(n), timings(n);
+        float step = 1.0f / static_cast<float>(n - 1);
+        for (int i = 0; i < n; ++i) {
+            pts[i] = allKeys[i].relPosFable;
+            looks[i] = allKeys[i].lookDirFable;
+            scalars[i] = { allKeys[i].shuttleSpeed, allKeys[i].fovTurns, allKeys[i].rollAngle };
+            timings[i] = { static_cast<float>(i) * step, allKeys[i].duration, 0.0f };
+        }
+        float limIdx = std::clamp(index01, 0.0f, 1.0f);
+        DirectX::XMFLOAT3 timingV = EvalFableCardinalSplineVec3(timings, limIdx, timingTension);
+        float smoothIdx = std::clamp(timingV.x, 0.0f, 1.0f);
+
+        DirectX::XMFLOAT3 relF = EvalFableCardinalSplineVec3(pts, smoothIdx, 0.5f);
+        DirectX::XMFLOAT3 dirF = EvalFableCardinalSplineVec3(looks, smoothIdx, 0.5f);
+        DirectX::XMFLOAT3 scV  = EvalFableCardinalSplineVec3(scalars, smoothIdx, 0.5f);
+
+        outPosDX = RelFableToWorldDX(thingWorldPosDX, relF);
+        outDirDX = NormalizeVec3(FableToDX(dirF), { 0.0f, 0.0f, 1.0f });
+        outFovDeg = std::clamp(scV.y * 360.0f, 15.0f, 120.0f);
+        outRollRad = scV.z * 6.2831853f;
+        return true;
+    }
+
     static bool EvalSplineAtTime(
         const DirectX::XMFLOAT3& thingWorldPosDX,
         const std::vector<SplineKeyCam>& keys,
@@ -422,51 +512,91 @@ public:
         DirectX::XMFLOAT3& outPosDX,
         DirectX::XMFLOAT3& outDirDX,
         float& outFovDeg,
-        float& outRollRad)
+        float& outRollRad,
+        float timingTension = 0.8f,
+        int startNode = 0,
+        int endNode = -1,
+        std::vector<std::string>* outTriggeredEvents = nullptr,
+        float prevTimeSec = -1.0f)
     {
         if (keys.empty()) return false;
-        if (keys.size() == 1) {
-            outPosDX = RelFableToWorldDX(thingWorldPosDX, keys[0].relPosFable);
-            outDirDX = NormalizeVec3(FableToDX(keys[0].lookDirFable), { 0.0f, 0.0f, 1.0f });
-            outFovDeg = std::clamp(keys[0].fovTurns * 360.0f, 15.0f, 120.0f);
-            outRollRad = keys[0].rollAngle * 6.2831853f;
+        int n = static_cast<int>(keys.size());
+        int sIdx = std::clamp(startNode, 0, n - 1);
+        int eIdx = (endNode < 0) ? (n - 1) : std::clamp(endNode, sIdx, n - 1);
+        if (n == 1 || sIdx == eIdx) {
+            if (outTriggeredEvents && prevTimeSec < 0.0f && !keys[sIdx].eventName.empty()) {
+                outTriggeredEvents->push_back(keys[sIdx].eventName);
+            }
+            outPosDX = RelFableToWorldDX(thingWorldPosDX, keys[sIdx].relPosFable);
+            outDirDX = NormalizeVec3(FableToDX(keys[sIdx].lookDirFable), { 0.0f, 0.0f, 1.0f });
+            outFovDeg = std::clamp(keys[sIdx].fovTurns * 360.0f, 15.0f, 120.0f);
+            outRollRad = keys[sIdx].rollAngle * 6.2831853f;
             return true;
         }
-        int seg = 0;
-        float localU = 0.0f;
+
+        // Map elapsed timeSec to global spline index [sIdx/(n-1) .. eIdx/(n-1)] honoring per-key PauseTime & Duration
         float accum = 0.0f;
+        float globalIdx = static_cast<float>(eIdx) / static_cast<float>(n - 1);
         bool found = false;
-        for (size_t i = 0; i + 1 < keys.size(); ++i) {
+        for (int i = sIdx; i < eIdx; ++i) {
             float pause = (std::max)(0.0f, keys[i].pauseTime);
-            float dur = (std::max)(0.05f, keys[i].duration);
+            float dur = (std::max)(0.001f, keys[i].duration);
+            // Fire keyframe i's Event when crossing accum
+            if (outTriggeredEvents && !keys[i].eventName.empty()) {
+                if (prevTimeSec < accum && timeSec >= accum) {
+                    outTriggeredEvents->push_back(keys[i].eventName);
+                }
+            }
+            if (timeSec <= accum + pause) {
+                globalIdx = static_cast<float>(i) / static_cast<float>(n - 1);
+                found = true;
+                break;
+            }
             if (timeSec <= accum + pause + dur) {
-                seg = static_cast<int>(i);
-                float tInSeg = timeSec - accum - pause;
-                localU = std::clamp(tInSeg / dur, 0.0f, 1.0f);
+                float localU = std::clamp((timeSec - accum - pause) / dur, 0.0f, 1.0f);
+                globalIdx = (static_cast<float>(i) + localU) / static_cast<float>(n - 1);
                 found = true;
                 break;
             }
             accum += pause + dur;
         }
         if (!found) {
-            seg = static_cast<int>(keys.size()) - 2;
-            localU = 1.0f;
+            if (outTriggeredEvents && !keys[eIdx].eventName.empty()) {
+                if (prevTimeSec < accum && timeSec >= accum) {
+                    outTriggeredEvents->push_back(keys[eIdx].eventName);
+                }
+            }
+            globalIdx = static_cast<float>(eIdx) / static_cast<float>(n - 1);
         }
-        int n = static_cast<int>(keys.size());
-        int i0 = (std::max)(0, seg - 1);
-        int i1 = seg;
-        int i2 = (std::min)(n - 1, seg + 1);
-        int i3 = (std::min)(n - 1, seg + 2);
 
-        DirectX::XMFLOAT3 relF = CatmullRomVec3(keys[i0].relPosFable, keys[i1].relPosFable, keys[i2].relPosFable, keys[i3].relPosFable, localU, 0.5f);
-        DirectX::XMFLOAT3 dirF = CatmullRomVec3(keys[i0].lookDirFable, keys[i1].lookDirFable, keys[i2].lookDirFable, keys[i3].lookDirFable, localU, 0.5f);
-        outPosDX = RelFableToWorldDX(thingWorldPosDX, relF);
-        outDirDX = NormalizeVec3(FableToDX(dirF), { 0.0f, 0.0f, 1.0f });
-        float fovT = keys[i1].fovTurns + (keys[i2].fovTurns - keys[i1].fovTurns) * localU;
-        outFovDeg = std::clamp(fovT * 360.0f, 15.0f, 120.0f);
-        float rollT = keys[i1].rollAngle + (keys[i2].rollAngle - keys[i1].rollAngle) * localU;
-        outRollRad = rollT * 6.2831853f;
-        return true;
+        return EvalSplineAtIndex(thingWorldPosDX, keys, globalIdx, timingTension, outPosDX, outDirDX, outFovDeg, outRollRad);
+    }
+
+    // Converts Fable horizontal FOV (degrees, 4:3 baseline) to DirectX vertical FOV (degrees)
+    // matching CEngineCamera::UpdateFromGameCamera (engine_camera.cpp:286-297)
+    static float FableHorizFovToDXVertFov(float horizFovDeg, float aspectRatio) {
+        float asp = (aspectRatio > 0.25f) ? aspectRatio : (4.0f / 3.0f);
+        float hRad = std::clamp(horizFovDeg, 10.0f, 150.0f) * (3.14159265f / 180.0f);
+        // Fable widescreen adjustment: horiz_fov = (0.75 - 1/aspect) * horiz_fov * 0.5 + horiz_fov
+        float adjH = (0.75f - (1.0f / asp)) * (hRad * 0.5f) + hRad;
+        adjH = std::clamp(adjH, 0.15f, 2.75f);
+        float vRad = 2.0f * std::atan(std::tan(adjH * 0.5f) / asp);
+        return std::clamp(vRad * (180.0f / 3.14159265f), 12.0f, 115.0f);
+    }
+
+    // Rotates a Fable-space vector around Z-up by the 2D XY yaw delta from axisFwd to useFwd
+    // (matches CTCCameraPointDefinitionBase::TransformVector in tc_camera_point_definition_base.cpp:228-254)
+    static DirectX::XMFLOAT3 RotateFableXY(const DirectX::XMFLOAT3& v, const DirectX::XMFLOAT3& axisFwd, const DirectX::XMFLOAT3& useFwd) {
+        float al = std::sqrt(axisFwd.x * axisFwd.x + axisFwd.y * axisFwd.y);
+        float ul = std::sqrt(useFwd.x * useFwd.x + useFwd.y * useFwd.y);
+        if (al < 1e-4f || ul < 1e-4f) return v;
+        float ax = axisFwd.x / al, ay = axisFwd.y / al;
+        float ux = useFwd.x / ul, uy = useFwd.y / ul;
+        float dot = std::clamp(ux * ax + uy * ay, -1.0f, 1.0f);
+        float crossZ = ux * ay - uy * ax;
+        float ang = std::acos(dot) * ((crossZ < 0.0f) ? -1.0f : 1.0f);
+        float c = std::cos(ang), s = std::sin(ang);
+        return { v.x * c - v.y * s, v.x * s + v.y * c, v.z };
     }
 
     static bool EvaluateCameraPointPose(
@@ -477,19 +607,71 @@ public:
         DirectX::XMFLOAT3& outDirDX,
         float& outFovDeg,
         float& outRollRad,
-        float& outTotalDur)
+        float& outTotalDur,
+        int startNode = 0,
+        int endNode = -1,
+        const DirectX::XMFLOAT3* baseOriginDX = nullptr,
+        const DirectX::XMFLOAT3* baseFwdFable = nullptr,
+        float aspectRatio = 16.0f / 9.0f,
+        float fovOverrideDeg = -1.0f,
+        std::vector<std::string>* outTriggeredEvents = nullptr,
+        float prevTimeSec = -1.0f,
+        const DirectX::XMFLOAT3* optScriptedLookAtDX = nullptr)
     {
-        outFovDeg = 45.0f;
+        outFovDeg = FableHorizFovToDXVertFov(72.0f, aspectRatio);
         outRollRad = 0.0f;
         outTotalDur = 0.0f;
+
+        auto applyRelativeTransform = [&](const TngCtcBlock& ctc, DirectX::XMFLOAT3& posDX, DirectX::XMFLOAT3& dirDX) {
+            if (!baseOriginDX) return;
+            bool useRelCoords = tng_detail::ParseBoolVal(ctc.GetProp("UsingRelativeCoords"));
+            bool useRelOrient = tng_detail::ParseBoolVal(ctc.GetProp("UsingRelativeOrientation"));
+            if (!useRelCoords && !useRelOrient) return;
+
+            DirectX::XMFLOAT3 relF = {
+                posDX.x - thingWorldPosDX.x,
+                posDX.z - thingWorldPosDX.z,
+                posDX.y - thingWorldPosDX.y
+            };
+            DirectX::XMFLOAT3 dirF = { dirDX.x, dirDX.z, dirDX.y };
+            if (useRelOrient && baseFwdFable) {
+                relF = RotateFableXY(relF, rec.fwdFable, *baseFwdFable);
+                dirF = RotateFableXY(dirF, rec.fwdFable, *baseFwdFable);
+            }
+            if (useRelCoords) {
+                posDX = RelFableToWorldDX(*baseOriginDX, relF);
+            }
+            if (useRelOrient && baseFwdFable) {
+                dirDX = NormalizeVec3(FableToDX(dirF), { 0.0f, 0.0f, 1.0f });
+            }
+        };
+
         if (const auto* sp = rec.FindCtc("CTCCameraPointScriptedSpline")) {
-            auto keys = LoadSplineKeys(*sp);
-            outTotalDur = ComputeSplineTotalDuration(keys);
-            if (!keys.empty()) {
-                return EvalSplineAtTime(thingWorldPosDX, keys, timeSec, outPosDX, outDirDX, outFovDeg, outRollRad);
+            auto allKeys = LoadSplineKeys(*sp);
+            float tension = std::clamp(tng_detail::ParseFloatVal(sp->GetProp("Tension"), 0.8f), 0.0001f, 3.0f);
+            if (!allKeys.empty()) {
+                int n = static_cast<int>(allKeys.size());
+                int sIdx = std::clamp(startNode, 0, n - 1);
+                int eIdx = (endNode < 0) ? (n - 1) : std::clamp(endNode, sIdx, n - 1);
+                float sliceDur = 0.0f;
+                for (int i = sIdx; i < eIdx; ++i) {
+                    sliceDur += (std::max)(0.0f, allKeys[i].duration) + (std::max)(0.0f, allKeys[i].pauseTime);
+                }
+                if (eIdx > sIdx) sliceDur += (std::max)(0.0f, allKeys[eIdx].pauseTime);
+                outTotalDur = sliceDur;
+
+                float hFovDeg = 72.0f;
+                if (EvalSplineAtTime(thingWorldPosDX, allKeys, timeSec, outPosDX, outDirDX, hFovDeg, outRollRad,
+                                     tension, sIdx, eIdx, outTriggeredEvents, prevTimeSec)) {
+                    applyRelativeTransform(*sp, outPosDX, outDirDX);
+                    if (fovOverrideDeg > 1.0f && fovOverrideDeg < 180.0f) hFovDeg = fovOverrideDeg;
+                    outFovDeg = FableHorizFovToDXVertFov(hFovDeg, aspectRatio);
+                    return true;
+                }
             }
             outPosDX = thingWorldPosDX;
             outDirDX = NormalizeVec3(FableToDX(rec.fwdFable), { 0.0f, 0.0f, 1.0f });
+            applyRelativeTransform(*sp, outPosDX, outDirDX);
             return true;
         }
         if (const auto* sc = rec.FindCtc("CTCCameraPointScripted")) {
@@ -515,7 +697,7 @@ public:
             };
             float transT = (std::max)(0.0f, tng_detail::ParseFloatVal(sc->GetProp("TransitionTime"), 0.0f));
             outTotalDur = transT;
-            float u = (transT > 0.01f) ? std::clamp(timeSec / transT, 0.0f, 1.0f) : 0.0f;
+            float u = (transT > 0.001f) ? std::clamp(timeSec / transT, 0.0f, 1.0f) : 0.0f;
             DirectX::XMFLOAT3 relF = {
                 spF.x + (epF.x - spF.x) * u,
                 spF.y + (epF.y - spF.y) * u,
@@ -528,9 +710,17 @@ public:
             };
             outPosDX = RelFableToWorldDX(thingWorldPosDX, relF);
             outDirDX = NormalizeVec3(FableToDX(dF), { 0.0f, 0.0f, 1.0f });
-            float fov = tng_detail::ParseFloatVal(sc->GetProp("FOV"), 72.0f);
+            applyRelativeTransform(*sc, outPosDX, outDirDX);
+            if (optScriptedLookAtDX) {
+                outDirDX = NormalizeVec3({
+                    optScriptedLookAtDX->x - outPosDX.x,
+                    optScriptedLookAtDX->y - outPosDX.y,
+                    optScriptedLookAtDX->z - outPosDX.z
+                }, outDirDX);
+            }
+            float fov = (fovOverrideDeg > 1.0f && fovOverrideDeg < 180.0f) ? fovOverrideDeg : tng_detail::ParseFloatVal(sc->GetProp("FOV"), 72.0f);
             if (fov > 0.01f && fov <= 2.0f) fov *= 360.0f;
-            outFovDeg = std::clamp(fov, 15.0f, 120.0f);
+            outFovDeg = FableHorizFovToDXVertFov(fov, aspectRatio);
             return true;
         }
         if (const auto* fp = rec.FindCtc("CTCCameraPointFixedPoint")) {
@@ -541,9 +731,10 @@ public:
             };
             outPosDX = thingWorldPosDX;
             outDirDX = NormalizeVec3(FableToDX(lvF), { 0.0f, 0.0f, 1.0f });
-            float fov = tng_detail::ParseFloatVal(fp->GetProp("FOV"), 72.0f);
+            applyRelativeTransform(*fp, outPosDX, outDirDX);
+            float fov = (fovOverrideDeg > 1.0f && fovOverrideDeg < 180.0f) ? fovOverrideDeg : tng_detail::ParseFloatVal(fp->GetProp("FOV"), 72.0f);
             if (fov > 0.01f && fov <= 2.0f) fov *= 360.0f;
-            outFovDeg = std::clamp(fov, 15.0f, 120.0f);
+            outFovDeg = FableHorizFovToDXVertFov(fov, aspectRatio);
             return true;
         }
         return false;
@@ -835,8 +1026,19 @@ public:
         PushSnapshotBeforeEdit(objs, std::string("Link ") + ThingAttachModeName(mode));
         auto& src = recs[sourceIdx];
         auto& dst = recs[targetIdx];
-        std::string dstUidStr = std::to_string(dst.uid);
-        std::string srcUidStr = std::to_string(src.uid);
+        uint64_t dstUidVal = dst.uid;
+        uint64_t srcUidVal = src.uid;
+        if (src.mapIndex != dst.mapIndex) {
+            const auto& files = objs.GetTngFiles();
+            if (dst.mapIndex >= 0 && dst.mapIndex < static_cast<int>(files.size())) {
+                dstUidVal = CalcGlobalThingUID(files[dst.mapIndex].mapUID, dst.uid);
+            }
+            if (src.mapIndex >= 0 && src.mapIndex < static_cast<int>(files.size())) {
+                srcUidVal = CalcGlobalThingUID(files[src.mapIndex].mapUID, src.uid);
+            }
+        }
+        std::string dstUidStr = std::to_string(dstUidVal);
+        std::string srcUidStr = std::to_string(srcUidVal);
 
         auto toggleUidInCtc = [&](TngThingRecord& r, const std::string& ctcName, const std::string& propKey, const std::string& targetUid) -> bool {
             auto& blk = r.GetOrAddCtc(ctcName);
@@ -1044,11 +1246,11 @@ public:
                 snprintf(buf, sizeof(buf), "%.2f", def->lightInnerRadius); lblk.SetProp("InnerRadius", buf);
                 snprintf(buf, sizeof(buf), "%.2f", def->lightOuterRadius); lblk.SetProp("OuterRadius", buf);
                 snprintf(buf, sizeof(buf), "%.2f", def->lightFlicker);     lblk.SetProp("Flicker", buf);
-                uint32_t r = static_cast<uint32_t>(std::clamp(def->lightColor[0] * 255.0f, 0.0f, 255.0f));
-                uint32_t g = static_cast<uint32_t>(std::clamp(def->lightColor[1] * 255.0f, 0.0f, 255.0f));
-                uint32_t b = static_cast<uint32_t>(std::clamp(def->lightColor[2] * 255.0f, 0.0f, 255.0f));
-                uint32_t argb = (0xFFu << 24) | (r << 16) | (g << 8) | b;
-                lblk.SetProp("Colour", std::to_string(argb));
+                lblk.SetProp("Colour", FormatFableRGBColour(def->lightColor));
+                if (def->isSpotLight) {
+                    snprintf(buf, sizeof(buf), "%.3f", def->lightSpotAngle); lblk.SetProp("Angle", buf);
+                    snprintf(buf, sizeof(buf), "%.2f", def->lightSpotWidth); lblk.SetProp("Width", buf);
+                }
             }
         }
 
